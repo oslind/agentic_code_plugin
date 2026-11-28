@@ -11,7 +11,7 @@ import { PendingChange, Task } from "../state/types";
 import { CheckConfig, CheckResult, checkStatus, runAllChecks } from "../checks/runner";
 import { detectChecks } from "../checks/detect";
 import { Expectation, expectedOutput, ProgramRun, quotesSomething, unmetExpectations } from "../coordinator/expectedOutput";
-import { BrokenCommand, Cause, causeLine, diagnose, diagnosisNote, namedPaths, RelatedFile } from "../coordinator/diagnose";
+import { BrokenCommand, causeLine, diagnose, Diagnosis, diagnosisNote, keptLine, namedPaths, RelatedFile } from "../coordinator/diagnose";
 import { isCheckAutoApproved } from "../tools/policy";
 import { COMMAND_RISK } from "../tools/commandGuard";
 import { ConversationStore } from "./conversationStore";
@@ -89,6 +89,9 @@ export function withEntryPoints(failed: FailedCommand[], programs: string[], tes
   // Then the project's own test suite (Oskar, 2026-11-26: the coordinator runs the complete test suite when the software was
   // modified), so it runs on all drafts together and without them even when no sub-agent ran it and no check is saved.
   const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+  // Run 32: a sub-agent's made-up `npm test -- --testMatch 'average of three'` was a second "broken" command next to
+  // `npm test`; the test command with arguments added is the same suite, run once as the project's own command.
+  if (testCommand) failed = failed.filter((f) => !(f.line.replace(/\s+/g, " ").trim().startsWith(`${testCommand.replace(/\s+/g, " ").trim()} `)));
   const extra = [...programs.slice(0, 2), ...(testCommand ? [testCommand] : [])];
   const added = extra.filter((line, i) => !failed.some((f) => same(f.line, line)) && extra.findIndex((x) => same(x, line)) === i);
   return [...added.map((line) => ({ line, output: "" })), ...failed];
@@ -653,29 +656,34 @@ export class Verifier {
     // Project files the failure names that no draft changed (a test that still expects the old value, say).
     const related: RelatedFile[] = [];
     const project = await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined);
-    for (const p of namedPaths(v.broken).filter((p) => !newest.has(p)).slice(0, 3)) {
+    // A failing test command names no test file in its output ("FAIL night is 3 lower"), so the project's test files
+    // no draft changed come along: a test that still expects the old value is then a cause the investigator can quote.
+    const tests = (await project?.listFiles("**", 2000).catch(() => [] as string[]))?.filter((p) => isTestPath(p) && !p.includes("node_modules/")) ?? [];
+    const candidates = [...new Set([...namedPaths(v.broken), ...tests])].filter((p) => !newest.has(p));
+    for (const p of candidates.slice(0, 3)) {
       const text = await project?.readFile(p, 64 * 1024).catch(() => undefined);
       if (text !== undefined) related.push({ path: p, text });
     }
     this.s.busy = "Coordinator is finding out what the drafts broke…";
     this.s.changed();
-    let causes: Cause[];
+    let found: Diagnosis;
     try {
-      causes = await diagnose(this.s.coordinatorProvider(workspaceRoot, runId), { userWords: userRequest, broken: v.broken, files, related }, { signal });
+      found = await diagnose(this.s.coordinatorProvider(workspaceRoot, runId), { userWords: userRequest, broken: v.broken, files, related }, { signal });
     } catch (err) {
       if (signal.aborted) throw err;
       this.host.log("warn", `The diagnosis before the fix-up failed: ${(err as Error).message}`);
       return "";
     }
-    this.host.log("info", `Diagnosis before the fix-up: ${causes.length ? causes.map((c) => `${c.path}: ${c.quote.trim().slice(0, 80)}`).join("; ") : "no cause found in the diffs"}.`);
-    if (!causes.length) return "";
+    const { causes, kept } = found;
+    this.host.log("info", `Diagnosis before the fix-up: ${causes.length ? causes.map((c) => `${c.path}: ${c.quote.trim().slice(0, 80)}`).join("; ") : "no cause found in the diffs"}.${kept.length ? ` Kept as the requested change: ${kept.map((k) => `${k.path}: ${k.quote.slice(0, 80)}`).join("; ")}.` : ""}`);
+    if (!causes.length && !kept.length) return "";
     await this.s.append(conversationId, {
       author: "coordinator",
       runId,
       tag: "diagnosis",
-      text: `I compared the failing output with and without the drafts and read what changed. The cause:\n${causes.map((c) => `- ${causeLine(c, 160)}`).join("\n")}`,
+      text: `I compared the failing output with and without the drafts and read what changed.${causes.length ? ` The cause:\n${causes.map((c) => `- ${causeLine(c, 160)}`).join("\n")}` : ""}${kept.length ? `\n${kept.map((k) => `- ${keptLine(k, 160)}`).join("\n")}` : ""}`,
     });
-    return diagnosisNote(causes, v.broken);
+    return diagnosisNote(causes, v.broken, kept);
   }
 
   /** Plans fix-up tasks for what verification found left, and adds them to the run. Returns the tasks added. */

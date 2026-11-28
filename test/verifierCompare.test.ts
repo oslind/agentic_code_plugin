@@ -124,6 +124,8 @@ describe("the coordinator runs the project's test suite on all drafts (Oskar, 20
     expect(withEntryPoints([], ["node index.js"], "npm test").map((f) => f.line)).toEqual(["node index.js", "npm test"]);
     expect(withEntryPoints([{ line: "npm  test", output: "1 failed" }], [], "npm test")).toEqual([{ line: "npm  test", output: "1 failed" }]);
     expect(withEntryPoints([], ["node test.js"], "node test.js").map((f) => f.line)).toEqual(["node test.js"]);
+    // Run 32: the test command with made-up arguments is the same suite, run once.
+    expect(withEntryPoints([{ line: "npm test -- --testMatch 'average of three'", output: "1 failed" }], [], "npm test").map((f) => f.line)).toEqual(["npm test"]);
   });
 
   it("finds a new test failure the drafts cause and leaves an old one alone", async () => {

@@ -168,15 +168,57 @@ export function namedPaths(broken: BrokenCommand[]): string[] {
   return [...seen];
 }
 
-/** One model call. Returns only causes whose quoted line was found by code. */
-export async function diagnose(provider: ModelProvider, input: DiagnosisInput, opts: { signal?: AbortSignal } = {}): Promise<Cause[]> {
-  if (!input.broken.length || !input.files.length) return [];
+/** A changed line the investigator blamed that carries a number from the user's own words: the requested change. */
+export interface KeptLine {
+  path: string;
+  quote: string;
+  /** The user's number the line has and the original file did not. */
+  value: string;
+}
+
+export interface Diagnosis {
+  causes: Cause[];
+  /** Blamed lines that do what the user asked; never to be undone. */
+  kept: KeptLine[];
+}
+
+const NUMBER = /(?<![\w.])\d+(?:\.\d+)?(?![\w.])/g;
+
+/**
+ * The number from the user's words that an added cause's line brings in (absent from the original file), if any.
+ * Run 32: in every night-mode case (6 of 6) the investigator named `return mode === 'night' ? DEFAULT_TARGET - 4 : …`,
+ * the change asked for ("4 degrees instead of 3"), as the cause of the old test failing, and twice the fix-up undid
+ * it. Only numbers: a name or word from the request can be in a line that is really wrong (`formatTemp(212)`).
+ */
+export function requestedValue(c: Cause, files: DraftFile[], userWords: string | undefined): string | undefined {
+  if (c.kind !== "added" || !userWords?.trim()) return undefined;
+  const f = byPath(files, c.path);
+  if (!f) return undefined;
+  const q = squeeze(c.quote.replace(/^[+-]\s?/, ""));
+  const line = f.proposed.split("\n").find((l) => squeeze(l).includes(q));
+  if (!line) return undefined;
+  const said = new Set(userWords.match(NUMBER) ?? []);
+  const before = new Set((f.original ?? "").match(NUMBER) ?? []);
+  return (line.match(NUMBER) ?? []).find((n) => said.has(n) && !before.has(n));
+}
+
+/** One model call. Returns the causes whose quoted line was found by code, apart from lines that are the request. */
+export async function diagnose(provider: ModelProvider, input: DiagnosisInput, opts: { signal?: AbortSignal } = {}): Promise<Diagnosis> {
+  if (!input.broken.length || !input.files.length) return { causes: [], kept: [] };
   const res = await callStructured({ maxTokens: VERDICT_MAX_TOKENS, provider, messages: buildDiagnosisMessages(input, provider.contextWindow), schema: diagnosisSchema, schemaName: "diagnosis", signal: opts.signal });
-  return checkedCauses(
+  const checked = checkedCauses(
     res.causes.map((c) => ({ ...c, path: c.path.trim() })),
     input.files,
     input.related,
   );
+  const causes: Cause[] = [];
+  const kept: KeptLine[] = [];
+  for (const c of checked) {
+    const value = requestedValue(c, input.files, input.userWords);
+    if (value) kept.push({ path: c.path, quote: c.quote.trim(), value });
+    else causes.push(c);
+  }
+  return { causes, kept };
 }
 
 /** How a cause's line is described to the planner and in the chat. */
@@ -186,12 +228,20 @@ export function causeLine(c: Cause, max = 200): string {
 }
 
 /** The fix-up planner's note: the checked causes, each with its fix and the command to run after it. */
-export function diagnosisNote(causes: Cause[], broken: BrokenCommand[]): string {
-  if (!causes.length) return "";
+export function diagnosisNote(causes: Cause[], broken: BrokenCommand[], kept: KeptLine[] = []): string {
+  if (!causes.length && !kept.length) return "";
   const rerun = broken.slice(0, 2).map((b) => `\`${b.line.slice(0, 100)}\``).join(" and ");
   return [
     "Diagnosis of what the drafts broke (an investigator compared the output with and without the drafts and read the diffs; each quoted line was found in the files by code):",
     ...causes.map((c) => `- ${causeLine(c)}`),
-    `Plan one task per cause, on its file, with the fix in its instructions, and tell it to run ${rerun} afterwards to see the failure gone. Keep what the user asked for: a fix never undoes the requested change.`,
+    ...kept.map((k) => `- ${keptLine(k)}`),
+    causes.length
+      ? `Plan one task per cause, on its file, with the fix in its instructions, and tell it to run ${rerun} afterwards to see the failure gone. Keep what the user asked for: a fix never undoes the requested change.`
+      : `Plan the fix where the old behaviour is still expected (often a test that checks the old value: update it to what the user asked for), and tell the task to run ${rerun} afterwards. Never plan a task that changes the line above back.`,
   ].join("\n");
+}
+
+/** How a kept line is described: by rule, it is the change the user asked for. */
+export function keptLine(k: KeptLine, max = 200): string {
+  return `${k.path}: the line \`${k.quote.slice(0, max)}\` is the change the user asked for (it has the user's ${k.value}), checked by rule: keep it. The failure comes from something that still expects the old behaviour.`;
 }

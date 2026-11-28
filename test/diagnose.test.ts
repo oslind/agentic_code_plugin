@@ -8,7 +8,7 @@ import * as path from "path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ChatSession } from "../src/chat/session";
 import { Verifier, withEntryPoints } from "../src/chat/verifier";
-import { buildDiagnosisMessages, Cause, checkedCauses, diagnose, diagnosisNote, DraftFile, namedPaths } from "../src/coordinator/diagnose";
+import { buildDiagnosisMessages, Cause, checkedCauses, diagnose, diagnosisNote, DraftFile, namedPaths, requestedValue } from "../src/coordinator/diagnose";
 import { fixUpRequest } from "../src/coordinator/verify";
 import { ChatMessage, ModelProvider } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
@@ -93,7 +93,7 @@ describe("one diagnosis call", () => {
 
   it("returns only the checked causes, and the note names the line to put back and the command to rerun", async () => {
     const seen: ChatMessage[][] = [];
-    const causes = await diagnose(
+    const { causes } = await diagnose(
       provider(
         {
           causes: [
@@ -114,10 +114,27 @@ describe("one diagnosis call", () => {
 
   it("makes no call when nothing is broken or nothing was drafted, and gives no note without causes", async () => {
     const seen: ChatMessage[][] = [];
-    expect(await diagnose(provider({ causes: [] }, seen), { broken: [], files: [RENAME] })).toEqual([]);
-    expect(await diagnose(provider({ causes: [] }, seen), { broken: BROKEN, files: [] })).toEqual([]);
+    expect(await diagnose(provider({ causes: [] }, seen), { broken: [], files: [RENAME] })).toEqual({ causes: [], kept: [] });
+    expect(await diagnose(provider({ causes: [] }, seen), { broken: BROKEN, files: [] })).toEqual({ causes: [], kept: [] });
     expect(seen).toHaveLength(0);
     expect(diagnosisNote([], BROKEN)).toBe("");
+  });
+
+  it("keeps a blamed line that brings in the user's own number, and tells the planner never to undo it (run 32)", async () => {
+    const night: DraftFile = { path: "src/thermostat.js", original: "const DEFAULT_TARGET = 21;\nfunction targetTemp(mode) {\n  return mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET;\n}\n", proposed: "const DEFAULT_TARGET = 21;\nfunction targetTemp(mode) {\n  return mode === 'night' ? DEFAULT_TARGET - 4 : DEFAULT_TARGET;\n}\n" };
+    const said = "Make it 4 degrees instead of 3.";
+    const blamed = cause({ path: night.path, quote: "return mode === 'night' ? DEFAULT_TARGET - 4 : DEFAULT_TARGET;" });
+    expect(requestedValue(blamed, [night], said)).toBe("4");
+    // A line with a number the user did not give, or a name from the request, is still a cause.
+    expect(requestedValue({ ...blamed, quote: "function targetTemp(mode) {" }, [night], said)).toBeUndefined();
+    expect(requestedValue(blamed, [night], "Use formatTemp to print the target.")).toBeUndefined();
+    const broken = [{ line: "npm test", output: "FAIL night is 3 lower\n17 !== 18", before: "" }];
+    const res = await diagnose(provider({ causes: [{ path: night.path, quote: blamed.quote, kind: "added", why: "It changed 3 to 4.", fix: "Change it back to 3." }] }), { userWords: said, broken, files: [night] });
+    expect(res.causes).toEqual([]);
+    expect(res.kept).toEqual([{ path: night.path, quote: blamed.quote, value: "4" }]);
+    const note = diagnosisNote(res.causes, broken, res.kept);
+    expect(note).toMatch(/is the change the user asked for \(it has the user's 4\), checked by rule: keep it/);
+    expect(note).toMatch(/often a test that checks the old value: update it[\s\S]*Never plan a task that changes the line above back/);
   });
 
   it("tells the fix-up planner to follow the diagnosis only when there is one", () => {

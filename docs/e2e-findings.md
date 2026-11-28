@@ -470,6 +470,16 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
+## Run 32: 12 scenarios x3 on aeed14d, 30 of 36 (2026-11-27)
+
+10/12 in each pass (191.2, 197.9, 151.5 min). No false "verified": all 6 failures ended not verified or timed out. fix-and-add-test passed 3/3 (the kept test draft, checks_preexisting "left to verification", worked). Gates: 192 allowed, 10 held test changes accepted, nothing changed on disk before review.
+
+- question-then-answer p2, p3 (and passed old-test-pins-value p1-p3): the investigator named the requested `DEFAULT_TARGET - 4` line as the cause in all 6 night-mode diagnoses; in question-then-answer p2 the fix-up reverted it, in p3 the test that pins 18 was never planned. Fixed: a blamed added line that brings in a number from the user's own words (absent from the original file) is kept by rule and the planner is told to fix what still expects the old value; the investigator now also sees the project's test files no draft changed (a failing test's output names no file).
+- validate-input p1, p2 (timeout): "no mode" as a literal value again (model error, open).
+- new-module-used p1, new-module-used-twice p3: fix-ups did not finish within the rounds (honest).
+- "What the program must print" was extracted in p1 and p2 but "nothing said" in p3 for the same prompts (new-module-used, new-module-esm): the model call varies; both p3 runs passed anyway.
+- A made-up `npm test -- --testMatch 'average of three'` was a second broken command next to `npm test`: the test command with arguments is now dropped when the project's own test command runs.
+
 ## Run 31: 12 scenarios on dd017ad, stopped after pass 2 by Oskar, 21 of 24 (2026-11-27)
 
 Pass 1 11/12 (152.6 min), pass 2 10/12 (148.6 min). The expected-output check worked: new-module-used p1 printed "212.0 °C" and was held as not verified (honest fail; the fix-ups never fixed the target line). Two false "verified" in pass 2, both fixed in ed56cdb and the commit after it:
