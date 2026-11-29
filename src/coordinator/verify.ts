@@ -449,7 +449,12 @@ export function confirmedBy(sources: string[]): (found: string) => boolean {
   return (found) => {
     const pieces = [
       ...[...found.matchAll(/`([^`]+)`/g)].map((m) => m[1]!),
-      ...found.replace(/\\r?\\n|\\n/g, "\n").split(/\n|\.{3}|…/).map((l) => l.trim().replace(/^[+-]\s?/, "").replace(/^["'`]+|["'`]+$/g, "")),
+      // Run 37d: "src/convert.js: function fahrenheitToCelsius(f) { ... }, src/index.js: …" is several quotes, each after its file.
+      ...found
+        .replace(/\\r?\\n|\\n/g, "\n")
+        .split(/\n|\.{3}|…/)
+        .flatMap((l) => l.split(FILE_QUOTE_START))
+        .map((l) => withoutPath(l).replace(/^[+-]\s?/, "").replace(/^[\s{}(),;]+|[\s,;]+$/g, "").replace(/^["'`]+|["'`]+$/g, "")),
     ];
     return pieces.some((p) => {
       const q = p.replace(/\s+/g, "");
@@ -523,7 +528,10 @@ export function guardVerification(
   // the rejected review go. Overruling a review needs every met part shown by a line that is really in the drafts
   // or in an output.
   const real = confirmedBy([ctx.drafts ?? "", ...outputs]);
-  const shown = saysDone && parts.length > 0 && unmetKept.length === 0 && parts.every((p) => (p.met && real(p.found)) || (noNewFailure && /\bfail/i.test(p.found)));
+  // Run 37d, rename-then-run-tests: "not_done" only for an old bug nobody asked about (dropped as an unasked fix), with
+  // every part met: everything it named was outside the request, so a review that did not accept is overruled as for "done".
+  const onlyOutside = saysDone || (d.verdict === "not_done" && missing.length === 0 && removals.length > 0);
+  const shown = onlyOutside && parts.length > 0 && unmetKept.length === 0 && parts.every((p) => (p.met && real(p.found)) || (noNewFailure && /\bfail/i.test(p.found)));
   const reviewNote = rejected.length && shown && forced.length === 0 ? ` A review did not accept the drafts of ${rejected.map((t) => `"${one(t.title, 80)}"`).join(", ")}, but every part of your request is shown in the drafts, so nothing was sent back.` : "";
   if (!reviewNote) forced.push(...rejected.map((t) => `Finish "${t.title}": its review did not accept its drafts${t.notAccepted ? `: ${t.notAccepted.replace(/\s+/g, " ").slice(0, 200)}` : "."}`));
   const evidence = checkEvidence(ctx.checks);

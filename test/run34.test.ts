@@ -88,3 +88,33 @@ describe("run 36, rename-then-run-tests: several quotes on one line, each with i
     expect(notInDrafts("src/index.js: const fahrenheitToCelsius = convert.fahrenheitToCelsius; and test.js: const { toCelsius } = require('./src/convert');", drafts)).toEqual(["const { toCelsius } = require('./src/convert'"]);
   });
 });
+
+describe("run 37d, rename-then-run-tests: a review rejected for another task's file, with every part shown", () => {
+  const drafts = "## src/convert.js\n- function toCelsius(f) {\n+ function fahrenheitToCelsius(f) {\n- module.exports = { toCelsius };\n+ module.exports = { fahrenheitToCelsius };\n\n## src/index.js\n- const { toCelsius } = require('./convert');\n+ const { fahrenheitToCelsius } = require('./convert');\n\n## test.js\n+ const { fahrenheitToCelsius } = require('./src/convert');";
+  const old = { name: "tests", passed: false, output: "FAIL average of three: 30 !== 20\n3 passed, 1 failed", failedBefore: "before" as const };
+  const decision = {
+    thought: "",
+    parts: [{ asked: "Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used", found: "src/convert.js: function fahrenheitToCelsius(f) { ... }, src/index.js: fahrenheitToCelsius, test.js: fahrenheitToCelsius", met: true }],
+    verdict: "not_done" as const,
+    verified: "Renamed in all three files; npm test fails on average of three, unrelated.",
+    missing: ["Fix the logic error in the average function to ensure it returns the correct value (20 for [18, 20, 22])"],
+  };
+  const ctx = {
+    checks: [old],
+    tasks: [{ title: "Rename toCelsius function", status: "done", summary: "", notAccepted: "The function was renamed in src/convert.js, but the draft shows no changes to test files that still use the old name." }],
+    drafts,
+    userMessages: ["Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used, then run the tests to check nothing broke."],
+  };
+
+  it("is verified, with the review named, when all it named was an old bug nobody asked about", () => {
+    const v = guardVerification(decision, ctx as never);
+    expect(v.verified).toBe(true);
+    expect(v.summary).toContain("A review did not accept the drafts of");
+    expect(v.missing).toEqual([]);
+  });
+
+  it("still holds when the quoted lines are not in the drafts", () => {
+    const v = guardVerification({ ...decision, parts: [{ ...decision.parts[0]!, found: "src/convert.js: function celsiusFromFahrenheit(f) {" }] }, ctx as never);
+    expect(v.verified).toBe(false);
+  });
+});

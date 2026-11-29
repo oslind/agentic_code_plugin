@@ -73,7 +73,8 @@ export interface OrchestratorOptions {
   /** Lets a sub-agent ask the coordinator a question. Without it, sub-agents are told the coordinator cannot be reached. */
   askCoordinator?: (task: Task, question: string, signal: AbortSignal) => Promise<CoordinatorReply>;
   /** The coordinator reviews a sub-agent's report and drafts when it finishes, and may send it back. */
-  reviewResult?: (task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip) => Promise<ReviewVerdict>;
+  /** `changes`: the task's drafts under review (not yet recorded in the run), for checks by rule on their text. */
+  reviewResult?: (task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[]) => Promise<ReviewVerdict>;
   onChange?: () => void;
   /** The model a task's sub-agent uses. By default `provider`; the chat wraps it to show each call live. */
   wrapProvider?: (task: Task, provider: ModelProvider) => ModelProvider;
@@ -284,7 +285,7 @@ export class Orchestrator {
         skills: this.o.skills,
         askUser: this.o.askUser && ((q) => this.o.askUser!(task, q)),
         askCoordinator: this.o.askCoordinator && ((q) => this.o.askCoordinator!(task, q, signal)),
-        reviewResult: this.o.reviewResult && (async (summary, skip) => this.o.reviewResult!(task, summary, draftsForReview(overlay.pending(task.id), undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(overlay.pending(task.id), (p) => overlay.readFile(p))), signal, skip)),
+        reviewResult: this.o.reviewResult && (async (summary, skip) => this.o.reviewResult!(task, summary, draftsForReview(overlay.pending(task.id), undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(overlay.pending(task.id), (p) => overlay.readFile(p))), signal, skip, overlay.pending(task.id))),
         draftsNow: () => overlay.pending(task.id),
         // A question is usually about the drafts ("is this what you wanted?"), so show them first.
         beforeAsk: async () => void (await this.publishDrafts(task, overlay, published)),

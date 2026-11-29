@@ -3,7 +3,7 @@ import { TaskStore } from "../state/taskStore";
 import { unaskedFixes } from "../coordinator/verify";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { draftProblemsOf } from "../changes/moduleStyle";
-import { Run, RunEvent, Task } from "../state/types";
+import { PendingChange, Run, RunEvent, Task } from "../state/types";
 import { ConversationStore } from "./conversationStore";
 import { CoordinatorReply } from "../worker/worker";
 import { answerSubAgent } from "../coordinator/consult";
@@ -278,7 +278,7 @@ export class Oversight {
    * model-call budget) never counts as a pass. Either way the chat says so,
    * and the drafts wait for the user even when auto-approve is on.
    */
-  async reviewResult(conversationId: string, runId: string, task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip): Promise<ReviewVerdict> {
+  async reviewResult(conversationId: string, runId: string, task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[]): Promise<ReviewVerdict> {
     const key = `${runId}:${task.id}`;
     const limit = Math.min(MAX_REVIEW_ROUNDS, this.host.delegationLimits().reviewRounds ?? 1);
     const round = this.reviewRounds.get(key) ?? 0;
@@ -378,7 +378,7 @@ export class Oversight {
         result = { ...result, verdict: "accept", feedback: "Accepted by rule: the name to rename occurs in none of this task's files, so there is nothing to change." };
       }
       // A rename whose own files no longer use the old name is done: other files are other tasks' work (run 14).
-      if (result.verdict === "revise" && !research && drafts.trim() && (await this.renameDoneIn(c.workspaceRoot, task, run, result.feedback, userMessagesOf(scope).join("\n")))) {
+      if (result.verdict === "revise" && !research && drafts.trim() && (await this.renameDoneIn(c.workspaceRoot, task, run, result.feedback, userMessagesOf(scope).join("\n"), changes))) {
         this.host.log("info", `Review of "${task.title}": accepted by rule, none of its files uses the old name any more: ${result.feedback}`);
         result = { ...result, verdict: "accept", feedback: "Accepted by rule: none of this task's files uses the old name any more. Other files belong to other tasks." };
       }
@@ -479,14 +479,17 @@ export class Oversight {
   }
 
   /** Reads a task's files (only plain paths), with its own latest drafts applied, and checks its rename is done. */
-  private async renameDoneIn(workspaceRoot: string, task: Task, run: Run, feedback: string, said: string): Promise<boolean> {
+  // Run 37d, rename-then-run-tests: the drafts under review are not in the run's changes yet (they are recorded
+  // after the review), so this read the files on disk, saw the old name, and the review's send-back for test.js,
+  // another task's file, stood. The drafts under review come first.
+  private async renameDoneIn(workspaceRoot: string, task: Task, run: Run, feedback: string, said: string, reviewed?: Pick<PendingChange, "path" | "original" | "proposed">[]): Promise<boolean> {
     if (task.fileScope.some((p) => /[*?[\]{}]/.test(p))) return false;
     try {
       const sandbox = await WorkspaceSandbox.create(workspaceRoot);
       const files = new Map<string, { before: string; after: string } | undefined>();
       for (const p of task.fileScope) {
         const disk = await sandbox.readFile(p).catch(() => undefined);
-        const draft = (run.changes ?? []).filter((x) => x.taskId === task.id && x.path === p && x.status !== "rejected" && x.status !== "reverted").at(-1);
+        const draft = reviewed?.find((x) => x.path === p) ?? (run.changes ?? []).filter((x) => x.taskId === task.id && x.path === p && x.status !== "rejected" && x.status !== "reverted").at(-1);
         const before = draft ? draft.original ?? "" : disk;
         const after = draft ? draft.proposed : disk;
         files.set(p, before === undefined || after === undefined ? undefined : { before, after });
