@@ -90,3 +90,6 @@ Every run of the end-to-end suite against a local model adds a line here (writte
 | 2026-11-29 00:29 | qwen3-8b-16k | e2e: first 12 of 53 (research-answer … dependent-changes), on fe366a7, stopped by Oskar | 11/12 passed, about 62 min, unloaded qwen3-8b-16k |
 | 2026-11-29 07:15 | qwen3-8b-16k | e2e: 45 of 53 (research-answer … same-file-parallel), on 9f6ad14, stopped for a fix | 43/45 passed, about 405 min, unloaded qwen3-8b-16k |
 | 2026-11-29 08:52 | qwen3-8b-16k | e2e: validate-input, same-file-parallel, typo-please-correct, typo-swedish, old-test-pins-value, rename-then-run-tests, research-sed, new-module-esm, fix-old-failing-test, new-module-used-twice | 8/10 passed, 94.0 min, unloaded qwen3-8b-16k |
+| 2026-11-29 10:16 | qwen3-8b-16k | e2e: research-answer, research-call-chain, research-finds-bug, same-file-parallel, rename-then-run-tests, research-sed | 6/6 passed, 68.6 min, unloaded qwen3-8b-16k |
+| 2026-11-29 11:19 | qwen3-8b-16k | e2e: (same 6; run 36 pass 2) | 5/6 passed, 62.4 min, unloaded qwen3-8b-16k |
+| 2026-11-29 12:10 | qwen3-8b-16k | e2e: (same 6; run 36 pass 3) | 6/6 passed, 50.9 min, unloaded qwen3-8b-16k |

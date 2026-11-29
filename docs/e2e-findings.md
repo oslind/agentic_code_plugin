@@ -470,6 +470,12 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
+## Run 36: 6 scenarios x3 on 1119f84, 17 of 18 (2026-11-29)
+
+10:07 to 13:10 CET. research-sed passed 3/3 (run 35's wrong answer). No false "verified".
+
+- rename-then-run-tests p2: not verified, from a false alarm of the quote check: the verdict quoted "src/index.js: … ; , test.js: …", two file-prefixed quotes on one line. Fixed in 52dd78d: such a line is split before each file name and each quote is compared on its own.
+
 ## Run 35: run 34's 2 failures and 8 unrun scenarios on 3181254, 8 of 10 (2026-11-29)
 
 08:19 to 09:53 CET (94.0 min). validate-input, same-file-parallel and new-module-used-twice passed. Gates: 43 allowed, 2 held test changes accepted, nothing changed on disk before review.
