@@ -87,3 +87,4 @@ Every run of the end-to-end suite against a local model adds a line here (writte
 | 2026-11-27 16:21 | qwen3-8b-16k | e2e: question-then-answer, rename-everywhere, fix-and-add-test, validate-input, new-module-used, package-json-script, research-call-chain, research-finds-bug, old-test-pins-value, research-sed, new-module-esm, new-module-used-twice | 10/12 passed, 191.2 min, unloaded qwen3-8b-16k |
 | 2026-11-27 19:39 | qwen3-8b-16k | e2e: (same 12; run 32 pass 2) | 10/12 passed, 197.9 min, unloaded qwen3-8b-16k |
 | 2026-11-27 22:11 | qwen3-8b-16k | e2e: (same 12; run 32 pass 3) | 10/12 passed, 151.5 min, unloaded qwen3-8b-16k |
+| 2026-11-29 00:29 | qwen3-8b-16k | e2e: first 12 of 53 (research-answer … dependent-changes), on fe366a7, stopped by Oskar | 11/12 passed, about 62 min, unloaded qwen3-8b-16k |

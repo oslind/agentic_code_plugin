@@ -286,4 +286,13 @@ describe("fixes to functions nobody named", () => {
     const v = guardVerification({ verdict: "not_done", verified: "", missing: ["Fix the average function in src/stats.js to use readings.length", "Fix median() for odd lengths"] }, { checks: [], tasks: [], userMessages: user, request: "Add median" });
     expect(v.missing).toEqual(["Fix median() for odd lengths"]);
   });
+
+  it("does not read a method call in the fix as a function nobody asked about (run 33, parallel-changes)", async () => {
+    const { unaskedFixes } = await import("../src/coordinator/verify");
+    const user = ["Add median(readings) to src/stats.js and export it."];
+    expect(unaskedFixes(["Fix by using Math.floor(mid) for the odd case: return sorted[Math.floor(mid)]."], user)).toEqual([]);
+    // A fix of a function the task's own lines define is in scope when those lines are among the words.
+    expect(unaskedFixes(["Fix halfOf() so it rounds down."], [...user, "+ function halfOf(n) { return n / 2; }"])).toEqual([]);
+    expect(unaskedFixes(["Fix average() so it divides by the length."], user)).toEqual(["Fix average() so it divides by the length."]);
+  });
 });

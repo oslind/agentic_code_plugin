@@ -385,7 +385,9 @@ export class Oversight {
       // A send-back that asks to fix a function neither the user nor the task named is left out (run 12,
       // parallel-changes: "average() is wrong; the task only asked for median, so leave it. Fix average()").
       if (result.verdict === "revise" && !research) {
-        const words = [...userMessagesOf(scope), task.title, task.instructions];
+        // The lines the task itself wrote are its own work: a review of them is never about code nobody asked about.
+        const own = drafts.split("\n").filter((l) => /^\+(?!\+)/.test(l.trim())).join("\n");
+        const words = [...userMessagesOf(scope), task.title, task.instructions, own];
         const sentences = result.feedback.split(/(?<=[.!?])\s+/);
         const unasked = unaskedFixes(sentences, words);
         if (unasked.length) {

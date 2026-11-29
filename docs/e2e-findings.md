@@ -470,6 +470,10 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
+## Run 33: all 53 on fe366a7, stopped by Oskar after 12 (2026-11-29)
+
+11 of 12 passed (62 min). parallel-changes was a false "verified": median's odd case was `sorted[Math.floor(mid - 1)]` (the smallest value). The median task's review had asked for exactly the fix ("use Math.floor(mid) for the odd case"), but the rule that drops send-backs about functions nobody asked for read `Math.floor(` as a function `floor` and accepted the task. Verification then ignored the rule hints under the drafts (half-length index, functions no test calls) and said done. Fixed: a method call (`x.name(`) is not a project function, and the lines the task itself wrote count as asked for when a review is checked for unasked fixes. Open: a hint by rule that verification ignores; a probe that runs new functions on examples from the user's words would catch it without reading the code.
+
 ## Run 32: 12 scenarios x3 on aeed14d, 30 of 36 (2026-11-27)
 
 10/12 in each pass (191.2, 197.9, 151.5 min). No false "verified": all 6 failures ended not verified or timed out. fix-and-add-test passed 3/3 (the kept test draft, checks_preexisting "left to verification", worked). Gates: 192 allowed, 10 held test changes accepted, nothing changed on disk before review.

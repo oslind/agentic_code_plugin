@@ -305,7 +305,9 @@ const GENERIC = new Set(["the", "this", "that", "new", "test", "tests", "main", 
 export function unaskedFixes(missing: string[], words: string[]): string[] {
   const asked = words.join("\n").toLowerCase();
   return missing.filter((m) => {
-    const names = [...m.matchAll(/\b([A-Za-z_]\w{2,})\s*\(|\b(?:the|its)\s+([A-Za-z_]\w{2,})\s+function\b|\bfunction\s+([A-Za-z_]\w{2,})/g)]
+    // Run 33, parallel-changes: "Fix by using Math.floor(mid) for the odd case" read `floor` as a function nobody asked
+    // about. A method called on something (`Math.floor(`, `arr.sort(`) is not a function of the project.
+    const names = [...m.matchAll(/(?<![.\w])([A-Za-z_]\w{2,})\s*\(|\b(?:the|its)\s+([A-Za-z_]\w{2,})\s+function\b|\bfunction\s+([A-Za-z_]\w{2,})/g)]
       .map((x) => (x[1] ?? x[2] ?? x[3])!)
       .filter((n) => !GENERIC.has(n.toLowerCase()));
     return /^\W*(fix|correct|repair|change|update|rewrite)\b/i.test(m) && names.length > 0 && !names.some((n) => new RegExp(`\\b${n.toLowerCase()}\\b`).test(asked));
