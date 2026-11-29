@@ -94,3 +94,4 @@ Every run of the end-to-end suite against a local model adds a line here (writte
 | 2026-11-29 11:19 | qwen3-8b-16k | e2e: (same 6; run 36 pass 2) | 5/6 passed, 62.4 min, unloaded qwen3-8b-16k |
 | 2026-11-29 12:10 | qwen3-8b-16k | e2e: (same 6; run 36 pass 3) | 6/6 passed, 50.9 min, unloaded qwen3-8b-16k |
 | 2026-11-29 12:49 | qwen3-8b-16k | e2e: first 7 of 53 (research-answer … project-skill-untrusted), on 52dd78d, paused by Oskar | 7/7 passed, about 39 min, unloaded qwen3-8b-16k |
+| 2026-11-29 15:04 | qwen3-8b-16k | e2e: run 37b, 1 of 46 (long-conversation), on 52dd78d, stopped for a fix | 0/1 passed, about 26 min, unloaded qwen3-8b-16k |
