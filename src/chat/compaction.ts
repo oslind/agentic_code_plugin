@@ -149,9 +149,46 @@ export async function compactConversation(provider: ModelProvider, plan: Compact
   const text = cleanAnswer(res.content ?? "");
   if (res.truncated) throw new Error("the summary was cut off at the model's reply length limit");
   if (text.length < 40) throw new Error(`the summary was empty or too short (${JSON.stringify(text.slice(0, 80))})`);
-  // A model that ignores the word limit still may not fill the room the summary was meant to free.
-  const summary = truncateToTokens(text, limit) ?? text.slice(0, limit * 3);
-  return { summary, keepFrom: plan.keepFrom, messages: plan.turns.length, leftOut };
+  // A model that ignores the word limit still may not fill the room the summary was meant to free (withKeptFacts cuts it).
+  return { summary: withKeptFacts(text, plan, limit), keepFrom: plan.keepFrom, messages: plan.turns.length, leftOut };
+}
+
+export const KEPT_FACTS = "Word for word from your earlier answers (kept by rule):";
+
+const squeeze = (t: string) => t.replace(/\s+/g, "").toLowerCase();
+const CITED_LINE = /(?:[\w.-]+[\\/])*[\w-]+\.[A-Za-z]\w{0,5}:\d+|`[^`\n]{3,}`/;
+
+/**
+ * The lines of the coordinator's earlier answers that cite code (`path:line` or code in backticks), oldest first,
+ * that the summary does not already hold, plus those kept by an earlier compaction, within `tokens`. Run 37b,
+ * long-conversation (and run 24): turn 1 answered "src/thermostat.js:2 defines `const DEFAULT_TARGET = 21;`", the
+ * summary left the 21 out, and "what default did you tell me about at the start?" was answered "it wasn't
+ * specified". What an answer quoted from the project is kept by code, not left to the summarizing model.
+ */
+export function withKeptFacts(summary: string, plan: Pick<CompactionPlan, "turns" | "earlier">, limit: number): string {
+  const earlier = plan.earlier?.includes(KEPT_FACTS) ? plan.earlier.slice(plan.earlier.indexOf(KEPT_FACTS) + KEPT_FACTS.length).split("\n").map((l) => l.replace(/^- /, "").trim()).filter(Boolean) : [];
+  const said = squeeze(summary.includes(KEPT_FACTS) ? summary.slice(0, summary.indexOf(KEPT_FACTS)) : summary);
+  const fresh = plan.turns
+    .filter((e) => e.author === "coordinator")
+    .flatMap((e) => e.text.split("\n"))
+    .map((l) => l.replace(/^[\s>*•-]+/, "").replace(/\s+/g, " ").trim())
+    .filter((l) => l.length >= 12 && CITED_LINE.test(l) && !/^Sources checked by rule/i.test(l))
+    .map((l) => l.slice(0, 200));
+  const kept: string[] = [];
+  // A third of the summary's room at most, so the whole stays within the limit and compacting still frees room.
+  let room = Math.floor(limit / 3);
+  for (const l of [...earlier, ...fresh]) {
+    if (said.includes(squeeze(l)) || kept.some((k) => squeeze(k) === squeeze(l))) continue;
+    const t = estimateTokens(l) + 2;
+    if (t > room) break;
+    kept.push(l);
+    room -= t;
+  }
+  const written = summary.includes(KEPT_FACTS) ? summary.slice(0, summary.indexOf(KEPT_FACTS)).trimEnd() : summary.trimEnd();
+  const factTokens = kept.length ? estimateTokens(`${KEPT_FACTS}\n${kept.map((l) => `- ${l}`).join("\n")}`) + 4 : 0;
+  const room2 = Math.max(40, limit - factTokens);
+  const base = truncateToTokens(written, room2) ?? written.slice(0, room2 * 3);
+  return kept.length ? `${base}\n\n${KEPT_FACTS}\n${kept.map((l) => `- ${l}`).join("\n")}` : base;
 }
 
 /** The note in the chat that says the conversation was compacted. It carries the summary the coordinator uses from now on. */

@@ -472,7 +472,9 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 
 ## Run 37: all 53 on 52dd78d, paused by Oskar after 7 (2026-11-29)
 
-13:10 to 13:49 CET. 7 of 7 passed; the other 46 are still to run on this commit.
+13:10 to 13:49 CET. 7 of 7 passed. Resumed at 16:04 as run 37b (the other 46).
+
+- long-conversation (37b), **false verified answer**: turn 1 answered "src/thermostat.js:2 defines `const DEFAULT_TARGET = 21;`", the 600-token compaction summary left the 21 out (as in run 24), and "what default did you tell me about at the start?" was answered "it wasn't specified". Fixed: the lines of the coordinator's earlier answers that cite code (`path:line` or code in backticks) and that the summary does not hold are added to it word for word, by code, within a third of the summary's room, and carried through later compactions (withKeptFacts in src/chat/compaction.ts). Run 37b stopped after this, and the rest went on as run 37c.
 
 ## Run 36: 6 scenarios x3 on 1119f84, 17 of 18 (2026-11-29)
 

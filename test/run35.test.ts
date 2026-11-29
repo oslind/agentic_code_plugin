@@ -34,3 +34,42 @@ describe("run 35: a misquoted source is shown with the file's real line", () => 
     expect(repeatsMisquote(c, "No spelling mistakes were found.")).toHaveLength(0);
   });
 });
+
+import { KEPT_FACTS, withKeptFacts } from "../src/chat/compaction";
+import { ChatEntry } from "../src/chat/types";
+
+describe("run 37b, long-conversation: code an earlier answer quoted is kept through compaction", () => {
+  const e = (author: ChatEntry["author"], text: string): ChatEntry => ({ id: text.slice(0, 8), time: 0, author, text }) as ChatEntry;
+  const turns = [
+    e("user", "What is the default heating target in this project?"),
+    e("coordinator", "The default heating target temperature is 21°C, set in src/thermostat.js.\n- src/thermostat.js:2 defines `const DEFAULT_TARGET = 21;`\nSources checked by rule: 1 of the 1 line(s) of code `x` the sub-agents quoted are in the files they named."),
+    e("user", "How much lower is the target in night mode?"),
+    e("coordinator", "Night mode lowers it by 3 degrees."),
+  ];
+
+  it("adds the cited line the summary lost, and not the sources note", () => {
+    const out = withKeptFacts("User's goals and wishes:\n- asked about the thermostat\nDone so far:\n- night mode lowers it by 3", { turns }, 300);
+    expect(out).toContain(`${KEPT_FACTS}\n- src/thermostat.js:2 defines \`const DEFAULT_TARGET = 21;\``);
+    expect(out).not.toMatch(/Sources checked by rule/);
+  });
+
+  it("adds nothing the summary already holds", () => {
+    const out = withKeptFacts("Done so far:\n- src/thermostat.js:2 defines `const DEFAULT_TARGET = 21;`", { turns }, 300);
+    expect(out).not.toContain(KEPT_FACTS);
+  });
+
+  it("keeps the lines from an earlier compaction when the model drops them", () => {
+    const earlier = `Done so far:\n- a\n\n${KEPT_FACTS}\n- src/thermostat.js:2 defines \`const DEFAULT_TARGET = 21;\``;
+    const out = withKeptFacts("Done so far:\n- other things", { turns: [e("coordinator", "No code here.")], earlier }, 300);
+    expect(out).toContain("- src/thermostat.js:2 defines `const DEFAULT_TARGET = 21;`");
+    expect(out.split(KEPT_FACTS)).toHaveLength(2);
+  });
+
+  it("stays within the summary's limit", async () => {
+    const { estimateTokens } = await import("../src/context/budget");
+    const long = "Done so far:\n" + "- something was done in the project here\n".repeat(80);
+    const out = withKeptFacts(long, { turns }, 300);
+    expect(estimateTokens(out)).toBeLessThanOrEqual(310);
+    expect(out).toContain("DEFAULT_TARGET = 21");
+  });
+});
