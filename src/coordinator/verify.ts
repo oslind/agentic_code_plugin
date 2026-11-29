@@ -335,17 +335,30 @@ export function aboutOldFailures(missing: string[], oldLines: string[]): string[
 }
 
 /**
- * The lines a part's "found" quotes as added ("+ …") that are not in the drafts. Compared without whitespace; "..."
+ * Whether a piece of a part's "found" is copied code rather than prose: it starts with a declaration or statement
+ * word, or ends like a statement does. Run 34, same-file-parallel: "found" copied toFahrenheit without a "+", with
+ * `return (celsius * 9) / 5 + 32;`, and the draft said `return (c * 9) / 5 + 32;` (c is not defined there); no
+ * rule looked at a quote without a "+", and the run was called done.
+ */
+function codeLine(piece: string): boolean {
+  const t = piece.trim().replace(/^["'`]+|["'`]+$/g, "");
+  if (/^[A-Z][a-z]+\s+[a-z]+\s+[a-z]+/.test(t) && !/[;{]$/.test(t)) return false;
+  return /^(function|const|let|var|return|export|module\.exports|import|def|class|if|for|while|async)\b/.test(t) || /[;{]$/.test(t);
+}
+
+/**
+ * The lines a part's "found" quotes as added ("+ …"), or copies as code, that are not in the drafts (or, for code,
+ * in an output). Compared without whitespace; "..."
  * splits a quote into pieces. Nothing is reported when the drafts were cut for length, or the quote has no "+" line.
  * Run 21, readme-section: the model wrote three lines as one, with the text "\n+" between them ("+ ## Modes\n+ - Night
  * mode: 18°C"), or with " + " between them, and a correct quote was called missing three times. So a written-out
  * "\n" is a line break, and a piece that is not there whole is still there when each part between " + " is.
  */
-export function notInDrafts(found: string, drafts: string): string[] {
+export function notInDrafts(found: string, drafts: string, outputs: string[] = []): string[] {
   if (!drafts.trim() || drafts.includes("[… cut")) return [];
   const squeeze = (t: string) => t.replace(/\s+/g, "");
   const strip = (t: string) => t.replace(/^\+\s*/, "").replace(/^[{}();,\s]+|[{}();,\s]+$/g, "");
-  const have = squeeze(drafts.split("\n").filter((l) => !/^-(?!-)/.test(l.trim())).map((l) => l.replace(/^\s*\+\s?/, "")).join("\n"));
+  const have = squeeze([drafts.split("\n").filter((l) => !/^-(?!-)/.test(l.trim())).map((l) => l.replace(/^\s*\+\s?/, "")).join("\n"), ...outputs].join("\n"));
   // A quote mark that closes the whole quote is not part of the line.
   const there = (piece: string) => squeeze(piece).length < 8 || have.includes(squeeze(piece)) || have.includes(squeeze(piece.replace(/["'`]+$/, "")));
   const inParts = (piece: string) => {
@@ -356,7 +369,7 @@ export function notInDrafts(found: string, drafts: string): string[] {
     .replace(/\\r?\\n|\\n/g, "\n")
     .split(/\n|\.{3}|…/)
     .map((piece) => piece.trim().replace(/^["'`]+(?=\+)/, ""))
-    .filter((piece) => /^\+(?!\+)/.test(piece))
+    .filter((piece) => /^\+(?!\+)/.test(piece) || codeLine(piece))
     .map(strip)
     .filter((piece) => !there(piece) && !inParts(piece));
 }
@@ -456,7 +469,8 @@ export function guardVerification(
   // Run 20, fix-and-add-test: a fix-up had removed the new test, and the verdict was "done" with the part's "found"
   // quoting "+  'average of empty array': …", a line from an earlier round that was no longer in the drafts. A line
   // quoted as added ("+ …") must be in the drafts; a part whose quote is not there is not met.
-  const misquoted = parts.filter((p) => p.met && notInDrafts(p.found, ctx.drafts ?? "").length > 0);
+  const outputs = [...ctx.checks.map((c) => c.output), ...(ctx.failedCommands ?? []).map((c) => c.output), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.programRuns ?? []).map((r) => r.now)];
+  const misquoted = parts.filter((p) => p.met && notInDrafts(p.found, ctx.drafts ?? "", outputs).length > 0);
   // Run 20, rename-then-run-tests: "run the tests to check nothing broke" was marked not met with "4 passed, 1 failed",
   // and the one failure was there before the request. With no new failure by rule, a part that is unmet only because
   // of failing tests is not missing work.
@@ -465,7 +479,7 @@ export function guardVerification(
     ...parts
       .filter((p) => !p.met && !(noNewFailure && /\bfail/i.test(p.found)))
       .map((p) => `Not as asked: ${one(p.asked, 200)}${p.found.trim() ? ` (the drafts have: ${one(p.found, 160)})` : " (nothing in the drafts shows it)"}.`),
-    ...misquoted.map((p) => `Not as asked: ${one(p.asked, 200)} (the line quoted for it is not in the drafts: ${one(notInDrafts(p.found, ctx.drafts ?? "")[0]!, 120)}).`),
+    ...misquoted.map((p) => `Not as asked: ${one(p.asked, 200)} (the line quoted for it is not in the drafts: ${one(notInDrafts(p.found, ctx.drafts ?? "", outputs)[0]!, 120)}).`),
   ];
   const unmetKept = unmet.filter((m) => !aboutOldFailures([m], oldLines).length && !(ctx.userMessages ? unaskedFixes([m.replace(/^Not as asked: /, "")], [...ctx.userMessages, ctx.request ?? ""]).length : 0));
   // "not_done" that names nothing to do, with unmet parts: the parts are what is left.
@@ -491,7 +505,7 @@ export function guardVerification(
   // with "found" written as prose ("The test … was already present in test.js and passes"), so the rule above let
   // the rejected review go. Overruling a review needs every met part shown by a line that is really in the drafts
   // or in an output.
-  const real = confirmedBy([ctx.drafts ?? "", ...ctx.checks.map((c) => c.output), ...(ctx.failedCommands ?? []).map((c) => c.output), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.programRuns ?? []).map((r) => r.now)]);
+  const real = confirmedBy([ctx.drafts ?? "", ...outputs]);
   const shown = saysDone && parts.length > 0 && unmetKept.length === 0 && parts.every((p) => (p.met && real(p.found)) || (noNewFailure && /\bfail/i.test(p.found)));
   const reviewNote = rejected.length && shown && forced.length === 0 ? ` A review did not accept the drafts of ${rejected.map((t) => `"${one(t.title, 80)}"`).join(", ")}, but every part of your request is shown in the drafts, so nothing was sent back.` : "";
   if (!reviewNote) forced.push(...rejected.map((t) => `Finish "${t.title}": its review did not accept its drafts${t.notAccepted ? `: ${t.notAccepted.replace(/\s+/g, " ").slice(0, 200)}` : "."}`));

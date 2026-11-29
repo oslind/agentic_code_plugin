@@ -57,6 +57,22 @@ export function beforeTheRun(changes: Pick<PendingChange, "path" | "original">[]
   return out;
 }
 
+/**
+ * What the run changed in each file: its newest draft that is not rejected, compared with what the file held before
+ * the run's first change of it. Run 34, same-file-parallel: the first task's draft (with toFahrenheit) was accepted
+ * during the run, so the second task's draft had that as its original, and verification saw only a one-line rename
+ * as "all drafts of the run": the new functions were not new to it, and no rule looked at them.
+ */
+export function wholeRun(changes: PendingChange[]): Map<string, PendingChange> {
+  const first = new Map<string, string | null>();
+  const newest = new Map<string, PendingChange>();
+  for (const c of changes) {
+    if (!first.has(c.path)) first.set(c.path, c.original);
+    if (c.status !== "rejected" && c.status !== "reverted") newest.set(c.path, c);
+  }
+  return new Map([...newest].map(([path, c]) => [path, { ...c, original: first.get(path) ?? null }]));
+}
+
 /** The last lines a command printed, as plain text. */
 export function outputTail(output: string, lines = 12): string {
   return toPlainText(output).trim().split("\n").slice(-lines).join("\n").slice(0, 800);
@@ -267,9 +283,8 @@ export class Verifier {
         notAccepted: latest.has(t.id) ? reviews.get(t.id) : undefined,
       };
     });
-    // The newest draft of each file that is not rejected: what the user would get.
-    const newest = new Map<string, PendingChange>();
-    for (const ch of run.changes ?? []) if (ch.status !== "rejected" && ch.status !== "reverted") newest.set(ch.path, ch);
+    // The newest draft of each file that is not rejected (what the user would get), against the file before the run.
+    const newest = wholeRun(run.changes ?? []);
     const said = userMessagesOf(runScope(c.entries, runId)).join("\n");
     const ctx = {
       userMessages: userMessagesOf(runScope(c.entries, runId)),
@@ -650,8 +665,7 @@ export class Verifier {
   private async diagnoseBroken(conversationId: string, workspaceRoot: string, runId: string, v: Verification, userRequest: string | undefined, signal: AbortSignal): Promise<string> {
     if (!v.broken?.length || this.s.budget.exhausted(runId)) return "";
     const run = await this.tasks.load(runId);
-    const newest = new Map<string, PendingChange>();
-    for (const ch of run.changes ?? []) if (ch.status !== "rejected" && ch.status !== "reverted") newest.set(ch.path, ch);
+    const newest = wholeRun(run.changes ?? []);
     const files = [...newest.values()].map((c) => ({ path: c.path, original: c.original, proposed: c.proposed }));
     // Project files the failure names that no draft changed (a test that still expects the old value, say).
     const related: RelatedFile[] = [];
