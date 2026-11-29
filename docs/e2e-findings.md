@@ -470,7 +470,9 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
-## Run 37: all 53 on 52dd78d, paused by Oskar after 7 (2026-11-29)
+## Run 37: all 53 over four attempts (37 on 52dd78d, 37b, 37c, 37d on 0c89750), 52 of 53 (2026-11-29)
+
+Tally: 37 7/7, 37b 0/1 (stopped for a fix), 37c 29/30 (stopped for a fix), 37d 16/17 (20:55 to 23:48 CET, 172.9 min). Every scenario passed on its latest attempt except rename-then-run-tests (fixed in 4d94c8d). Run 38 is the first full 53 on one commit since.
 
 13:10 to 13:49 CET. 7 of 7 passed. Resumed at 16:04 as run 37b (the other 46).
 
