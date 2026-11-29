@@ -470,6 +470,14 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
+## Run 34: all 53 on 9f6ad14, stopped for a fix after 45, 43 of 45 (2026-11-29)
+
+01:30 to 08:15 CET (about 405 min). Run 33's false "verified" (parallel-changes) passed.
+
+- same-file-parallel, **false "verified"**: both planned tasks were told to export "all three" functions, so the toKelvin task also wrote toFahrenheit (with parameter `c`), and its draft was accepted during the run. The toFahrenheit task then renamed only the parameter to `celsius`; the body kept `c`, a ReferenceError. Verification's "all drafts of the run" was the newest draft against its own original, which was the first task's accepted file, so it showed a one-line rename: the new functions were not new to any rule, and "no test file mentions" did not appear. The verdict quoted toFahrenheit with `(celsius * 9)`, and the quote rule only looked at lines starting with "+". Fixed (3181254): verification and the diagnosis compare each file's newest draft with what it held before the run's first change (wholeRun in src/chat/verifier.ts), and a part's quote copied as code without "+" must be in the drafts or an output.
+- validate-input: "no mode" as a literal value again (model error, honest: not verified).
+- Open: the plan gave two tasks the same work ("all three"); the probe that runs new functions on examples from the user's words.
+
 ## Run 33: all 53 on fe366a7, stopped by Oskar after 12 (2026-11-29)
 
 11 of 12 passed (62 min). parallel-changes was a false "verified": median's odd case was `sorted[Math.floor(mid - 1)]` (the smallest value). The median task's review had asked for exactly the fix ("use Math.floor(mid) for the odd case"), but the rule that drops send-backs about functions nobody asked for read `Math.floor(` as a function `floor` and accepted the task. Verification then ignored the rule hints under the drafts (half-length index, functions no test calls) and said done. Fixed: a method call (`x.name(`) is not a project function, and the lines the task itself wrote count as asked for when a review is checked for unasked fixes. Open: a hint by rule that verification ignores; a probe that runs new functions on examples from the user's words would catch it without reading the code.
