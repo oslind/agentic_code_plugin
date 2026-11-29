@@ -80,3 +80,11 @@ describe("run 35, rename-then-run-tests: a quote that starts with its file name"
     expect(notInDrafts("src/convert.js: function toKelvin(f) {", drafts)).toEqual(["function toKelvin(f"]);
   });
 });
+
+describe("run 36, rename-then-run-tests: several quotes on one line, each with its file", () => {
+  it("compares each quote on its own", () => {
+    const drafts = "## src/index.js\n+ const fahrenheitToCelsius = convert.fahrenheitToCelsius;\n\n## test.js\n+ const { fahrenheitToCelsius } = require('./src/convert');\n";
+    expect(notInDrafts("src/index.js: const fahrenheitToCelsius = convert.fahrenheitToCelsius; , test.js: const { fahrenheitToCelsius } = require('./src/convert');", drafts)).toEqual([]);
+    expect(notInDrafts("src/index.js: const fahrenheitToCelsius = convert.fahrenheitToCelsius; and test.js: const { toCelsius } = require('./src/convert');", drafts)).toEqual(["const { toCelsius } = require('./src/convert'"]);
+  });
+});

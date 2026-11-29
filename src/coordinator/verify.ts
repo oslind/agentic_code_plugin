@@ -338,6 +338,7 @@ export function aboutOldFailures(missing: string[], oldLines: string[]): string[
  * A piece without the file name it starts with: run 35, rename-then-run-tests quoted "src/convert.js: function
  * fahrenheitToCelsius(f) {", and the name is not part of the line.
  */
+const FILE_QUOTE_START = /(?:\s*[,;]\s*|\s+and\s+|\s+)(?=(?:[\w.-]+[\\/])*[\w-]+\.[A-Za-z]\w{0,5}(?::\d+)?:\s)/;
 const withoutPath = (piece: string) => piece.trim().replace(/^[+]?\s*(?:[\w.-]+[\\/])*[\w-]+\.[A-Za-z]\w{0,5}(?::\d+)?\s*:\s+/, (m) => (m.trim().startsWith("+") ? "+ " : ""));
 
 /**
@@ -374,6 +375,8 @@ export function notInDrafts(found: string, drafts: string, outputs: string[] = [
   return found
     .replace(/\\r?\\n|\\n/g, "\n")
     .split(/\n|\.{3}|…/)
+    // Run 36, rename-then-run-tests: several quotes on one line, each with its file ("a.js: x; , b.js: y").
+    .flatMap((piece) => piece.split(FILE_QUOTE_START))
     .map((piece) => withoutPath(piece.trim().replace(/^["'`]+(?=\+)/, "")))
     .filter((piece) => /^\+(?!\+)/.test(piece) || codeLine(piece))
     .map(strip)
