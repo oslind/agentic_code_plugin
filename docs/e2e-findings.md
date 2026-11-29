@@ -470,6 +470,10 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
+## Run 37: all 53 on 52dd78d, paused by Oskar after 7 (2026-11-29)
+
+13:10 to 13:49 CET. 7 of 7 passed; the other 46 are still to run on this commit.
+
 ## Run 36: 6 scenarios x3 on 1119f84, 17 of 18 (2026-11-29)
 
 10:07 to 13:10 CET. research-sed passed 3/3 (run 35's wrong answer). No false "verified".
