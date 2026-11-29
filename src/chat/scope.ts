@@ -40,12 +40,15 @@ export function learnedSoFar(entries: ChatEntry[], maxChars = 3000): string | un
  * from sub-agents that changed files: verification gets those with their tasks.
  */
 export function researchFindings(scope: ChatEntry[], maxChars = 2000): string | undefined {
+  const lines = researchEntries(scope).map((e) => `- ${e.text.replace(/\s+/g, " ").slice(0, 800)}`);
+  return lines.join("\n").slice(0, maxChars) || undefined;
+}
+
+/** The research reports and answers before a run's plan, as written (line breaks kept, for their citations). */
+export function researchEntries(scope: ChatEntry[]): ChatEntry[] {
   const plan = scope.findIndex((e) => e.kind === "plan");
   const before = plan < 0 ? scope : scope.slice(0, plan);
-  const lines = before
-    .filter((e) => (e.kind === "report" && e.author !== "coordinator" && e.author !== "user") || (e.author === "coordinator" && e.tag === "from research"))
-    .map((e) => `- ${e.text.replace(/\s+/g, " ").slice(0, 800)}`);
-  return lines.join("\n").slice(0, maxChars) || undefined;
+  return before.filter((e) => (e.kind === "report" && e.author !== "coordinator" && e.author !== "user") || (e.author === "coordinator" && e.tag === "from research"));
 }
 
 const isPrompt = (e: ChatEntry) => e.author === "user" && e.kind !== "direct";

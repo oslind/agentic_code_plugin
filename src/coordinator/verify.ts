@@ -108,6 +108,8 @@ export interface VerifyContext {
    * section listed only night mode, and verification, which never saw the findings, called it done.
    */
   findings?: string;
+  /** The project's own lines around the places the findings cite, read by the extension (citedCode). Untrusted. */
+  findingsCode?: string;
   /** The project's trusted conventions (AGENTS.md, .clinerules), already fenced by conventionsText(). */
   conventions?: string;
 }
@@ -260,6 +262,12 @@ export function buildVerifyMessages(ctx: VerifyContext, contextWindow: number): 
   if (findings) {
     evidence.push(
       `What read-only sub-agents found in the project for this request. When the user asked for each, every or all of something, count the ones the findings name and the ones the drafts cover: one that the findings name and the drafts leave out is missing work, and its part is not met.\n${dataBlock("findings of the read-only sub-agents", findings)}`,
+    );
+  }
+  const code = fit(ctx.findingsCode, 1500);
+  if (code) {
+    evidence.push(
+      `Checked by rule: the project's own lines where the findings point, read from the files (numbered). The findings can miss a case; these lines cannot. When the user asked for each, every or all of something, count the cases in these lines (each branch of an if or a ? :, each case, each entry, the default too) as well, and a case they show that the drafts leave out is missing work.\n${dataBlock("the project's code at the lines the findings cite", code)}`,
     );
   }
   const tree = fit(ctx.fileTree, 1200);

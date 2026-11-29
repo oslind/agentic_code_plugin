@@ -5,6 +5,7 @@ import { changedExportShape, droppedImports, importProblems, isTestPath, lostExp
 import { escapeRegExp } from "../context/outline";
 import { OverlayFiles, pendingBase } from "../changes/overlay";
 import { WorkspaceSandbox } from "../tools/sandbox";
+import { citedCode } from "../context/citations";
 import { ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
 import { PendingChange, Task } from "../state/types";
@@ -27,7 +28,7 @@ import { ChatSession } from "./session";
 import { clip } from "./helpers";
 import { FailedCommand, failedCommandsOf } from "./synthesis";
 import { asksToFixFailures, failedBefore, failureLines, splitFailures, withAssertNotes } from "../checks/failures";
-import { researchFindings, runScope, userMessagesOf, userRequestOf } from "./scope";
+import { researchEntries, researchFindings, runScope, userMessagesOf, userRequestOf } from "./scope";
 import { promises as fs } from "fs";
 import * as path from "path";
 import { normalizeWorkspacePath } from "../tools/paths";
@@ -295,6 +296,7 @@ export class Verifier {
       round,
       fileTree: await this.host.fileTree(workspaceRoot, signal).catch(() => undefined),
       findings: researchFindings(runScope(c.entries, runId)),
+      findingsCode: await this.findingsCode(workspaceRoot, researchEntries(runScope(c.entries, runId)).map((e) => e.text).join("\n")),
       conventions: conventionsText(await this.host.skills?.(workspaceRoot).catch(() => undefined)),
       ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)), await this.entryPoints(workspaceRoot, run.changes ?? [], newest), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
     };
@@ -419,6 +421,13 @@ export class Verifier {
    * show there too were there before the request. Run 6 sent fix-ups after a test that had always failed,
    * outside the request, until it timed out. Commands that are also checks are left out: the checks cover them.
    */
+  /** The project's lines around the places the research findings cite, as the files are on disk (before the drafts). */
+  private async findingsCode(workspaceRoot: string, findings: string | undefined): Promise<string | undefined> {
+    if (!findings?.trim()) return undefined;
+    const files = await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined);
+    return files ? citedCode(findings, (p) => files.readFile(p).catch(() => undefined)).catch(() => undefined) : undefined;
+  }
+
   /** The project's test files with the pending drafts applied, for the "no test mentions it" fact. Undefined when unreadable. */
   /**
    * For a rename the user asked for everywhere: project files no draft touched that still use the old name,

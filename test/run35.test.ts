@@ -73,3 +73,30 @@ describe("run 37b, long-conversation: code an earlier answer quoted is kept thro
     expect(out).toContain("DEFAULT_TARGET = 21");
   });
 });
+
+import { citedCode } from "../src/context/citations";
+import { buildVerifyMessages } from "../src/coordinator/verify";
+
+describe("run 37c, readme-section: verification sees the code the findings cite", () => {
+  const thermostat = "const DEFAULT_TARGET = 21;\n\nfunction targetTemp(mode) {\n  return mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET;\n}\n\nmodule.exports = { targetTemp, DEFAULT_TARGET };\n";
+  const report = "The code defines one mode:\n\n- night mode: targets 18°C\n\nSource: src/thermostat.js:4: function targetTemp(mode) {\nSource: src/thermostat.js:5:   return mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET;";
+  const read = async (p: string) => (p === "src/thermostat.js" ? thermostat : undefined);
+
+  it("reads the cited lines with two lines around each, numbered", async () => {
+    const code = (await citedCode(report, read))!;
+    expect(code).toContain("## src/thermostat.js");
+    expect(code).toContain("1: const DEFAULT_TARGET = 21;");
+    expect(code).toContain("6: ");
+    expect(code).toContain("4:   return mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET;");
+    expect(code).not.toContain("7:");
+    expect(await citedCode("no citations here", read)).toBeUndefined();
+    expect(await citedCode("missing.js:3: x = 1", read)).toBeUndefined();
+  });
+
+  it("puts them in the verification prompt, fenced, with the counting rule", async () => {
+    const msgs = buildVerifyMessages({ request: "r", userMessages: ["Add a section called 'Modes' to README.md that lists each mode with its target temperature."], tasks: [], checks: [], round: 1, drafts: "## README.md\n+ ## Modes\n+ - night mode: 18°C", findings: report, findingsCode: await citedCode(report, read) } as never, 16000);
+    const text = msgs.map((m) => m.content).join("\n");
+    expect(text).toContain("the project's code at the lines the findings cite");
+    expect(text).toContain("the default too");
+  });
+});

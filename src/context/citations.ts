@@ -192,6 +192,42 @@ export function repeatsMisquote(checks: CitationCheck[], answer: string): Citati
   });
 }
 
+/**
+ * The project's own lines around the places a report cites (two before and two after each), as the files hold them,
+ * read by the extension, within `maxChars`. Run 37c, readme-section (and run 24): the research report cited
+ * `return mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET;` and listed one mode, the section listed one mode,
+ * and verification, which saw only the report, called "list each mode" done. Counting the cases needs the code.
+ */
+export async function citedCode(report: string, read: (path: string) => Promise<string | undefined>, maxChars = 1500): Promise<string | undefined> {
+  const texts = new Map<string, string[] | undefined>();
+  const spans = new Map<string, Set<number>>();
+  for (const c of citationsIn(report)) {
+    if (!texts.has(c.path)) texts.set(c.path, (await read(c.path).catch(() => undefined))?.split("\n"));
+    const lines = texts.get(c.path);
+    if (!lines) continue;
+    // Small models count lines badly: the line that holds the quote is the one meant.
+    const q = squeeze(c.quote);
+    const at = q.length >= 6 ? lines.findIndex((l) => squeeze(l).length > 0 && squeeze(l).includes(q)) + 1 : 0;
+    const line = at > 0 ? at : c.line;
+    const set = spans.get(c.path) ?? new Set<number>();
+    for (let n = line - 2; n <= line + 2; n++) if (n >= 1) set.add(n);
+    spans.set(c.path, set);
+  }
+  const parts: string[] = [];
+  let used = 0;
+  for (const [path, set] of spans) {
+    const lines = texts.get(path)!;
+    const nums = [...set].filter((n) => n <= lines.length).sort((a, b) => a - b);
+    if (!nums.length) continue;
+    const body = nums.map((n, i) => `${i > 0 && n !== nums[i - 1]! + 1 ? "…\n" : ""}${n}: ${lines[n - 1]!.slice(0, 200)}`).join("\n");
+    const block = `## ${path}\n${body}`;
+    if (used + block.length > maxChars) break;
+    parts.push(block);
+    used += block.length;
+  }
+  return parts.length ? parts.join("\n\n") : undefined;
+}
+
 /** One line for the answer: how many quoted sources the extension found in the files. Undefined when no report gave any. */
 export function sourcesNote(checks: CitationCheck[]): string | undefined {
   const found = checks.reduce((n, c) => n + c.found.length, 0);
