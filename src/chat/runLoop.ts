@@ -1,5 +1,5 @@
 import { escapeRegExp } from "../context/outline";
-import { checkCitations, sourcesNote } from "../context/citations";
+import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
 import { planRequest } from "../coordinator/planner";
 import { RunOutcome } from "../coordinator/orchestrator";
@@ -659,7 +659,10 @@ export class RunLoop {
     }
     // The lines of code the reports quote as sources, looked up in the files: said under the answer by rule.
     const projectFiles = await WorkspaceSandbox.create(c.workspaceRoot).catch(() => undefined);
-    const sources = projectFiles ? sourcesNote(await Promise.all(reports.map((r) => checkCitations(r.text, (p) => projectFiles.readFile(p).catch(() => undefined), () => projectFiles.listFiles("**", 2000))))) : undefined;
+    const cited = projectFiles ? await Promise.all(reports.map((r) => checkCitations(r.text, (p) => projectFiles.readFile(p).catch(() => undefined), () => projectFiles.listFiles("**", 2000)))) : [];
+    const sources = sourcesNote(cited);
+    // The files' own lines where the reports misquote them, so the answer is written from the file (run 35, research-sed).
+    const misquotes = misquoteFacts(cited);
     if (sources) this.host.log("info", sources);
     // How much of a many-file question was read, counted from the logs: the answer must say so (benchmark pass 1).
     // A file counts as checked only when a researcher opened it and a report says something about it: a file read
@@ -682,7 +685,7 @@ export class RunLoop {
     const coverageText = coverage ? coverageFact(coverage) : tooMany ? `Checked by rule: ${tooManyNote(tooMany, askedCut)} Your first sentence says that not every file was read.` : undefined;
     const synthesized = await synthesizeFindings(
       this.s.coordinatorProvider(c.workspaceRoot),
-      { question, reports, draft: draft?.reply, coverage: [coverageText, sorted && sortFact(sorted)].filter(Boolean).join("\n\n") || undefined, limitReached, failedCommands: runIds.length ? failedCommandsOf(runScope(c.entries, runIds[0]!)) : [], deniedCommands: [...new Set(runIds.flatMap((id) => [...this.s.deniedFor(id)]))] },
+      { question, reports, draft: draft?.reply, coverage: [coverageText, sorted && sortFact(sorted), misquotes].filter(Boolean).join("\n\n") || undefined, limitReached, failedCommands: runIds.length ? failedCommandsOf(runScope(c.entries, runIds[0]!)) : [], deniedCommands: [...new Set(runIds.flatMap((id) => [...this.s.deniedFor(id)]))] },
       { signal, onError: (m) => this.host.log("warn", m) },
     );
     const result = sorted && asked && !synthesized.fallback && !synthesized.cutOff ? { ...synthesized, text: withSortedFiles(synthesized.text, sorted, asked) } : synthesized;
@@ -699,6 +702,14 @@ export class RunLoop {
       this.s.changed();
       check = await review(result.text);
       signal.throwIfAborted();
+      // Run 35, research-sed: "no spelling mistakes" rested on a quote of README.md with the typo corrected, which the
+      // source check had found was not in the file, and the check called it answered. An answer that repeats a quote
+      // the file does not have is not verified; what is open is the file's real line.
+      const repeated = check ? repeatsMisquote(cited, result.text) : [];
+      if (check && repeated.length) {
+        this.host.log("info", `The answer repeats ${repeated.length} quoted line(s) that are not in the files: ${repeated.map((r) => `${r.path}:${r.line}`).join(", ")}.`);
+        check = { ...check, answered: false, missing: [...check.missing, ...repeated.map((r) => `Read ${r.path} line ${r.real!.line} again and answer from it as it is: the answer repeats a quote of it that is not in the file.`)] };
+      }
       // An answer about files nobody opened is not verified, whatever the check says.
       if (check && editAsked) check = { ...check, answered: false, missing: [...check.missing, "the request asks for a change, and research changed nothing"] };
       if (check && (coverage?.unread.length || coverage?.listCut || coverage?.skipped?.length || tooMany)) {

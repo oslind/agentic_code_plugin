@@ -70,3 +70,13 @@ describe("run 34: a copied code line without a '+' must be in the drafts", () =>
     expect(v.missing.join(" ")).toContain("return (celsius * 9) / 5 + 32");
   });
 });
+
+describe("run 35, rename-then-run-tests: a quote that starts with its file name", () => {
+  it("is compared without the name", () => {
+    const drafts = "## src/convert.js\n- function toCelsius(f) {\n+ function fahrenheitToCelsius(f) {\n  return ((f - 32) * 5) / 9;\n";
+    expect(notInDrafts("src/convert.js: function fahrenheitToCelsius(f) {", drafts)).toEqual([]);
+    expect(notInDrafts("src/convert.js:1: function fahrenheitToCelsius(f) {", drafts)).toEqual([]);
+    expect(notInDrafts("+ src/convert.js: function fahrenheitToCelsius(f) {", drafts)).toEqual([]);
+    expect(notInDrafts("src/convert.js: function toKelvin(f) {", drafts)).toEqual(["function toKelvin(f"]);
+  });
+});

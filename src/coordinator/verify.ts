@@ -335,13 +335,19 @@ export function aboutOldFailures(missing: string[], oldLines: string[]): string[
 }
 
 /**
+ * A piece without the file name it starts with: run 35, rename-then-run-tests quoted "src/convert.js: function
+ * fahrenheitToCelsius(f) {", and the name is not part of the line.
+ */
+const withoutPath = (piece: string) => piece.trim().replace(/^[+]?\s*(?:[\w.-]+[\\/])*[\w-]+\.[A-Za-z]\w{0,5}(?::\d+)?\s*:\s+/, (m) => (m.trim().startsWith("+") ? "+ " : ""));
+
+/**
  * Whether a piece of a part's "found" is copied code rather than prose: it starts with a declaration or statement
  * word, or ends like a statement does. Run 34, same-file-parallel: "found" copied toFahrenheit without a "+", with
  * `return (celsius * 9) / 5 + 32;`, and the draft said `return (c * 9) / 5 + 32;` (c is not defined there); no
  * rule looked at a quote without a "+", and the run was called done.
  */
 function codeLine(piece: string): boolean {
-  const t = piece.trim().replace(/^["'`]+|["'`]+$/g, "");
+  const t = withoutPath(piece).replace(/^["'`]+|["'`]+$/g, "");
   if (/^[A-Z][a-z]+\s+[a-z]+\s+[a-z]+/.test(t) && !/[;{]$/.test(t)) return false;
   return /^(function|const|let|var|return|export|module\.exports|import|def|class|if|for|while|async)\b/.test(t) || /[;{]$/.test(t);
 }
@@ -368,7 +374,7 @@ export function notInDrafts(found: string, drafts: string, outputs: string[] = [
   return found
     .replace(/\\r?\\n|\\n/g, "\n")
     .split(/\n|\.{3}|…/)
-    .map((piece) => piece.trim().replace(/^["'`]+(?=\+)/, ""))
+    .map((piece) => withoutPath(piece.trim().replace(/^["'`]+(?=\+)/, "")))
     .filter((piece) => /^\+(?!\+)/.test(piece) || codeLine(piece))
     .map(strip)
     .filter((piece) => !there(piece) && !inParts(piece));

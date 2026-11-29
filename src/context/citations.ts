@@ -1,3 +1,4 @@
+import { dataBlock } from "./untrusted";
 /**
  * Sources of research findings, looked up by code. A report is text a small model wrote, so a finding counts for
  * more when it names where it comes from as `path:line: the line of code`, and the extension finds that line in
@@ -13,6 +14,8 @@ export interface Citation {
   quote: string;
   /** Everything the report wrote after `path:line:`, when that is more than the quote (a quote in backticks). */
   said?: string;
+  /** For a citation not found in a file that could be read: the file's line most like the quote, as it really is. */
+  real?: { line: number; text: string };
 }
 
 export interface CitationCheck {
@@ -80,7 +83,8 @@ export async function checkCitations(report: string, read: (path: string) => Pro
       files.set(c.path, sourceOf(text));
     }
     const file = files.get(c.path);
-    (file !== undefined && quoted(file, c.quote) && !misquoted(file, c.said, c.quote) ? result.found : result.missing).push(c);
+    if (file !== undefined && quoted(file, c.quote) && !misquoted(file, c.said, c.quote)) result.found.push(c);
+    else result.missing.push(file ? { ...c, real: closestLine(file, c) } : c);
   }
   return result;
 }
@@ -90,9 +94,29 @@ interface Source {
   all: string;
   /** Each line of it without white space. */
   lines: string[];
+  /** Each line as it is. */
+  raw: string[];
 }
 
-const sourceOf = (t: string | undefined): Source | undefined => (t === undefined ? undefined : { all: squeeze(t), lines: t.split("\n").map(squeeze) });
+const sourceOf = (t: string | undefined): Source | undefined => (t === undefined ? undefined : { all: squeeze(t), lines: t.split("\n").map(squeeze), raw: t.split("\n") });
+
+/**
+ * The file's line that a quote not found in it most likely meant: the one that starts the same way for longest (12
+ * characters or more, without white space or backticks), else the line number given, when the file has it.
+ */
+function closestLine(file: Source, c: Citation): { line: number; text: string } | undefined {
+  const s = plain(c.said ?? c.quote);
+  let best = -1;
+  let most = 11;
+  file.lines.forEach((raw, i) => {
+    const l = raw.replace(/`/g, "");
+    let n = 0;
+    while (n < s.length && n < l.length && s[n] === l[n]) n++;
+    if (n > most) [best, most] = [i, n];
+  });
+  if (best < 0 && c.line >= 1 && c.line <= file.raw.length && file.lines[c.line - 1]) best = c.line - 1;
+  return best < 0 ? undefined : { line: best + 1, text: file.raw[best]!.trim().slice(0, 300) };
+}
 
 /**
  * Whether a quote is code from the file: part of the file, or a whole line of it with words added after it (a
@@ -129,11 +153,43 @@ function misquoted(file: Source, said: string | undefined, quote: string): boole
   });
 }
 
-const show = (c: Citation) => `${c.path}:${c.line}: ${c.quote.replace(/\s+/g, " ").slice(0, 100)}`;
+// Run 35, research-sed: the quote shown was the backticked "node test.js", which is in the file, and not the line
+// around it that was misquoted, so the researcher never saw what was wrong. The whole text is shown, with the line.
+const show = (c: Citation) => `${c.path}:${c.line}: ${(c.said ?? c.quote).replace(/\s+/g, " ").slice(0, 160)}${c.real ? `\n  The file's line ${c.real.line} reads: ${c.real.text.replace(/\s+/g, " ").slice(0, 160)}` : ""}`;
 
 /** What a researcher is told when lines it quoted are not in the files. Fixed wording around its own quotes. */
 export function citationFeedback(missing: Citation[]): string {
   return `Checked by rule: ${missing.length} line(s) you gave as a source are not in the file named:\n${missing.slice(0, 6).map((c) => `- ${show(c)}`).join("\n")}\nOpen the file again and copy the line exactly as it is there, or take the finding out of your report. Do not guess what a line says.`;
+}
+
+/**
+ * Said by rule to whoever writes or checks the answer: each quoted source that is not in its file, with the file's
+ * own line. The file's text is project data, so it is fenced. Run 35, research-sed: the reports quoted README.md's
+ * line with its typo corrected, twice, and the answer "no spelling mistakes" rested on exactly that quote.
+ */
+export function misquoteFacts(checks: CitationCheck[]): string | undefined {
+  const real = checks.flatMap((c) => c.missing).filter((c) => c.real).slice(0, 5);
+  if (!real.length) return undefined;
+  const lines = real.map((c) => `${c.path}:${c.line} was quoted as: ${(c.said ?? c.quote).replace(/\s+/g, " ").slice(0, 160)}\n${c.path} line ${c.real!.line} really reads: ${c.real!.text}`).join("\n\n");
+  return `Checked by rule: ${real.length} line(s) the reports quote are not in the files as quoted. Here is what each file really says there. Where the two differ, the file is right and the report is wrong: answer from the file's line, never from the quote.\n${dataBlock("quoted lines and the files' real lines", lines)}`;
+}
+
+/**
+ * The quotes not found in their files that the answer repeats (compared without white space and backticks, 12
+ * characters or more): the answer rests on a line that is not in the project.
+ */
+export function repeatsMisquote(checks: CitationCheck[], answer: string): Citation[] {
+  const a = plain(answer);
+  return checks.flatMap((c) => c.missing).filter((c) => {
+    if (!c.real) return false;
+    const q = plain(c.said ?? c.quote);
+    const real = plain(c.real.text);
+    // Only the part that differs from the file counts: a shared start is in the file too.
+    let n = 0;
+    while (n < q.length && q[n] === real[n]) n++;
+    const piece = q.slice(Math.max(0, n - 12), n + 12);
+    return piece.length >= 12 && q !== real && a.includes(piece);
+  });
 }
 
 /** One line for the answer: how many quoted sources the extension found in the files. Undefined when no report gave any. */

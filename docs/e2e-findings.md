@@ -470,6 +470,13 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
+## Run 35: run 34's 2 failures and 8 unrun scenarios on 3181254, 8 of 10 (2026-11-29)
+
+08:19 to 09:53 CET (94.0 min). validate-input, same-file-parallel and new-module-used-twice passed. Gates: 43 allowed, 2 held test changes accepted, nothing changed on disk before review.
+
+- research-sed, **wrong verified answer** ("no spelling mistakes"): the researcher quoted README.md line 3 with the typo corrected. The citation check found the misquote, but the send-back showed only the backticked part (`node test.js`), so the researcher dropped a full stop and kept "controller". The answer repeated the misquote, and the answer check called it answered. Fixed: a citation not found in a readable file carries the file's closest line (closestLine); the send-back shows the whole quote and that line; the answer writer gets each misquote with the file's real line (misquoteFacts, fenced); an answer that repeats a misquote is not verified, and what is open is the file's line (repeatsMisquote in runLoop).
+- rename-then-run-tests: not verified, from a false alarm of 3181254's quote check: "src/convert.js: function fahrenheitToCelsius(f) {" started with the file name. Fixed: a leading file name (and line) is not part of the quote.
+
 ## Run 34: all 53 on 9f6ad14, stopped for a fix after 45, 43 of 45 (2026-11-29)
 
 01:30 to 08:15 CET (about 405 min). Run 33's false "verified" (parallel-changes) passed.
