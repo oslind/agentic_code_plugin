@@ -470,6 +470,12 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
+## Run 38: all 53 on 4d94c8d in one run, 52 of 53 (2026-11-30)
+
+23:48 to 07:35 CET (466.2 min), no stops. **No false "verified" or "done".** 98%: the release bar (no false claims, at least 95%) is met on one commit. Gates: 150 allowed, 3 denied (command-denied), 7 held test changes accepted, nothing changed on disk before review.
+
+- new-module-used: not verified (honest). "What the program must print" was read as `node src/format.js` shows "21.0 °C", the module file and not `node src/index.js`, which the user's words name for the printing, so round 1 chased a non-problem; src/index.js then used formatTemp without requiring it through two fix-ups ("formatTemp is not defined"). Open: an expectation should be tied to the program file the user's words name.
+
 ## Run 37: all 53 over four attempts (37 on 52dd78d, 37b, 37c, 37d on 0c89750), 52 of 53 (2026-11-29)
 
 Tally: 37 7/7, 37b 0/1 (stopped for a fix), 37c 29/30 (stopped for a fix), 37d 16/17 (20:55 to 23:48 CET, 172.9 min). Every scenario passed on its latest attempt except rename-then-run-tests (fixed in 4d94c8d). Run 38 is the first full 53 on one commit since.

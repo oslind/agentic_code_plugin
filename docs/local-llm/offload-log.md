@@ -97,3 +97,4 @@ Every run of the end-to-end suite against a local model adds a line here (writte
 | 2026-11-29 15:04 | qwen3-8b-16k | e2e: run 37b, 1 of 46 (long-conversation), on 52dd78d, stopped for a fix | 0/1 passed, about 26 min, unloaded qwen3-8b-16k |
 | 2026-11-29 15:31 | qwen3-8b-16k | e2e: run 37c, 30 of 46 (long-conversation … plan-mode-holds-change), on 8d90511, stopped for a fix | 29/30 passed, about 263 min, unloaded qwen3-8b-16k |
 | 2026-11-29 22:48 | qwen3-8b-16k | e2e: run 37d, 17 scenarios (readme-section … new-module-used-twice), on 0c89750 | 16/17 passed, 172.9 min, unloaded qwen3-8b-16k |
+| 2026-11-30 06:35 | qwen3-8b-16k | e2e: all 53, on 4d94c8d, one run with no breaks | 52/53 passed, 466.2 min, unloaded qwen3-8b-16k |
