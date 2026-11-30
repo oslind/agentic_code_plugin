@@ -104,6 +104,15 @@ describe("running the program the drafts are part of (run 16)", () => {
     expect(withEntryPoints([], found)).toEqual([{ line: "node index.js", output: "" }]);
   });
 
+  it("runs the file the user's words say prints, even when it does not load the new code (run 38)", async () => {
+    const { verifier, root } = await setup("module.exports = { v: 1, w: 2 };\n");
+    await fs.mkdir(path.join(root, "src"), { recursive: true });
+    await fs.writeFile(path.join(root, "src/index.js"), "console.log('Target: 21 C');\n");
+    const drafted = new Map([["src/format.js", { path: "src/format.js", taskId: "t1", original: null, proposed: "function formatTemp(c) { return c.toFixed(1) + ' °C'; }\n", status: "pending" as const }]]);
+    const found = await (verifier as unknown as { entryPoints(r: string, c: unknown[], d: unknown, s: string): Promise<string[]> }).entryPoints(root, [...drafted.values()], drafted, "Create src/format.js with formatTemp. Use it in src/index.js to print the target.");
+    expect(found[0]).toBe("node src/index.js");
+  });
+
   it("blames the drafts when the program crashes with them and ran before", async () => {
     const { verifier, root, runId } = await setup("module.exports = { v: 1 };\n");
     await fs.writeFile(path.join(root, "index.js"), "const a = require('./a');\nconsole.log(a.v.toFixed(1));\n");

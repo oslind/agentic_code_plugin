@@ -11,7 +11,7 @@ import { TaskStore } from "../state/taskStore";
 import { PendingChange, Task } from "../state/types";
 import { CheckConfig, CheckResult, checkStatus, runAllChecks } from "../checks/runner";
 import { detectChecks } from "../checks/detect";
-import { Expectation, expectedOutput, ProgramRun, quotesSomething, unmetExpectations } from "../coordinator/expectedOutput";
+import { Expectation, expectedOutput, printingFiles, ProgramRun, quotesSomething, unmetExpectations } from "../coordinator/expectedOutput";
 import { BrokenCommand, causeLine, diagnose, Diagnosis, diagnosisNote, keptLine, namedPaths, RelatedFile } from "../coordinator/diagnose";
 import { isCheckAutoApproved } from "../tools/policy";
 import { COMMAND_RISK } from "../tools/commandGuard";
@@ -298,7 +298,7 @@ export class Verifier {
       findings: researchFindings(runScope(c.entries, runId)),
       findingsCode: await this.findingsCode(workspaceRoot, researchEntries(runScope(c.entries, runId)).map((e) => e.text).join("\n")),
       conventions: conventionsText(await this.host.skills?.(workspaceRoot).catch(() => undefined)),
-      ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)), await this.entryPoints(workspaceRoot, run.changes ?? [], newest), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
+      ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
     };
     let v: Verification;
     try {
@@ -476,9 +476,12 @@ export class Verifier {
    * CommonJS in an ES module project); verification only read the drafts. A program is a drafted script, or a common
    * entry file that loads a drafted module: a JavaScript file with no exports that does not wait for input or serve.
    */
-  private async entryPoints(workspaceRoot: string, changes: PendingChange[], drafted: Map<string, PendingChange>): Promise<string[]> {
+  private async entryPoints(workspaceRoot: string, changes: PendingChange[], drafted: Map<string, PendingChange>, said = ""): Promise<string[]> {
     const js = [...drafted.values()].filter((d) => /\.(c|m)?js$/i.test(d.path) && !isTestPath(d.path));
     if (!js.length) return [];
+    // Run 38, new-module-used: the file the user's words say prints is run first, whether or not it loads the new
+    // code (a named file that does not use it must show up as printing the wrong thing, not be skipped).
+    const named = printingFiles(said).filter((p) => /\.(c|m)?js$/i.test(p));
     try {
       const files = new OverlayFiles(await WorkspaceSandbox.create(workspaceRoot), pendingBase(changes));
       const read = async (p: string) => (await files.readFile(p, 256 * 1024).catch(() => undefined)) ?? undefined;
@@ -494,10 +497,16 @@ export class Verifier {
         // Not JSON: no entry from package.json.
       }
       const out: string[] = [];
-      for (const p of [...js.map((d) => d.path), ...fromPkg, "index.js", "main.js", "app.js", "src/index.js", "src/main.js", "src/app.js"]) {
-        if (out.includes(p) || out.length >= 2 || isTestPath(p) || !isSafeScriptPath(p)) continue;
+      for (const p of [...named, ...js.map((d) => d.path), ...fromPkg, "index.js", "main.js", "app.js", "src/index.js", "src/main.js", "src/app.js"]) {
+        if (out.includes(p) || out.length >= (named.length ? named.length + 1 : 2) || isTestPath(p) || !isSafeScriptPath(p)) continue;
         const text = drafted.get(p)?.proposed ?? (await read(p));
-        if (text === undefined || !isScript(text)) continue;
+        if (text === undefined) continue;
+        if (named.includes(p)) {
+          // Still a program and not a server or a prompt: the same check as for the others.
+          if (!/\.listen\s*\(|setInterval\s*\(|\breadline\b|process\.stdin|\bprompt\s*\(/.test(text)) out.push(p);
+          continue;
+        }
+        if (!isScript(text)) continue;
         const loadsDraft = drafted.has(p) || stems.some((st) => new RegExp(`(?:require\\s*\\(|from)\\s*["'][./]*(?:[\\w-]+/)*${escapeRegExp(st)}(?:\\.(?:c|m)?js)?["']`).test(text));
         if (loadsDraft) out.push(p);
       }

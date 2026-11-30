@@ -66,12 +66,56 @@ export function buildExpectationMessages(words: string, runs: ProgramRun[]): Cha
   ];
 }
 
-/** Keeps expectations for a listed command whose text is in the user's words (compared without white space). */
+const CODE_FILE = /(?:[\w.-]+\/)*[\w-]+\.(?:c|m)?[jt]s|(?:[\w.-]+\/)*[\w-]+\.py/g;
+const PRINTS = /\b(print|prints|printed|show|shows|output|outputs|display|displays|log|logs|console\.log|skriv(?:er)? ut|visa(?:r)?)\b/i;
+
+/**
+ * The code files the user's words name in a sentence that says something is printed or shown ("Use it in
+ * src/index.js to print the target"). Run 38, new-module-used: the expectation was put on `node src/format.js`, the
+ * new module, which prints nothing, while the words named src/index.js as the file that prints.
+ */
+export function printingFiles(words: string): string[] {
+  const out: string[] = [];
+  for (const sentence of words.split(/(?<=[.!?])\s+|\n+/)) {
+    if (!PRINTS.test(sentence)) continue;
+    for (const m of sentence.matchAll(CODE_FILE)) if (!out.includes(m[0]!)) out.push(m[0]!);
+  }
+  return out;
+}
+
+/** The code file a program line runs ("node src/index.js" gives src/index.js). */
+export function programFile(line: string): string | undefined {
+  return [...line.replace(/^\.\//, "").matchAll(CODE_FILE)].map((m) => m[0]!.replace(/^\.\//, "")).at(-1);
+}
+
+const sameFile = (a: string, b: string) => a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+
+/**
+ * Keeps expectations for a listed command whose text is in the user's words (compared without white space). When
+ * the words name the file that prints, an expectation is only about that file: one the model put on another listed
+ * program moves to the named one when exactly one listed program runs it, and is dropped otherwise. The model's
+ * pick is not taken on trust, and neither are the words: the named file counts only when it ran (see entryPoints).
+ */
 export function checkedExpectations(found: Expectation[], words: string, runs: ProgramRun[]): Expectation[] {
   const said = squeeze(words);
-  return found
-    .map((e) => ({ command: e.command.trim().replace(/^`|`$/g, ""), shows: e.shows.trim().replace(/^['"`“‘]+|['"`”’]+$/g, "") }))
-    .filter((e) => squeeze(e.shows).length >= 2 && said.includes(squeeze(e.shows)) && runs.some((r) => squeeze(r.line) === squeeze(e.command)));
+  const named = printingFiles(words);
+  const namedRuns = named.length ? runs.filter((r) => { const f = programFile(r.line); return !!f && named.some((n) => sameFile(f, n)); }) : [];
+  const out: Expectation[] = [];
+  for (const raw of found) {
+    const e = { command: raw.command.trim().replace(/^`|`$/g, ""), shows: raw.shows.trim().replace(/^['"`“‘]+|['"`”’]+$/g, "") };
+    if (squeeze(e.shows).length < 2 || !said.includes(squeeze(e.shows))) continue;
+    const run = runs.find((r) => squeeze(r.line) === squeeze(e.command));
+    if (!run) continue;
+    if (named.length) {
+      const f = programFile(run.line);
+      if (!f || !named.some((n) => sameFile(f, n))) {
+        if (namedRuns.length !== 1) continue;
+        e.command = namedRuns[0]!.line;
+      }
+    }
+    if (!out.some((o) => squeeze(o.command) === squeeze(e.command) && squeeze(o.shows) === squeeze(e.shows))) out.push(e);
+  }
+  return out;
 }
 
 export async function expectedOutput(provider: ModelProvider, words: string, runs: ProgramRun[], opts: { signal?: AbortSignal } = {}): Promise<Expectation[]> {
