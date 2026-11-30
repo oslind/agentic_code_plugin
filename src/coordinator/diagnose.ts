@@ -24,6 +24,8 @@ export interface BrokenCommand {
   output: string;
   /** Output on the project without the drafts, when it was run. */
   before?: string;
+  /** It ran fine but printed the wrong thing: passing or failing does not tell whether a fix works. */
+  printsWrong?: boolean;
 }
 
 export interface DraftFile {
@@ -46,6 +48,17 @@ export interface Cause {
   kind: CauseKind;
   why: string;
   fix: string;
+  /** The exact line that should stand where the quoted one is, when the fix is one line. */
+  line?: string;
+  /** What happened when code put `line` in a copy of the project and ran the failing commands again. */
+  tried?: Trial;
+}
+
+/** A diagnosed one-line fix, tried by code on a copy of the project with all drafts. */
+export interface Trial {
+  works: boolean;
+  /** The failure lines that are still there with the fix, when it does not work. */
+  still?: string;
 }
 
 export const diagnosisSchema = z.object({
@@ -59,6 +72,7 @@ export const diagnosisSchema = z.object({
           .describe("added: a line the changes added or changed (+). removed: a line the changes removed (-) that the code still needs. unchanged: a line the changes did not touch that still expects the old behaviour the user asked to change, such as a test of the old value"),
         why: z.string().min(1).max(400).describe("How this line causes the error in the output, in one sentence"),
         fix: z.string().min(1).max(400).describe("What the file needs instead, concretely: the line to put back, or what the line should say"),
+        line: z.string().max(400).optional().describe("The exact code line that should replace the quoted line, when the fix is one line (it may hold more than one statement). Leave out when it is not."),
       }),
     )
     .max(4)
@@ -70,7 +84,7 @@ const SYSTEM = `You investigate why a command fails after code changes. You get 
 - Read the error or the wrong output with the changes, and find where it comes from: a line that was added or changed (+), a line that was removed (-) that the code still needs, or a line the changes did not touch that still expects the old behaviour (for example a test that checks the old value).
 - The user asked for the changes. A line that does what the user asked is never the cause, and the fix is never to undo what the user asked: when a test or other code still expects the old behaviour, that line is the cause (unchanged), and its fix is to make it expect what the user asked for.
 - Quote that one line exactly, without a + or - sign, and say which kind it is.
-- Say what the file needs instead, concretely (for example the exact line to put back, or the new expected value).
+- Say what the file needs instead, concretely (for example the exact line to put back, or the new expected value). When one line fixes it, also give that exact line: the fix is tried on a copy of the project before anyone works on it.
 - Only use the diff, the outputs and the files shown. If they do not show the cause, return no causes. A failure that is in the output without the changes too was there before: it is not a cause.
 
 ${DATA_RULE}`;
@@ -97,6 +111,8 @@ export interface DiagnosisInput {
   broken: BrokenCommand[];
   files: DraftFile[];
   related?: RelatedFile[];
+  /** Fixes an earlier diagnosis gave that were tried by code and did not remove the failure. */
+  failedFixes?: Cause[];
 }
 
 export function buildDiagnosisMessages(input: DiagnosisInput, contextWindow: number): ChatMessage[] {
@@ -113,9 +129,15 @@ export function buildDiagnosisMessages(input: DiagnosisInput, contextWindow: num
   const unchanged = related.length
     ? `\n\nFiles the changes did not touch that the failure names:\n${related.map((r) => dataBlock(`${r.path} (not changed)`, truncateToTokens(r.text, each) ?? r.text.slice(0, each * 3))).join("\n\n")}`
     : "";
+  // Run 39, validate-input: the first fix (`mode === undefined || mode !== 'no mode' && …`) still threw for no mode,
+  // and a whole fix-up round went on it. A fix code tried and saw fail is shown, with what it still printed.
+  const failed = (input.failedFixes ?? []).filter((c) => c.line && c.tried && !c.tried.works).slice(0, 3);
+  const tried = failed.length
+    ? `\n\nFixes already tried on a copy of the project, which did NOT remove the failure (do not give them again):\n${failed.map((c) => dataBlock(`tried in ${c.path}`, `Replaced: ${c.quote.trim()}\nWith: ${c.line!.trim()}\nStill failing: ${c.tried!.still ?? "(same failure)"}`)).join("\n\n")}`
+    : "";
   return [
     { role: "system", content: SYSTEM },
-    { role: "user", content: `${head}\n\nWhat the changes did:\n${diffs(input.files, room - relatedRoom)}${unchanged}\n\n${DATA_REMINDER} Which line causes the new failure?` },
+    { role: "user", content: `${head}\n\nWhat the changes did:\n${diffs(input.files, room - relatedRoom)}${unchanged}${tried}\n\n${DATA_REMINDER} Which line causes the new failure?` },
   ];
 }
 
@@ -207,7 +229,7 @@ export async function diagnose(provider: ModelProvider, input: DiagnosisInput, o
   if (!input.broken.length || !input.files.length) return { causes: [], kept: [] };
   const res = await callStructured({ maxTokens: VERDICT_MAX_TOKENS, provider, messages: buildDiagnosisMessages(input, provider.contextWindow), schema: diagnosisSchema, schemaName: "diagnosis", signal: opts.signal });
   const checked = checkedCauses(
-    res.causes.map((c) => ({ ...c, path: c.path.trim() })),
+    res.causes.map((c) => ({ ...c, path: c.path.trim(), line: c.line?.trim() || undefined })),
     input.files,
     input.related,
   );
@@ -224,7 +246,34 @@ export async function diagnose(provider: ModelProvider, input: DiagnosisInput, o
 /** How a cause's line is described to the planner and in the chat. */
 export function causeLine(c: Cause, max = 200): string {
   const what = c.kind === "removed" ? "was removed" : c.kind === "added" ? "was added or changed" : "was not changed and still expects the old behaviour";
-  return `${c.path}: the line \`${c.quote.trim().slice(0, max)}\` ${what}. ${c.why.trim()} Fix: ${c.fix.trim()}`;
+  return `${c.path}: the line \`${c.quote.trim().slice(0, max)}\` ${what}. ${c.why.trim()} Fix: ${c.fix.trim()}${trialLine(c, max)}`;
+}
+
+/** What code saw when it tried the cause's one-line fix, said by rule. */
+function trialLine(c: Cause, max: number): string {
+  if (!c.line || !c.tried) return "";
+  const line = `\`${c.line.slice(0, max)}\``;
+  return c.tried.works
+    ? ` Tried by code on a copy with all drafts: with ${line} in place of that line, the failing command no longer fails. Use exactly this line.`
+    : ` Tried by code on a copy with all drafts: ${line} does NOT fix it, the command still fails${c.tried.still ? `: ${c.tried.still.slice(0, max)}` : ""}. Do not use that line; find a change that makes the command pass.`;
+}
+
+/**
+ * The file with the cause's one-line fix in place of the quoted line, kept at that line's indent, for a trial on a
+ * copy. Only for a line that is there now (added or unchanged): a removed line has no place to stand in.
+ */
+export function patchedFile(c: Cause, files: DraftFile[], related: RelatedFile[] = []): { path: string; text: string } | undefined {
+  if (!c.line || c.kind === "removed") return undefined;
+  const q = squeeze(c.quote.replace(/^[+-]\s?/, ""));
+  const f = byPath(files, c.path);
+  const text = f ? f.proposed : byPath(related, c.path)?.text;
+  const path = f?.path ?? byPath(related, c.path)?.path;
+  if (text === undefined || !path) return undefined;
+  const lines = text.split("\n");
+  const at = lines.findIndex((l) => squeeze(l).includes(q));
+  if (at < 0 || squeeze(lines[at]!) === squeeze(c.line)) return undefined;
+  lines[at] = `${/^\s*/.exec(lines[at]!)![0]}${c.line.trim()}`;
+  return { path, text: lines.join("\n") };
 }
 
 /** The fix-up planner's note: the checked causes, each with its fix and the command to run after it. */

@@ -12,7 +12,7 @@ import { PendingChange, Task } from "../state/types";
 import { CheckConfig, CheckResult, checkStatus, runAllChecks } from "../checks/runner";
 import { detectChecks } from "../checks/detect";
 import { Expectation, expectedOutput, printingFiles, ProgramRun, quotesSomething, unmetExpectations } from "../coordinator/expectedOutput";
-import { BrokenCommand, causeLine, diagnose, Diagnosis, diagnosisNote, keptLine, namedPaths, RelatedFile } from "../coordinator/diagnose";
+import { BrokenCommand, Cause, causeLine, diagnose, Diagnosis, diagnosisNote, DraftFile, keptLine, namedPaths, patchedFile, RelatedFile } from "../coordinator/diagnose";
 import { isCheckAutoApproved } from "../tools/policy";
 import { COMMAND_RISK } from "../tools/commandGuard";
 import { ConversationStore } from "./conversationStore";
@@ -320,7 +320,7 @@ export class Verifier {
     for (const { expectation: e, run } of unmetExpectations(await this.expectations(workspaceRoot, runId, said, ctx.programRuns, signal), ctx.programRuns ?? [])) {
       const note = `Checked by rule: \`${e.command}\` should print ${JSON.stringify(e.shows)} (from your request), but with the drafts it printed: ${run.now.replace(/\s+/g, " ").trim().slice(0, 200)}`;
       v = { ...v, verified: false, missing: [...v.missing, `Make \`${e.command}\` print ${JSON.stringify(e.shows)} as the user asked; with the drafts it printed: ${run.now.replace(/\s+/g, " ").trim().slice(0, 160)}`], adjusted: v.adjusted ? `${v.adjusted} ${note}` : note };
-      broken.push({ line: e.command, output: `It should print ${JSON.stringify(e.shows)} (from the user's request), and it printed:\n${run.now}`, before: run.before });
+      broken.push({ line: e.command, output: `It should print ${JSON.stringify(e.shows)} (from the user's request), and it printed:\n${run.now}`, before: run.before, printsWrong: true });
     }
     if (!v.verified && broken.length) v = { ...v, broken };
     signal.throwIfAborted();
@@ -706,6 +706,7 @@ export class Verifier {
       this.host.log("warn", `The diagnosis before the fix-up failed: ${(err as Error).message}`);
       return "";
     }
+    found = await this.withTriedFixes(conversationId, workspaceRoot, runId, found, { userWords: userRequest, broken: v.broken, files, related }, signal);
     const { causes, kept } = found;
     this.host.log("info", `Diagnosis before the fix-up: ${causes.length ? causes.map((c) => `${c.path}: ${c.quote.trim().slice(0, 80)}`).join("; ") : "no cause found in the diffs"}.${kept.length ? ` Kept as the requested change: ${kept.map((k) => `${k.path}: ${k.quote.slice(0, 80)}`).join("; ")}.` : ""}`);
     if (!causes.length && !kept.length) return "";
@@ -716,6 +717,90 @@ export class Verifier {
       text: `I compared the failing output with and without the drafts and read what changed.${causes.length ? ` The cause:\n${causes.map((c) => `- ${causeLine(c, 160)}`).join("\n")}` : ""}${kept.length ? `\n${kept.map((k) => `- ${keptLine(k, 160)}`).join("\n")}` : ""}`,
     });
     return diagnosisNote(causes, v.broken, kept);
+  }
+
+  /**
+   * Run 39, validate-input: the diagnosis named the right line, but its fix (`mode === undefined || mode !== 'no mode'
+   * && …`) still threw for no mode; the planner copied it into a fix-up, and a whole round went on it before the
+   * second diagnosis gave a fix that worked. Before any fix-up works on a diagnosed one-line fix, code puts that line
+   * in a copy of the project with all drafts and runs the failing commands again. A fix that does not remove the
+   * failure goes back to the investigator once, with what it still printed; whatever is handed on says by rule
+   * whether it was tried and worked. The commands are the ones this verification ran (and the user approved) on
+   * copies already; one that ran but printed the wrong thing is not tried, since passing does not show a fix.
+   */
+  private async withTriedFixes(
+    conversationId: string,
+    workspaceRoot: string,
+    runId: string,
+    found: Diagnosis,
+    input: { userWords?: string; broken: BrokenCommand[]; files: DraftFile[]; related: RelatedFile[] },
+    signal: AbortSignal,
+  ): Promise<Diagnosis> {
+    if (input.broken.some((b) => b.printsWrong) || !found.causes.some((c) => patchedFile(c, input.files, input.related))) return found;
+    await this.tryFixes(conversationId, workspaceRoot, runId, found.causes, input, signal);
+    const failed = found.causes.filter((c) => c.tried && !c.tried.works);
+    if (!failed.length || found.causes.some((c) => c.tried?.works) || this.s.budget.exhausted(runId)) return found;
+    let again: Diagnosis;
+    try {
+      again = await diagnose(this.s.coordinatorProvider(workspaceRoot, runId), { ...input, failedFixes: failed }, { signal });
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.host.log("warn", `The second diagnosis, after a tried fix did not work, failed: ${(err as Error).message}`);
+      return found;
+    }
+    if (!again.causes.length) return found;
+    await this.tryFixes(conversationId, workspaceRoot, runId, again.causes, input, signal);
+    return { causes: again.causes, kept: [...found.kept, ...again.kept.filter((k) => !found.kept.some((o) => o.path === k.path && o.quote === k.quote))] };
+  }
+
+  /** Tries each cause's one-line fix on its own fresh copy with all drafts; sets `tried` on the causes it could try. */
+  private async tryFixes(conversationId: string, workspaceRoot: string, runId: string, causes: Cause[], input: { broken: BrokenCommand[]; files: DraftFile[]; related: RelatedFile[] }, signal: AbortSignal): Promise<void> {
+    const root = await this.host.openFolder(workspaceRoot);
+    if (!root) return;
+    const commands = input.broken.slice(0, 2);
+    // Every file a fix may stand in, as it is now; then the one patched line on top.
+    const now = new Map([...pendingBase((await this.tasks.load(runId)).changes), ...input.files.map((f) => [f.path, f.proposed] as const)]);
+    // Only the commands this verification already ran on copies (and so were approved for this run).
+    const ran = new Set(commands.map((b) => b.line));
+    for (const [i, c] of causes.slice(0, 3).entries()) {
+      const patch = patchedFile(c, input.files, input.related);
+      if (!patch) continue;
+      const copy = new ScratchCopy(root, [`fixtry-${runId.slice(0, 8)}-${i}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
+      try {
+        const results = await runAllChecks(
+          commands.map((b, n) => ({ name: `fix trial ${n + 1}`, command: b.line })),
+          () => copy.sync(new Map([...now, [patch.path, patch.text]])),
+          signal,
+          (check) => Promise.resolve(ran.has(check.command)),
+          this.host.terminal?.(workspaceRoot),
+        );
+        if (results.length < commands.length || results.some((r) => r.skipped)) continue;
+        const left = results.flatMap((r, n) => {
+          if (r.passed) return [];
+          const b = commands[n]!;
+          // Failing only the way it did before the drafts counts as fixed: that failure is not this request's.
+          if (b.before !== undefined && failedBefore(r.output, { passed: b.before === "", output: b.before }) === "before") return [];
+          const added = b.before !== undefined ? splitFailures(r.output, { passed: b.before === "", output: b.before }).added : [];
+          const thrown = /^\s*(?:Uncaught\s+)?\w*Error\b.*$/m.exec(r.output)?.[0]?.trim();
+          return [`\`${b.line}\`: ${(added.length ? added.slice(0, 3).join(" | ") : thrown ?? outputTail(r.output) ?? "fails").slice(0, 300)}`];
+        });
+        c.tried = left.length ? { works: false, still: left.join("; ") } : { works: true };
+        this.host.log("info", `Tried the diagnosed fix in ${patch.path} (${c.line!.slice(0, 80)}): ${left.length ? `still fails: ${c.tried.still}` : "the failing commands pass"}.`);
+        await this.s.append(conversationId, {
+          author: "coordinator",
+          runId,
+          // Not a command entry: the run was on a patched copy, not the drafts, so it must never count as the
+          // command's latest result (failedCommandsOf) and make the final reply say it passes.
+          tag: "fix trial",
+          text: `Tried the diagnosed fix on a copy of the project with all drafts (\`${c.line!.slice(0, 120)}\` in place of \`${c.quote.trim().slice(0, 120)}\` in ${patch.path}): ${left.length ? `${commands.map((b) => `\`${b.line}\``).join(" and ")} still fails, so it is not handed on as the fix.` : "the failing command passes with it. Nothing is changed yet: a fix-up makes the change as a draft."}`,
+        });
+      } catch (err) {
+        if (signal.aborted) throw err;
+        this.host.log("warn", `Could not try the diagnosed fix: ${(err as Error).message}`);
+      } finally {
+        await copy.remove().catch(() => undefined);
+      }
+    }
   }
 
   /** Plans fix-up tasks for what verification found left, and adds them to the run. Returns the tasks added. */
