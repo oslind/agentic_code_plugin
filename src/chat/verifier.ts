@@ -22,7 +22,7 @@ import { isReadOnlyPlan } from "./coordinatorChat";
 import { commandEventData } from "../worker/worker";
 import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } from "../coordinator/review";
 import { filesMentioning } from "../context/outline";
-import { conventionsText } from "../skills/catalog";
+import { conventionFilesOf, conventionsText } from "../skills/catalog";
 import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
 import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, partsLeftOut, Proposal, proposeAcceptance, uselessBefore } from "../coordinator/acceptance";
 import { ChatHost, RunHooks } from "./host";
@@ -343,6 +343,7 @@ export class Verifier {
     // The newest draft of each file that is not rejected (what the user would get), against the file before the run.
     const newest = wholeRun(run.changes ?? []);
     const said = userMessagesOf(runScope(c.entries, runId)).join("\n");
+    const catalog = await this.host.skills?.(workspaceRoot).catch(() => undefined);
     const ctx = {
       userMessages: userMessagesOf(runScope(c.entries, runId)),
       request: run.request,
@@ -353,7 +354,7 @@ export class Verifier {
       fileTree: await this.host.fileTree(workspaceRoot, signal).catch(() => undefined),
       findings: researchFindings(runScope(c.entries, runId)),
       findingsCode: await this.findingsCode(workspaceRoot, researchEntries(runScope(c.entries, runId)).map((e) => e.text).join("\n")),
-      conventions: conventionsText(await this.host.skills?.(workspaceRoot).catch(() => undefined)),
+      conventions: conventionsText(catalog),
       ...(await this.unchanged(workspaceRoot, newest, said)),
       // The acceptance checks are judged by their own runs above. Their script files exist only in those copies, so
       // run anywhere else they would fail on a missing file.
@@ -362,6 +363,9 @@ export class Verifier {
       // What the checks that ran say nothing about: a drafted file none of the passing ones is about, and a check
       // that was written for the request and could not be used. A result with either is not verified as a whole.
       ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && a.files.includes(path))), leftOut: run.acceptanceLeftOut ?? [] } : {}),
+      // And the project's trusted conventions, which the drafts have to follow and no check written from the user's
+      // words is about (run 49, project-skill-trusted).
+      ...(acceptance.length && newest.size ? { conventionFiles: conventionFilesOf(catalog) } : {}),
     };
     let v: Verification;
     if (acceptance.some((a) => !a.passed)) {
@@ -398,7 +402,7 @@ export class Verifier {
     signal.throwIfAborted();
     // What may be said about the work is decided in one place (claimOf): "verified" is for what a program showed.
     const claim = claimOf(v);
-    this.host.log("info", `Verification ${round + 1}: ${claim.level.replace("_", " ")}${claim.level === "partly_verified" ? ` (no check was run for ${[...(v.unchecked ?? []), ...(v.leftOut ?? []).map((d) => `"${d.what}"`)].join(", ")})` : ""}.${v.adjusted ? ` ${v.adjusted}` : ""}`);
+    this.host.log("info", `Verification ${round + 1}: ${claim.level.replace("_", " ")}${claim.level === "partly_verified" ? ` (no check was run for ${[...(v.unchecked ?? []), ...(v.leftOut ?? []).map((d) => `"${d.what}"`), ...(v.conventionFiles ?? []).map((f) => `the conventions in ${f}`)].join(", ")})` : ""}.${v.adjusted ? ` ${v.adjusted}` : ""}`);
     const left = v.missing.length ? `\n\nStill left:\n${v.missing.map((m) => `- ${m}`).join("\n")}` : "";
     await this.s.append(conversationId, {
       author: "coordinator",
@@ -535,6 +539,7 @@ export class Verifier {
     await this.tasks.log({ runId, type: "acceptance_planned", message: `${kept.length} check(s)`, data: { kept: kept.map((k) => ({ id: k.id, what: k.what, command: k.command, prints: k.prints, script: k.script?.code })), dropped, ...(restored.length ? { restored } : {}), ...(narrowed.length ? { narrowed } : {}) } });
     this.host.log("info", `Done when: ${kept.map((k) => `check ${k.id} \`${k.command}\` (${k.what})`).join("; ")}.${dropped.length ? ` Left out: ${dropped.map((d) => `${d.what} (${d.why})`).join("; ")}.` : ""}`);
     const scriptsShown = kept.filter((k) => k.script).map((k) => `${k.script!.file}:\n${fenced(k.script!.code)}`);
+    const conventionFiles = conventionFilesOf(await this.host.skills?.(workspaceRoot).catch(() => undefined));
     await this.s.append(conversationId, {
       author: "coordinator",
       runId,
@@ -545,6 +550,7 @@ export class Verifier {
         ...scriptsShown,
         // Said up front: what these checks will not show, so "verified" later is not read as more than it is.
         ...(leftOut.length ? [`I also wrote ${leftOut.length === 1 ? "a check" : `${leftOut.length} checks`} that I cannot use, so no check will be run for ${leftOut.length === 1 ? "that part" : "those parts"} of your request and ${leftOut.length === 1 ? "it" : "they"} will be checked by reading only:\n${leftOut.map((d) => `- ${d.what} (${d.why})`).join("\n")}`] : []),
+        ...(conventionFiles.length ? [`The checks are written from your words only. Whether the drafts follow the project's conventions in ${conventionFiles.join(" and ")} will be checked by reading.`] : []),
         "A check is my reading of your request and can be wrong. If one asks for something you did not, say so.",
       ].join("\n\n"),
     });

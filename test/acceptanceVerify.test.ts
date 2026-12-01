@@ -157,6 +157,37 @@ describe("a check written from the request, at verification", () => {
     expect(factsOnlyVerification({ checks: [], tasks: [done], acceptance: [ran(1, true)], unchecked: ["src/cli.js"] }, "the model call failed").unchecked).toEqual(["src/cli.js"]);
   });
 
+  // Run 49, project-skill-trusted: the check (toKelvin(0) returns 273.15) went from failing to passing and was about
+  // the one drafted file, so the bar was green, and toKelvin had no JSDoc comment, which the trusted AGENTS.md asks for.
+  it("does not call a result verified as a whole when the project has trusted conventions: no check written from the user's words is about them", () => {
+    const base = { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [ran(1, true)], unchecked: [], leftOut: [] };
+    expect(claimOf(guardVerification({ verdict: "done", verified: "It is there.", missing: [] }, base)).level).toBe("verified");
+
+    const withRules = guardVerification({ verdict: "done", verified: "It is there.", missing: [] }, { ...base, conventionFiles: ["AGENTS.md"] });
+    expect(withRules.verified).toBe(true);
+    expect(withRules.conventionFiles).toEqual(["AGENTS.md"]);
+    expect(claimOf(withRules)).toMatchObject({
+      level: "partly_verified",
+      status: "unverified",
+      tag: "partly verified",
+      bar: "Done, partly verified by running a check written from your request: the project's conventions in AGENTS.md were checked by reading only.",
+      lead: "Partly verified by running: the check passes for what it is about, but no check was run for the project's conventions in AGENTS.md. That part is done only as far as I can read the drafts.",
+    });
+    expect(claimOf(withRules).verdict).toMatch(/^PARTLY VERIFIED BY RUNNING: a check written from the request passes on the drafts, but no check was run for the project's conventions in AGENTS\.md; that part was only read\./);
+    expect(claimOf({ ...withRules, conventionFiles: ["AGENTS.md", ".clinerules"] }).bar).toBe("Done, partly verified by running a check written from your request: the project's conventions in AGENTS.md and .clinerules were checked by reading only.");
+
+    // With the other things no check was run for, in one list.
+    const all = guardVerification({ verdict: "done", verified: "It is there.", missing: [] }, { ...base, unchecked: ["src/cli.js"], leftOut: [{ what: "node src/cli.js prints the slug", why: "its output is not in your words" }], conventionFiles: ["AGENTS.md"] });
+    expect(claimOf(all).bar).toBe("Done, partly verified by running a check written from your request: src/cli.js, a part whose check could not be used, and the project's conventions in AGENTS.md were checked by reading only.");
+    expect(claimOf({ ...all, leftOut: undefined }).bar).toBe("Done, partly verified by running a check written from your request: src/cli.js, and the project's conventions in AGENTS.md were checked by reading only.");
+
+    // Nothing was run at all: read, as before, and the conventions change nothing about that.
+    const read = guardVerification({ verdict: "done", verified: "It is there.", missing: [] }, { checks: [], tasks: [done], drafts: DRAFTS, conventionFiles: ["AGENTS.md"] });
+    expect(claimOf(read).level).toBe("read");
+    // A check that still fails stays not verified, by rule.
+    expect(claimOf(unmetVerification({ checks: [], tasks: [done], drafts: DRAFTS, acceptance: [ran(1, false)], conventionFiles: ["AGENTS.md"] })).level).toBe("not_verified");
+  });
+
   it("tells the reader which drafted files and which parts no check was run for, by rule and fenced", () => {
     const ctx = { userMessages: ["add slugify and use it in src/cli.js"], request: "add slugify", tasks: [done], drafts: DRAFTS, checks: [], round: 0, acceptance: [ran(1, true)] };
     const text = (extra: object) => buildVerifyMessages({ ...ctx, ...extra }, 16384).map((m) => m.content).join("\n");

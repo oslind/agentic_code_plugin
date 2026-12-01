@@ -82,6 +82,15 @@ export function isConventionSkill(s: Pick<Skill, "source" | "file">): boolean {
 }
 
 /**
+ * Which of the project's trusted convention files are in force, by fixed names only ("AGENTS.md", ".clinerules"):
+ * the names go into the bar and the final reply's prompt, so no file name from the project is passed on.
+ */
+export function conventionFilesOf(catalog: SkillCatalog | undefined): string[] {
+  const conventions = (catalog?.skills ?? []).filter(isConventionSkill);
+  return [...new Set(conventions.map((s) => (s.file === "AGENTS.md" ? "AGENTS.md" : ".clinerules")))];
+}
+
+/**
  * The project's trusted conventions, fenced, for the coordinator's review and
  * verification: the sub-agents follow them, so the checks must know them too.
  * Run 9: a JSDoc placed inside the function body was accepted, because the

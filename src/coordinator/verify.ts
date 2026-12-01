@@ -147,6 +147,11 @@ export interface VerifyContext {
   unchecked?: string[];
   /** Checks written for the request that could not be used, with why: parts of the request nothing was run for. Untrusted. */
   leftOut?: { what: string; why: string }[];
+  /**
+   * With acceptance checks and drafts: the project's trusted convention files in force, by their fixed names
+   * (conventionFilesOf). The checks are written from the user's words, so nothing was run for the conventions.
+   */
+  conventionFiles?: string[];
 }
 
 /** Why the user has to look at the work themselves when verification could not name anything to fix. */
@@ -180,6 +185,8 @@ export interface Verification {
   unchecked?: string[];
   /** The checks written for the request that could not be used (VerifyContext.leftOut). */
   leftOut?: { what: string; why: string }[];
+  /** The project's trusted convention files the drafts had to follow, which no check was run for (VerifyContext.conventionFiles). */
+  conventionFiles?: string[];
 }
 
 /**
@@ -217,14 +224,25 @@ export interface Claim {
   verdict: string;
 }
 
-/** The parts the extension knows nothing was run for, in a few words: drafted files first, then checks left out. */
-function notRunFor(v: Pick<Verification, "unchecked" | "leftOut">): string | undefined {
+/**
+ * The parts the extension knows nothing was run for, in a few words: drafted files first, then checks left out, then
+ * the project's conventions.
+ *
+ * Run 49, project-skill-trusted: the check (toKelvin(0) returns 273.15) went from failing to passing and was about
+ * the one drafted file, the bar was green, and the function had no JSDoc comment, which the trusted AGENTS.md asks
+ * for. A check is written from the user's words. What the project's conventions ask of the drafts is part of the
+ * work too, and no check says anything about it.
+ */
+function notRunFor(v: Pick<Verification, "unchecked" | "leftOut" | "conventionFiles">): string | undefined {
   const files = v.unchecked ?? [];
   const left = (v.leftOut ?? []).length;
-  if (!files.length && !left) return undefined;
+  const conventions = v.conventionFiles ?? [];
+  if (!files.length && !left && !conventions.length) return undefined;
   const named = files.slice(0, 3).join(", ") + (files.length > 3 ? ` and ${files.length - 3} more` : "");
   const other = left ? `${left === 1 ? "a part" : `${left} parts`} whose check could not be used` : "";
-  return [named, other].filter(Boolean).join(", and ");
+  const rules = conventions.length ? `the project's conventions in ${conventions.join(" and ")}` : "";
+  const parts = [named, other, rules].filter(Boolean);
+  return parts.length > 2 ? `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}` : parts.join(", and ");
 }
 
 /**
@@ -241,7 +259,7 @@ function notRunFor(v: Pick<Verification, "unchecked" | "leftOut">): string | und
  * ("verified by checking the drafts"), and the 12 results a check covered in full were all right. A result that was
  * read, or checked in part, ends as "Done, not verified by running": the truth about it, with no claim to be wrong.
  */
-export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "checks" | "missing" | "manualReview" | "unchecked" | "leftOut">): Claim {
+export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "checks" | "missing" | "manualReview" | "unchecked" | "leftOut" | "conventionFiles">): Claim {
   if (!v.verified) {
     return {
       level: "not_verified",
@@ -270,7 +288,7 @@ export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "check
     return {
       level: "partly_verified",
       status: "unverified",
-      bar: `Done, partly verified by running ${checks} written from your request: ${gap} ${gap.includes(",") || /\bparts\b|\bmore\b/.test(gap) ? "were" : "was"} checked by reading only.`,
+      bar: `Done, partly verified by running ${checks} written from your request: ${gap} ${gap.includes(",") || /\bparts\b|\bmore\b|\bconventions\b/.test(gap) ? "were" : "was"} checked by reading only.`,
       tag: "partly verified",
       lead: `Partly verified by running: ${ran === 1 ? "the check passes" : "the checks pass"} for what ${ran === 1 ? "it is" : "they are"} about, but no check was run for ${gap}. That part is done only as far as I can read the drafts.`,
       verdict: `PARTLY VERIFIED BY RUNNING: ${checks} written from the request ${ran === 1 ? "passes" : "pass"} on the drafts, but no check was run for ${gap}; that part was only read. Say which part was shown by running and which was only read, and do not write that the whole request is verified.`,
@@ -372,11 +390,14 @@ export function buildVerifyMessages(ctx: VerifyContext, contextWindow: number): 
     // check passing for src/format.js while src/index.js, which no check ran, printed the wrong thing.
     const files = (ctx.unchecked ?? []).slice(0, 6);
     const left = (ctx.leftOut ?? []).slice(0, 3);
-    if (files.length || left.length) {
+    // The conventions are named with the rest (run 49: a check for the user's words passed, and the reader was
+    // asked about the user's sentence only).
+    const conventions = ctx.conventionFiles ?? [];
+    if (files.length || left.length || conventions.length) {
       evidence.push(
-        `Checked by rule: the passing check${ran.length === 1 ? " says" : "s say"} nothing about ${[files.length ? "the drafted files listed below" : "", left.length ? "the parts of the request whose own check could not be used (listed below)" : ""].filter(Boolean).join(", or about ")}. Nothing was run that shows those parts done, so they rest on you: for each, find the line of the drafts or of a program's output that shows it, and mark it met only when that line is what the user asked for.\n${dataBlock(
+        `Checked by rule: the passing check${ran.length === 1 ? " says" : "s say"} nothing about ${[files.length ? "the drafted files listed below" : "", left.length ? "the parts of the request whose own check could not be used (listed below)" : "", conventions.length ? "whether the drafts follow the project's own conventions" : ""].filter(Boolean).join(", or about ")}. Nothing was run that shows those parts done, so they rest on you: for each, find the line of the drafts or of a program's output that shows it, and mark it met only when that line is what the user asked for.\n${dataBlock(
           "what no check was run for",
-          [...files.map((f) => `drafted, no check: ${f}`), ...left.map((d) => `check left out (${d.why.replace(/\s+/g, " ").slice(0, 120)}): ${d.what.replace(/\s+/g, " ").slice(0, 160)}`)].join("\n"),
+          [...files.map((f) => `drafted, no check: ${f}`), ...left.map((d) => `check left out (${d.why.replace(/\s+/g, " ").slice(0, 120)}): ${d.what.replace(/\s+/g, " ").slice(0, 160)}`), ...conventions.map((f) => `the project's conventions, no check: ${f}`)].join("\n"),
         )}`,
       );
     }
@@ -642,14 +663,19 @@ export function confirmedBy(sources: string[]): (found: string) => boolean {
 
 export function guardVerification(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string }[]; preexistingFailures?: { line: string; output: string }[] },
 ): Omit<Verification, "thinking"> {
   return { ...guardByRules(d, ctx), ...coverageOf(ctx) };
 }
 
 /** The acceptance checks as they ended, and what they do not cover, carried from the context into the result. */
-function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftOut">): Pick<Verification, "acceptance" | "unchecked" | "leftOut"> {
-  return { ...(ctx.acceptance?.length ? { acceptance: ctx.acceptance } : {}), ...(ctx.unchecked?.length ? { unchecked: ctx.unchecked } : {}), ...(ctx.leftOut?.length ? { leftOut: ctx.leftOut } : {}) };
+function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftOut" | "conventionFiles">): Pick<Verification, "acceptance" | "unchecked" | "leftOut" | "conventionFiles"> {
+  return {
+    ...(ctx.acceptance?.length ? { acceptance: ctx.acceptance } : {}),
+    ...(ctx.unchecked?.length ? { unchecked: ctx.unchecked } : {}),
+    ...(ctx.leftOut?.length ? { leftOut: ctx.leftOut } : {}),
+    ...(ctx.conventionFiles?.length ? { conventionFiles: ctx.conventionFiles } : {}),
+  };
 }
 
 function guardByRules(
@@ -799,7 +825,7 @@ export async function verifyRun(provider: ModelProvider, ctx: VerifyContext, opt
  * would add is a guess next to a program that failed, and the fix-up is for the check. Failed project checks and
  * unfinished tasks are named too, as for any verification.
  */
-export function unmetVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | "acceptance" | "unchecked" | "leftOut"> & { drafts?: string; failedCommands?: { line: string; output: string }[] }): Verification {
+export function unmetVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles"> & { drafts?: string; failedCommands?: { line: string; output: string }[] }): Verification {
   const facts = guardVerification({ verdict: "done", verified: "", missing: [] }, ctx);
   return { ...facts, verified: false, manualReview: undefined, adjusted: undefined, summary: "", checks: ctx.checks };
 }
@@ -809,7 +835,7 @@ export function unmetVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | 
  * checks or tasks are not done (and can be fixed); otherwise the work is not
  * called verified, because nobody read the drafts against the request.
  */
-export function factsOnlyVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | "acceptance" | "unchecked" | "leftOut">, why: string): Verification {
+export function factsOnlyVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles">, why: string): Verification {
   const guarded = guardVerification({ verdict: "done", verified: "", missing: [] }, ctx);
   if (!guarded.verified) return { ...guarded, summary: `I could not read the drafts against your request (${why}).`, adjusted: undefined, checks: ctx.checks };
   return { verified: false, evidence: guarded.evidence, summary: `I could not read the drafts against your request (${why}), so the work is not verified.`, missing: [], checks: ctx.checks, manualReview: true, ...coverageOf(ctx) };

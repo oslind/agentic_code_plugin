@@ -1,3 +1,4 @@
+import { SkillCatalog } from "../src/skills/catalog";
 import { scratchBase, scratchPathFor } from "../src/changes/scratch";
 import { existsSync, promises as fs } from "fs";
 import * as os from "os";
@@ -237,6 +238,8 @@ describe("ChatController", () => {
     verifyRounds?: number;
     /** Checks written from the request before the work starts. Off unless a test turns it on (one more scripted reply). */
     acceptance?: boolean;
+    /** The skills in force, such as a trusted AGENTS.md. None unless a test gives them. */
+    skills?: SkillCatalog;
   }
 
   function setup(replies: (string | ChatResponse)[], mode: ChatMode, opts: SetupOptions = {}) {
@@ -283,6 +286,7 @@ describe("ChatController", () => {
       },
       showChange: async (_runId, p) => void shown.push(p),
       closeChange: async (_runId, p) => void closed.push(p),
+      ...(opts.skills ? { skills: async () => opts.skills! } : {}),
     };
     return { controller: new ChatController(conversations, tasks, host), started, provider, usedChecks, savedChecks, tasks, shown, closed, cancelled };
   }
@@ -1142,6 +1146,26 @@ describe("ChatController", () => {
         // Every drafted file is one a passing check is about, and no check was left out: verified, as a whole.
         expect(state.current!.entries.some((e) => e.tag === "verified")).toBe(true);
         expect(state.done).toMatchObject({ status: "finished", text: "Finished and verified by running 2 checks written from your request. Drafts are waiting for your review." });
+      });
+
+      // Run 49, project-skill-trusted: one check from the user's words went from failing to passing, it was about
+      // the one drafted file, the bar was green, and the convention in the trusted AGENTS.md had not been followed.
+      it("says partly verified when the project has trusted conventions, since no check written from the user's words is about them", async () => {
+        const agents = { name: "project-conventions", description: "Conventions", roles: ["coder" as const, "research" as const], body: "Every function you add must have a JSDoc comment right above it.", source: "project" as const, hash: "h", file: "AGENTS.md" };
+        const { controller, provider, started, tasks } = setup([turn("On it.", "plan", "Add slugify and print it."), twoPlan, proposal(cliCheck("Slug: hello-world (from Hello World)")), doneWithParts, reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draftBoth(CLI), skills: new SkillCatalog([agents]) });
+        await controller.send(BOTH);
+        // The same run as the test above, where both checks are kept and every drafted file has one.
+        expect((await tasks.load(started[0]!)).acceptance).toHaveLength(2);
+        const state = await controller.state();
+        const entries = state.current!.entries;
+        // Said before the work starts.
+        expect(entries.find((e) => e.tag === "done when")!.text).toMatch(/The checks are written from your words only\. Whether the drafts follow the project's conventions in AGENTS\.md will be checked by reading\./);
+        const reader = provider.requests.find((r) => r.jsonSchema?.name === "verification")!.messages.map((m) => m.content).join("\n");
+        expect(reader).toMatch(/Checked by rule: the passing checks say nothing about whether the drafts follow the project's own conventions\./);
+        expect(reader).toMatch(/the project's conventions, no check: AGENTS\.md/);
+        expect(entries.some((e) => e.tag === "verified")).toBe(false);
+        expect(entries.find((e) => e.tag === "partly verified")!.text).toMatch(/^Partly verified by running: the checks pass for what they are about, but no check was run for the project's conventions in AGENTS\.md\./);
+        expect(state.done).toMatchObject({ status: "unverified", text: "Done, partly verified by running 2 checks written from your request: the project's conventions in AGENTS.md were checked by reading only. Drafts are waiting for your review." });
       });
 
       it("says partly verified when a check passes and nothing was run for another drafted file, in the bar, the tag, the reader's prompt and the final reply", async () => {
