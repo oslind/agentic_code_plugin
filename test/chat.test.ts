@@ -725,7 +725,8 @@ describe("ChatController", () => {
     const prompt = provider.requests.at(-1)!.messages.map((m) => m.content).join("\n");
     expect(prompt).toMatch(/Task 1: Add model[\s\S]*Task 2: Add API/);
     expect(prompt).toMatch(/pending draft is NOT written/);
-    expect(state.done).toMatchObject({ status: "finished" });
+    // Nothing was verified here, so the bar is not green.
+    expect(state.done).toMatchObject({ status: "unverified" });
   });
 
   describe("verifying the request before calling it done", () => {
@@ -757,7 +758,8 @@ describe("ChatController", () => {
       expect(asked).not.toMatch(/Did Add model\./);
       // The working model planned and wrote the final reply, and was never asked to verify.
       expect(provider.requests.some((r) => r.messages.some((m) => /"verdict"/.test(m.content) && /The evidence:/.test(m.content)))).toBe(false);
-      expect((await controller.state()).done).toMatchObject({ status: "finished" });
+      // A reading by any model is a reading: done, and not green.
+      expect((await controller.state()).done).toMatchObject({ status: "unverified", text: expect.stringMatching(/^Done, not verified by running/) });
     });
 
     it("sends sub-agents back for what verification found missing, then verifies again", async () => {
@@ -784,7 +786,7 @@ describe("ChatController", () => {
       // Nothing was run that shows the request done, so neither the chat nor the bar calls it verified.
       expect(tags).toEqual(expect.arrayContaining(["verifying", "not verified", "fix-up 1 of 2", "checked by reading", "final reply"]));
       expect(tags).not.toContain("verified");
-      expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished\. Checked by reading only: nothing was run that shows the request is done\./) });
+      expect(state.done).toMatchObject({ status: "unverified", text: expect.stringMatching(/^Done, not verified by running: nothing was run that shows the request is done, so it was checked by reading only\./) });
       // The fix-up planner is told what is missing (fenced, since a model wrote it), and that the drafts are the start.
       const fixPrompt = provider.requests[3]!.messages.map((m) => m.content).join("\n");
       expect(fixPrompt).toMatch(/fix-up round 1/);
@@ -1049,7 +1051,7 @@ describe("ChatController", () => {
       const state = await controller.state();
       expect(state.current!.entries.find((e) => e.tag === "done when")!.text).toMatch(/^I have no check to run that shows when this request is done \(none of the checks I wrote fails on the project as it is, or could be run\), so the result will be checked by reading/);
       expect(state.current!.entries.some((e) => e.tag === "checked by reading")).toBe(true);
-      expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished\. Checked by reading only/) });
+      expect(state.done).toMatchObject({ status: "unverified", text: expect.stringMatching(/^Done, not verified by running: nothing was run/) });
     });
 
     it("asks before it runs a check when Run commands is off, shows the script, and the yes holds for the rest of the run", async () => {
@@ -1076,7 +1078,7 @@ describe("ChatController", () => {
       const state = await controller.state();
       expect(state.current!.entries.some((e) => e.kind === "command")).toBe(false);
       expect(state.current!.entries.find((e) => e.tag === "done when")!.text).toMatch(/\(you did not allow the one I wrote to run\)/);
-      expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished\. Checked by reading only/) });
+      expect(state.done).toMatchObject({ status: "unverified", text: expect.stringMatching(/^Done, not verified by running: nothing was run/) });
     });
 
     it("starts the run without checks when the model call for them fails, and writes none when they are off", async () => {
@@ -1084,7 +1086,7 @@ describe("ChatController", () => {
       const failing = setup([...start(), "I cannot do that.", "Still no.", "No.", verdict("done", "slugify is in the draft."), reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
       await failing.controller.send(ASKED);
       expect((await failing.tasks.load(failing.started[0]!)).acceptance).toEqual([]);
-      expect((await failing.controller.state()).done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished\. Checked by reading only/) });
+      expect((await failing.controller.state()).done).toMatchObject({ status: "unverified", text: expect.stringMatching(/^Done, not verified by running: nothing was run/) });
     });
 
     describe("what the checks cover (run 47, new-module-used)", () => {
@@ -1158,7 +1160,7 @@ describe("ChatController", () => {
         expect(reader).toMatch(/drafted, no check: src\/cli\.js\ncheck left out \(it expects the output "Slug printed", which is not in your words\): node src\/cli\.js prints the slug/);
         expect(entries.some((e) => e.tag === "verified")).toBe(false);
         expect(entries.find((e) => e.tag === "partly verified")!.text).toMatch(/^Partly verified by running: the check passes for what it is about, but no check was run for src\/cli\.js, and a part whose check could not be used\. That part is done only as far as I can read the drafts\. I ran the check written from your request/);
-        expect(state.done).toMatchObject({ status: "finished", text: "Finished. Partly verified by running a check written from your request; src/cli.js, and a part whose check could not be used were checked by reading only. Drafts are waiting for your review." });
+        expect(state.done).toMatchObject({ status: "unverified", text: "Done, partly verified by running a check written from your request: src/cli.js, and a part whose check could not be used were checked by reading only. Drafts are waiting for your review." });
         expect(provider.requests.at(-1)!.messages.map((m) => m.content).join("\n")).toMatch(/How the work was verified: PARTLY VERIFIED BY RUNNING: a check written from the request passes on the drafts, but no check was run for src\/cli\.js, and a part whose check could not be used; that part was only read\./);
       });
 
@@ -1581,7 +1583,8 @@ describe("ChatController", () => {
       });
       await controller.send("add users");
       expect(seenWhileRunning).toBeUndefined();
-      expect((await controller.state()).done).toMatchObject({ status: "finished", text: "Finished." });
+      // Verification is off in this setup: the tasks finished, and the bar does not say more than that.
+      expect((await controller.state()).done).toMatchObject({ status: "unverified", text: "Done, not verified: verification is off, so nothing was checked." });
     });
 
     it("belongs to its conversation", async () => {

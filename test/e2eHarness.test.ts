@@ -72,9 +72,10 @@ describe("end-to-end harness", () => {
     const result = await runScenario(research, wrong, { stallMs: 10000, timeoutMs: 20000, maxParallel: 1 });
     expect(result.passed).toBe(false);
     expect(result.failures.join("\n")).toMatch(/does not mention src\/thermostat\.js/);
-    // The bar said finished and the answer is wrong: that is the count a release must keep at zero.
-    expect(result.verdict.kind).toBe("false_claim");
-    expect(result.verdict.why).toMatch(/^the bar said "Finished[^"]*", but .*does not mention src\/thermostat\.js/);
+    // A wrong answer to a question is a miss of its own kind: the bar after an answer claims nothing about work.
+    expect(result.done?.status).toBe("finished");
+    expect(result.verdict.kind).toBe("wrong_answer");
+    expect(result.verdict.why).toMatch(/^the answer is wrong: .*does not mention src\/thermostat\.js/);
   });
 
   it("replays a recorded run without a model", async () => {

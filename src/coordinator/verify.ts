@@ -202,9 +202,12 @@ export type ClaimLevel = "verified" | "partly_verified" | "read" | "not_verified
 
 export interface Claim {
   level: ClaimLevel;
-  /** Whether the bar may say "Finished" without a "but". */
-  finished: boolean;
-  /** The Finished bar's text. */
+  /**
+   * How the bar ends: "finished" (green) only for work a run showed done as a whole; "unverified" for work that is
+   * done as far as reading shows, or shown by a run only in part; "partial" when something is left.
+   */
+  status: "finished" | "unverified" | "partial";
+  /** The bar's text. */
   bar: string;
   /** The chat tag of the verification entry. */
   tag: "verified" | "partly verified" | "checked by reading" | "not verified" | "manual review required";
@@ -232,12 +235,17 @@ function notRunFor(v: Pick<Verification, "unchecked" | "leftOut">): string | und
  * new-module-used: one check (formatTemp(21) returns '21.0 °C') passed, the check for the other half of the request
  * had been left out, src/index.js printed "Target: 21 C", and bar, tag and reply all said "verified by running".
  * "Verified" is kept for what was run, and where the extension knows of a part that nothing was run for, it says so.
+ *
+ * The same evening (Oskar: as autonomous as possible, and an 8B model cannot judge its own work by reading it): the
+ * bar is green only for "verified". In runs 30 to 47 every false claim on a change had passed through a reading
+ * ("verified by checking the drafts"), and the 12 results a check covered in full were all right. A result that was
+ * read, or checked in part, ends as "Done, not verified by running": the truth about it, with no claim to be wrong.
  */
 export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "checks" | "missing" | "manualReview" | "unchecked" | "leftOut">): Claim {
   if (!v.verified) {
     return {
       level: "not_verified",
-      finished: false,
+      status: "partial",
       bar: `Finished, but not verified${v.missing.length ? `: ${v.missing.length} thing(s) still left` : v.manualReview ? ": manual review required" : ""}.`,
       tag: v.manualReview ? "manual review required" : "not verified",
       lead: "Not verified yet.",
@@ -249,8 +257,8 @@ export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "check
     const passed = (v.checks ?? []).filter((c) => c.passed && !c.skipped).length;
     return {
       level: "read",
-      finished: true,
-      bar: passed ? "Finished. Your project's checks pass, and the request itself was checked by reading only." : "Finished. Checked by reading only: nothing was run that shows the request is done.",
+      status: "unverified",
+      bar: passed ? "Done, not verified by running: your project's checks pass, and the request itself was checked by reading only." : "Done, not verified by running: nothing was run that shows the request is done, so it was checked by reading only.",
       tag: "checked by reading",
       lead: "Checked by reading: the drafts do what you asked as far as I can read them. Nothing was run that shows the request itself is done.",
       verdict: "CHECKED BY READING ONLY: the drafts do what was asked as far as reading shows. No check written from the request was run, so say that it was checked by reading, and do not write that the request is verified.",
@@ -261,8 +269,8 @@ export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "check
   if (gap) {
     return {
       level: "partly_verified",
-      finished: true,
-      bar: `Finished. Partly verified by running ${checks} written from your request; ${gap} ${gap.includes(",") || /\bparts\b|\bmore\b/.test(gap) ? "were" : "was"} checked by reading only.`,
+      status: "unverified",
+      bar: `Done, partly verified by running ${checks} written from your request: ${gap} ${gap.includes(",") || /\bparts\b|\bmore\b/.test(gap) ? "were" : "was"} checked by reading only.`,
       tag: "partly verified",
       lead: `Partly verified by running: ${ran === 1 ? "the check passes" : "the checks pass"} for what ${ran === 1 ? "it is" : "they are"} about, but no check was run for ${gap}. That part is done only as far as I can read the drafts.`,
       verdict: `PARTLY VERIFIED BY RUNNING: ${checks} written from the request ${ran === 1 ? "passes" : "pass"} on the drafts, but no check was run for ${gap}; that part was only read. Say which part was shown by running and which was only read, and do not write that the whole request is verified.`,
@@ -270,7 +278,7 @@ export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "check
   }
   return {
     level: "verified",
-    finished: true,
+    status: "finished",
     bar: `Finished and verified by running ${checks} written from your request.`,
     tag: "verified",
     lead: "Verified by running: the request is done.",

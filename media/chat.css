@@ -1555,6 +1555,7 @@ button.small, .ghost.small, .primary.small { padding: 2px 8px; font-size: 12px; 
 /* Result card */
 .card.result { gap: 6px; border-width: 1px 1px 1px 3px; }
 .tone-border-success { border-left-color: var(--success) !important; }
+.tone-border-info { border-left-color: var(--info) !important; }
 .tone-border-warning { border-left-color: var(--warning) !important; }
 .tone-border-attention { border-left-color: var(--attention) !important; }
 .tone-border-error { border-left-color: var(--error) !important; }

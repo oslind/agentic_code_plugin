@@ -42,12 +42,12 @@ export type SavedAttempt = Attempt & { dir?: string };
  * A run's attempts. A summary saved before verdicts were recorded gets them from its failure lines, with the
  * scenario's allowed endings as they are now.
  */
-export function attemptsOf(run: string, summary: RunSummary, scenarios: Pick<Scenario, "name" | "endStatus" | "noteOnly">[], dir?: string): SavedAttempt[] {
+export function attemptsOf(run: string, summary: RunSummary, scenarios: Pick<Scenario, "name" | "endStatus" | "noteOnly" | "asks">[], dir?: string): SavedAttempt[] {
   return summary.scenarios.map((s) => {
     const known = scenarios.find((x) => x.name === s.name);
     const noteOnly = s.noteOnly ?? known?.noteOnly ?? false;
     // A note-only scenario's failures were saved as notes.
-    const verdict = s.verdict ?? verdictOf([...s.failures, ...(noteOnly ? (s.notes ?? []) : [])], { allowed: known?.endStatus, bar: s.bar });
+    const verdict = s.verdict ?? verdictOf([...s.failures, ...(noteOnly ? (s.notes ?? []) : [])], { allowed: known?.endStatus, bar: s.bar, question: known?.asks === "question" });
     const checked = checkedHow(s.bar);
     return { run, scenario: s.name, verdict, ...(checked ? { checked } : {}), ...(noteOnly ? { noteOnly } : {}), ...(dir ? { dir: path.join(dir, s.repeat ? `${s.name}.${s.repeat}` : s.name) } : {}) };
   });
@@ -67,7 +67,7 @@ export async function resultDirs(asked: string, resultsDir: string): Promise<str
 }
 
 /** The runs in these folders. A folder without a summary.json (a run that was cut short) is named in `skipped`. */
-export async function readRuns(dirs: string[], scenarios: Pick<Scenario, "name" | "endStatus" | "noteOnly">[]): Promise<{ runs: (RunInfo & { attempts: SavedAttempt[] })[]; skipped: string[] }> {
+export async function readRuns(dirs: string[], scenarios: Pick<Scenario, "name" | "endStatus" | "noteOnly" | "asks">[]): Promise<{ runs: (RunInfo & { attempts: SavedAttempt[] })[]; skipped: string[] }> {
   const runs: (RunInfo & { attempts: SavedAttempt[] })[] = [];
   const skipped: string[] = [];
   for (const dir of dirs) {

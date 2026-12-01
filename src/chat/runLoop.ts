@@ -1066,9 +1066,10 @@ export class RunLoop {
       ended = this.s.stopping
         ? { status: "stopped", text: `Stopped.${review}` }
         : claim
-          ? { status: claim.finished ? "finished" : "partial", text: `${claim.bar}${review}` }
+          ? { status: claim.status, text: `${claim.bar}${review}` }
           : ok
-            ? { status: "finished", text: `Finished.${review}` }
+            ? // No verification ran (it is off at this oversight level): the tasks finished, and nothing shows more.
+              { status: "unverified", text: `Done, not verified: verification is off, so nothing was checked.${review}` }
             : { status: "partial", text: `Finished, but ${notDone} of ${finished.tasks.length} task(s) did not complete.${review}` };
       await this.s.append(conversationId, {
         author: "coordinator",
@@ -1081,7 +1082,7 @@ export class RunLoop {
       // The outcome lists what happened; the coordinator's own reply says what it means. A stop skips it.
       if (!this.s.stopping && (await this.answerFromRun(conversationId, workspaceRoot, finished, outcome, verification))) {
         // The work itself is as the outcome says; only the reply about it is unfinished, and the bar must not call it complete.
-        ended = { status: ended.status === "finished" ? "partial" : ended.status, text: `${ended.text} The final reply was cut off.` };
+        ended = { status: ended.status === "finished" || ended.status === "unverified" ? "partial" : ended.status, text: `${ended.text} The final reply was cut off.` };
       }
     } catch (err) {
       this.host.log("error", (err as Error).message);

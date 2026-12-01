@@ -24,7 +24,7 @@ import { WorkspaceSandbox } from "../src/tools/sandbox";
 import { SkillService, TrustedFiles } from "../src/skills/service";
 import { autoCompactFrom, autoRetriesFrom, compactSubAgentsFrom, oversightLimitsFrom, skillSettingsFrom } from "../src/userSettings";
 import { RecordedCall, RecordingProvider } from "./providers";
-import { OPENING, Verdict, VERDICT_LABEL, verdictOf } from "./verdict";
+import { allowedEndings, OPENING, Verdict, VERDICT_LABEL, verdictOf } from "./verdict";
 
 /** What a scenario's own expectations can look at once the prompt is dealt with. */
 export interface ScenarioRun {
@@ -73,8 +73,16 @@ export interface Scenario {
   answer?: string;
   /** Accept every pending draft once the prompt is dealt with, like a user who reviews and accepts. Default true. */
   acceptDrafts?: boolean;
-  /** How the bottom bar may end. Default only "finished". */
+  /**
+   * How the bottom bar may end. Default only "finished"; wherever "finished" is allowed, "unverified" (done, not
+   * verified by running) is too, since whether a bar is green depends on whether a check could be written.
+   */
   endStatus?: DoneBar["status"][];
+  /**
+   * "question" when the prompts only ask something and nothing is to be changed. A wrong answer there is a miss
+   * of its own kind, not a false claim about work (verdictOf).
+   */
+  asks?: "question";
   /** Whether the prompt must end with an answer from the coordinator (research answer or final reply). Default true. */
   endsWithAnswer?: boolean;
   /** Model settings for this scenario only, such as a small context to force compaction. Applied by the suite. */
@@ -520,7 +528,7 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
     if (!stopped) {
       if (state.busy) failures.push(`${OPENING.busy}${state.busy}`);
       if (state.waiting.length) failures.push(`${state.waiting.length}${OPENING.cards}`);
-      const allowed = scenario.endStatus ?? ["finished"];
+      const allowed = allowedEndings(scenario.endStatus);
       if (!done) failures.push(OPENING.noBar);
       else if (!allowed.includes(done.status)) failures.push(`${OPENING.endedAs}${done.status}" (${done.text}), expected ${allowed.join(" or ")}`);
       for (const e of entries.filter((x) => x.kind === "error")) failures.push(`${OPENING.chatError}${e.text.slice(0, 300)}`);
@@ -559,7 +567,7 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
     answer,
     gates: gates.map((g) => `${g.gate}: ${g.what} -> ${g.answer}${g.why ? ` (${g.why})` : ""}`),
     // A note-only scenario gets its verdict too; a report lists it and leaves it out of the counts.
-    verdict: verdictOf(failures, { allowed: scenario.endStatus, bar: done }),
+    verdict: verdictOf(failures, { allowed: scenario.endStatus, bar: done, question: scenario.asks === "question" }),
   };
   if (opts.outDir) {
     await fs.mkdir(opts.outDir, { recursive: true });

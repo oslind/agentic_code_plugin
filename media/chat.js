@@ -194,6 +194,7 @@
     needs_you: "attention",
     stopping: "warning",
     finished: "success",
+    unverified: "info",
     partial: "warning",
     stopped: "warning",
     failed: "error",
@@ -507,15 +508,17 @@
   // ---- result card: one place for how the prompt ended ----
 
   const VERDICT = {
+    // Green is kept for work a run showed done as a whole. Work that was read, or checked in part, is done as far
+    // as the extension can tell and is shown as that: never green, and not a warning either.
     verified: ["success", "✓", "Verified by running"],
-    // A check passed for a part of the work, and the rest was only read: said as such, never as "verified".
-    "partly verified": ["success", "✓", "Partly verified"],
-    "checked by reading": ["success", "✓", "Checked by reading"],
+    "partly verified": ["info", "○", "Partly verified"],
+    "checked by reading": ["info", "○", "Checked by reading"],
     "manual review required": ["attention", "!", "Manual review"],
     "not verified": ["warning", "!", "Not verified"],
     stopped: ["warning", "■", "Stopped"],
     failed: ["error", "✕", "Failed"],
     finished: ["success", "✓", "Finished"],
+    unverified: ["info", "○", "Done, not verified"],
     partial: ["warning", "!", "Partly done"],
   };
 

@@ -51,7 +51,7 @@ describe("a check written from the request, at verification", () => {
     expect(v.verified).toBe(true);
     expect(verifiedByRunning(v).map((a) => a.id)).toEqual([1]);
     expect(v.evidence).toBe("I ran the check written from your request before the work started, on a copy of the project with all drafts together (not sandboxed: a check runs as you): check 1 passes now and failed before the work. No other checks are set up for this project.");
-    expect(claimOf(v)).toMatchObject({ level: "verified", finished: true, tag: "verified", bar: "Finished and verified by running a check written from your request.", lead: "Verified by running: the request is done.", verdict: "VERIFIED BY RUNNING, the request is done." });
+    expect(claimOf(v)).toMatchObject({ level: "verified", status: "finished", tag: "verified", bar: "Finished and verified by running a check written from your request.", lead: "Verified by running: the request is done.", verdict: "VERIFIED BY RUNNING, the request is done." });
     expect(claimOf({ ...v, acceptance: [ran(1, true), ran(2, true)] }).bar).toBe("Finished and verified by running 2 checks written from your request.");
     // The reader still decides the parts no check covers.
     const not = guardVerification({ verdict: "not_done", verified: "The README is not updated.", missing: ["Document slugify in README.md."] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [ran(1, true)] });
@@ -64,11 +64,11 @@ describe("a check written from the request, at verification", () => {
     expect(read.verified).toBe(true);
     expect(read.acceptance).toBeUndefined();
     expect(verifiedByRunning(read)).toEqual([]);
-    expect(claimOf(read)).toMatchObject({ level: "read", finished: true, tag: "checked by reading", bar: "Finished. Checked by reading only: nothing was run that shows the request is done." });
+    expect(claimOf(read)).toMatchObject({ level: "read", status: "unverified", tag: "checked by reading", bar: "Done, not verified by running: nothing was run that shows the request is done, so it was checked by reading only." });
     expect(claimOf(read).lead).toMatch(/^Checked by reading: .* Nothing was run that shows the request itself is done\.$/);
     // The project's own checks passing is said, and is still not the request shown done.
-    expect(claimOf({ ...read, checks: [pass("test")] }).bar).toBe("Finished. Your project's checks pass, and the request itself was checked by reading only.");
-    expect(claimOf({ ...read, checks: [{ ...pass("test"), skipped: true }] }).bar).toMatch(/^Finished\. Checked by reading only/);
+    expect(claimOf({ ...read, checks: [pass("test")] }).bar).toBe("Done, not verified by running: your project's checks pass, and the request itself was checked by reading only.");
+    expect(claimOf({ ...read, checks: [{ ...pass("test"), skipped: true }] }).bar).toMatch(/^Done, not verified by running: nothing was run/);
     expect(verifiedByRunning(undefined)).toEqual([]);
     expect(checkEvidence([])).toBe("No checks are set up for this project, so nothing was run; I read the drafts against your request.");
   });
@@ -139,20 +139,20 @@ describe("a check written from the request, at verification", () => {
     expect(file.unchecked).toEqual(["src/cli.js"]);
     expect(claimOf(file)).toMatchObject({
       level: "partly_verified",
-      finished: true,
+      status: "unverified",
       tag: "partly verified",
-      bar: "Finished. Partly verified by running a check written from your request; src/cli.js was checked by reading only.",
+      bar: "Done, partly verified by running a check written from your request: src/cli.js was checked by reading only.",
       lead: "Partly verified by running: the check passes for what it is about, but no check was run for src/cli.js. That part is done only as far as I can read the drafts.",
     });
 
     const left = guardVerification({ verdict: "done", verified: "Both parts are there.", missing: [] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [ran(1, true), ran(2, true)], leftOut: [{ what: "node src/cli.js prints the slug", why: 'it expects the output "Slug: hello-world!", which is not in your words' }] });
     expect(left.leftOut).toHaveLength(1);
-    expect(claimOf(left)).toMatchObject({ level: "partly_verified", bar: "Finished. Partly verified by running 2 checks written from your request; a part whose check could not be used was checked by reading only." });
-    expect(claimOf({ ...left, unchecked: ["a.js", "b.js", "c.js", "d.js"] }).bar).toBe("Finished. Partly verified by running 2 checks written from your request; a.js, b.js, c.js and 1 more, and a part whose check could not be used were checked by reading only.");
+    expect(claimOf(left)).toMatchObject({ level: "partly_verified", bar: "Done, partly verified by running 2 checks written from your request: a part whose check could not be used was checked by reading only." });
+    expect(claimOf({ ...left, unchecked: ["a.js", "b.js", "c.js", "d.js"] }).bar).toBe("Done, partly verified by running 2 checks written from your request: a.js, b.js, c.js and 1 more, and a part whose check could not be used were checked by reading only.");
 
     // Unverified work says so whatever was covered, and the facts stay with it.
     const not = guardVerification({ verdict: "not_done", verified: "", missing: ["Use slugify in src/cli.js."] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [ran(1, true)], unchecked: ["src/cli.js"] });
-    expect(claimOf(not)).toMatchObject({ level: "not_verified", finished: false, tag: "not verified", bar: "Finished, but not verified: 1 thing(s) still left.", lead: "Not verified yet.", verdict: "NOT VERIFIED." });
+    expect(claimOf(not)).toMatchObject({ level: "not_verified", status: "partial", tag: "not verified", bar: "Finished, but not verified: 1 thing(s) still left.", lead: "Not verified yet.", verdict: "NOT VERIFIED." });
     expect(claimOf({ verified: false, missing: [], manualReview: true })).toMatchObject({ tag: "manual review required", bar: "Finished, but not verified: manual review required.", verdict: "NOT VERIFIED, manual review required: nothing specific could be named as missing." });
     expect(factsOnlyVerification({ checks: [], tasks: [done], acceptance: [ran(1, true)], unchecked: ["src/cli.js"] }, "the model call failed").unchecked).toEqual(["src/cli.js"]);
   });

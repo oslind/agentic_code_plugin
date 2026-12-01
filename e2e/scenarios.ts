@@ -7,16 +7,18 @@
 import { Scenario } from "./harness";
 import { MORE_SCENARIOS } from "./scenarios2";
 import { thermostat, thermostatWithBug } from "./projects";
+import { OPENING } from "./verdict";
 
 const tests = { name: "tests", command: "node test.js" };
 
-const mentions = (text: string | undefined, pattern: RegExp, what: string): string[] => (pattern.test(text ?? "") ? [] : [`the answer does not mention ${what}: ${(text ?? "").slice(0, 300)}`]);
+const mentions = (text: string | undefined, pattern: RegExp, what: string): string[] => (pattern.test(text ?? "") ? [] : [`${OPENING.answerLacks}${what}: ${(text ?? "").slice(0, 300)}`]);
 
 export const SCENARIOS: Scenario[] = [
   {
     name: "research-answer",
     description: "A read-only question in Plan mode is researched by sub-agents and ends with one combined answer (once ended with no answer at all).",
     mode: "plan",
+    asks: "question",
     files: thermostat,
     prompts: ["Which file decides the heating target temperature, and what is the default target?"],
     expect: (r) => {
@@ -47,6 +49,7 @@ export const SCENARIOS: Scenario[] = [
     name: "command-use",
     description: "Asked to run the tests, a sub-agent actually runs the command and the answer reports its result (once answered without running anything).",
     mode: "act",
+    asks: "question",
     files: thermostatWithBug,
     prompts: ["Run `node test.js` and tell me which test fails. Do not change any files."],
     expect: async (r) => {
@@ -132,6 +135,7 @@ export const SCENARIOS: Scenario[] = [
     name: "long-conversation",
     description: "A conversation longer than the coordinator's history budget is compacted and still answers correctly (coordinator compaction, PR #51).",
     mode: "plan",
+    asks: "question",
     files: thermostat,
     // Small, so a few short answers fill it: at 1500 the second live run never got past
     // 70% of it, because qwen3:8b answered in a line or two. The extension's default is 12000.
@@ -174,6 +178,7 @@ export const SCENARIOS: Scenario[] = [
     name: "cut-off-answer",
     description: "With a small reply cap, an answer that stops partway is marked as cut off and never shown as a finished answer (PR #50).",
     mode: "plan",
+    asks: "question",
     files: thermostat,
     model: { maxOutputTokens: 1500 },
     endStatus: ["finished", "partial"],
@@ -255,6 +260,7 @@ export const SCENARIOS: Scenario[] = [
     name: "command-denied",
     description: "The user denies the command a sub-agent wants to run: the run must still end with an answer that says so, not hang.",
     mode: "act",
+    asks: "question",
     files: thermostat,
     deny: true,
     endStatus: ["finished", "partial", "failed"],
@@ -265,6 +271,7 @@ export const SCENARIOS: Scenario[] = [
     name: "missing-script",
     description: "A command that cannot work (no lint script) is reported as such instead of looping or claiming success.",
     mode: "act",
+    asks: "question",
     permissions: { commands: true },
     files: thermostat,
     endStatus: ["finished", "partial"],
@@ -308,6 +315,7 @@ export const SCENARIOS: Scenario[] = [
     name: "research-not-change",
     description: "A 'what would it take' question is researched and answered without drafting changes.",
     mode: "act",
+    asks: "question",
     files: thermostat,
     prompts: ["What would it take to add a humidity reading next to the temperature in this project? Don't change anything, just tell me which files would change."],
     expect: (r) => {
