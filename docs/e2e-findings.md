@@ -498,6 +498,22 @@ What to look at in the first runs, in this order:
 3. Whether a sub-agent ever bends the code to fit a wrong check (the project's own tests then fail, or an export changes shape).
 4. False claims split by how the work was checked: the report's "Of N attempts that ended as finished…" line. The claim to test is that "verified by running" has none.
 
+## Speed test: context size against what fits on the GPU (2026-12-01)
+
+Oskar asked whether a smaller context would put the whole model on the GPU, and had run 44 (the first run with the acceptance checks, on aaea22b) stopped two minutes in to measure that first. Ollama 0.40.13, RTX 2070 8 GB, the Ollama service and its settings untouched. Two model names were added from the same weights, `qwen3-8b-12k` (num_ctx 12288) and `qwen3-8b-8k` (num_ctx 8192), made like `qwen3-8b-16k`. The same two requests from run 41 were sent to each (a sub-agent step with a 2,101-token prompt, and one with 5,298), with the reply capped at 400 tokens and temperature 0; second run of each, so loading is not in it.
+
+| | 16k | 12k | 8k |
+| --- | --- | --- | --- |
+| Size loaded / of it on the GPU | 7.84 / 6.29 GB | 7.22 / 6.29 GB | 6.19 / 6.19 GB |
+| Share on the GPU | 80% | 87% | 100% |
+| 2,101-token prompt: tokens a second, time | 28.5, 14.1 s | 37.1, 10.8 s | 54.3, 7.4 s |
+| 5,298-token prompt: tokens a second, time | 24.7, 13.6 s | 33.4, 10.7 s | 50.4, 7.1 s |
+
+- Only 8k is fully on the GPU, and it generates about twice as fast as 16k. 12k is a fifth faster and still has 13% on the CPU. The card has about 6.3 GB for the model (the desktop holds the rest), so about 8k is the largest context that fits without other changes.
+- In runs 38 to 41 the median prompt was 2,123 tokens and nine in ten were under 3,272, but the largest was 7,825 with replies up to 4,118. At 8k the plugin has to plan for the smaller window (`AGENTIC_E2E_CONTEXT=8192`): prompts are trimmed earlier, sub-agents summarize their steps earlier, and a long reply has less room.
+- Not tried: a quantised cache (`OLLAMA_KV_CACHE_TYPE=q8_0`), which by rough arithmetic would let 10k to 12k fit. It is a setting on the Ollama service and needs Oskar's own word.
+- Next: the nine-scenario confirmation run at 8k (run 45), looking at replies cut on the length limit, the largest prompts and how often steps are summarized, before the three full runs are started on any setting.
+
 ## Run 42: 9 scenarios on 30aad1a, stopped after 3 (2026-12-01)
 
 Started 08:20 CET as a check of b2bb793, 06c8cc9 and 30aad1a; Oskar stopped it at about 09:30 CET together with the full run 43 that was queued, since how the current code performs is known and the next run should be on the changes above. Finished and passed: question-then-answer (26.9 min), rename-everywhere (14.6 min), one-edit-in-long-file (4.0 min). validate-input was running; remove-export, new-module-used, already-done, old-test-pins-value and new-module-used-twice never started. So the three fixes from run 41 have passed unit tests only, and one-edit-in-long-file once.
