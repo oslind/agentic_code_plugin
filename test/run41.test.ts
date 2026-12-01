@@ -8,7 +8,7 @@ import * as os from "os";
 import * as path from "path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ChatSession } from "../src/chat/session";
-import { Verifier } from "../src/chat/verifier";
+import { programPartsUnmet, Verifier } from "../src/chat/verifier";
 import { buildVerifyMessages, guardVerification, notInDrafts } from "../src/coordinator/verify";
 import { TaskStore } from "../src/state/taskStore";
 
@@ -86,5 +86,16 @@ describe("a quote of the removed line shows a removal (run 41, remove-export)", 
   it("is still caught when the drafts did not remove it", () => {
     expect(notInDrafts("- module.exports = { targetTemp, DEFAULT_TARGET, warm };", drafts)).toEqual(["- module.exports = { targetTemp, DEFAULT_TARGET, warm };"]);
     expect(notInDrafts("- return mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET;", drafts)).toHaveLength(1);
+  });
+});
+
+describe("a part not met that names a program that ran goes to the diagnosis (run 41, new-module-used)", () => {
+  const runs = [{ line: "node src/index.js", before: "Target: 21 C", now: "Target: 21.0 °C °C" }, { line: "node test.js", before: "ok", now: "ok" }];
+  it("carries the part and what the program printed with and without the drafts, and is never tried on a copy", () => {
+    const broken = programPartsUnmet(["Not as asked: Use it in src/index.js to print the target (the drafts have: + console.log(...))."], runs);
+    expect(broken).toEqual([{ line: "node src/index.js", output: expect.stringMatching(/not met:\nNot as asked: Use it in src\/index\.js[\s\S]*printed:\nTarget: 21\.0 °C °C$/), before: "Target: 21 C", printsWrong: true }]);
+  });
+  it("leaves out parts about other files and other missing work", () => {
+    expect(programPartsUnmet(["Not as asked: list each mode in README.md.", "Make `npm test` pass again"], runs)).toEqual([]);
   });
 });

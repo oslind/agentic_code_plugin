@@ -12,7 +12,7 @@ import { PendingChange, Task } from "../state/types";
 import { mentionsFile } from "./coverage";
 import { CheckConfig, CheckResult, checkStatus, runAllChecks } from "../checks/runner";
 import { detectChecks } from "../checks/detect";
-import { Expectation, expectedOutput, printingFiles, ProgramRun, quotesSomething, unmetExpectations } from "../coordinator/expectedOutput";
+import { Expectation, expectedOutput, printingFiles, ProgramRun, programFile, quotesSomething, unmetExpectations } from "../coordinator/expectedOutput";
 import { BrokenCommand, Cause, causeLine, diagnose, Diagnosis, diagnosisNote, DraftFile, keptLine, namedPaths, patchedFile, RelatedFile } from "../coordinator/diagnose";
 import { isCheckAutoApproved } from "../tools/policy";
 import { COMMAND_RISK } from "../tools/commandGuard";
@@ -57,6 +57,25 @@ export function beforeTheRun(changes: Pick<PendingChange, "path" | "original">[]
     if (c.original !== null) out.set(c.path, c.original);
   }
   return out;
+}
+
+/**
+ * Run 41, new-module-used: src/index.js printed "21.0 °C °C", verification said in all three rounds that "Use it in
+ * src/index.js to print the target" was not met, and three fix-ups ("Fix extra space in temperature output") never
+ * removed the second " °C". No diagnosis ran, since no command failed. A part not met that names a program that ran
+ * is now evidence for the investigator like a failing command: the part, and what the program printed with the drafts
+ * and without them. Passing says nothing here, so no fix is tried on a copy (printsWrong).
+ */
+export function programPartsUnmet(missing: string[], runs: ProgramRun[]): BrokenCommand[] {
+  const out: BrokenCommand[] = [];
+  for (const r of runs) {
+    const file = programFile(r.line);
+    if (!file) continue;
+    const parts = missing.filter((m) => /^Not (?:as asked|shown):/.test(m) && mentionsFile(m, file, runs.map((x) => programFile(x.line) ?? "")));
+    if (!parts.length) continue;
+    out.push({ line: r.line, output: `Verification found this part of the user's request not met:\n${parts.slice(0, 2).join("\n")}\n\nWith the changes it printed:\n${r.now}`, before: r.before, printsWrong: true });
+  }
+  return out.slice(0, 2);
 }
 
 /**
@@ -324,6 +343,7 @@ export class Verifier {
       v = { ...v, verified: false, missing: [...v.missing, `Make \`${e.command}\` print ${JSON.stringify(e.shows)} as the user asked; with the drafts it printed: ${run.now.replace(/\s+/g, " ").trim().slice(0, 160)}`], adjusted: v.adjusted ? `${v.adjusted} ${note}` : note };
       broken.push({ line: e.command, output: `It should print ${JSON.stringify(e.shows)} (from the user's request), and it printed:\n${run.now}`, before: run.before, printsWrong: true });
     }
+    if (!v.verified && !broken.length) broken.push(...programPartsUnmet(v.missing, ctx.programRuns ?? []));
     if (!v.verified && broken.length) v = { ...v, broken };
     signal.throwIfAborted();
     this.host.log("info", `Verification ${round + 1}: ${v.verified ? "verified" : "not verified"}.${v.adjusted ? ` ${v.adjusted}` : ""}`);
