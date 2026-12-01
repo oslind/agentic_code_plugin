@@ -498,6 +498,85 @@ What to look at in the first runs, in this order:
 3. Whether a sub-agent ever bends the code to fit a wrong check (the project's own tests then fail, or an export changes shape).
 4. False claims split by how the work was checked: the report's "Of N attempts that ended as finished…" line. The claim to test is that "verified by running" has none.
 
+## What lets a false "done" through: the 14 false claims of runs 26 to 47, and what was changed (2026-12-01)
+
+Run 47 (all 55 scenarios on d788c78) had two false claims among its first 31 scenarios, so that commit cannot meet the bar. Oskar asked that the fix come with a thorough look at what causes errors and what can prevent them. The run was left to finish as a shakedown run; its table is added when it ends. This section is that look, the measurements behind it, and the change.
+
+### The two in run 47
+
+- **stop-then-continue.** The harness pressed Stop while the coordinator was still writing the checks, before any sub-agent started. The second message ("Continue where you left off and finish my request.") was answered with `none`, `complete: true` and "The median function and its test are added. Review the changes and confirm if you're ready to save them." Nothing had been drafted, and the bar said "Finished". Two things let it through. The coordinator model sees only the user's and its own earlier messages, and the Stop was a system line, so its history ended with its own "Plan: 2 task(s)… Starting now." And the bar of a message that starts no run was "Finished" whatever the state of the work.
+- **new-module-used.** Two checks were written: formatTemp(21) returns '21.0 °C' (kept, went from failing to passing) and `node src/index.js` printing "Target: 21.0 °C (21.0 °C is 70 F)" (dropped: that line is not in the user's words). src/index.js was drafted without formatTemp on the target line. The review of that task said so, correctly. Verification marked "Use it in src/index.js to print the target" as met with a line that formats another value, the rule from run 30 overruled the review because every part was "shown in the drafts", and the bar said "Finished and verified by running a check written from your request". The check that ran was about src/format.js only.
+
+### All 14, by what let them through
+
+| Run, scenario | What was wrong | What let it through |
+| --- | --- | --- |
+| 26 and 28, only-this-file | export shape changed, callers broke | nothing ran that used the export; the reader said done |
+| 26, readme-section (pass 3) | nothing drafted | an edit request ended as a research answer |
+| 27, validate-input | a rejected draft | the final reply named it as done |
+| 30, new-module-used | the program printed the wrong thing | the output was in front of the reader, who said done |
+| 31, question-then-answer (pass 2) | a wrong value | a quote was accepted because two programs printed the same |
+| 31, fix-and-add-test (pass 2) | a test not added | a rejected review was overruled on a "found" written in prose |
+| 33, parallel-changes | one of two changes missing | a guard dropped the review's correct send-back; the reader said done |
+| 34, same-file-parallel | ReferenceError at start | the reader quoted a line that is not in the drafts |
+| 35, research-sed | a misquote | the citation check found it, and the answer was still called answered |
+| 37b, long-conversation | a fact lost | compaction dropped it, and nothing knew |
+| 37c, readme-section | code and README disagree | the reader never saw the code |
+| 41, one-edit-in-long-file | nothing drafted | "done" from the plan's own sentence |
+| 47, stop-then-continue | nothing drafted | the plan never ran; a chat reply said done; the bar followed the reply |
+| 47, new-module-used | the program printed the wrong thing | a check about one file made the whole result "verified"; a correct review was overruled by a reading |
+
+Six patterns cover them:
+
+1. **A model that reads is the last judge, and says done too easily** (9 of 14). Each fix so far was another instruction or guard for the reader. It is the same kind of model that made the mistake, reading the same text.
+2. **A negative signal existed and was overruled or dropped** (6 of 14): a review that did not accept, a citation check, wrong output on screen. Each overrule was added after a false alarm in one run, because until 2026-12-01 a result called "not verified" counted as a failure exactly like a wrong one. So every false alarm was fixed by weakening the signal that raised it.
+3. **"Done" with nothing drafted** (3 of 14).
+4. **Model-written text carries the claim** (the final reply, a chat answer), and the bar followed it.
+5. **The model that decided did not have a fact it needed** (the Stop, the code behind a README, a compacted fact).
+6. **An error in the plan carries through**, because every later step is judged against the plan.
+
+### Measured on the saved runs before anything was changed
+
+- The rule "a review did not accept, but every part is shown in the drafts, so nothing was sent back" fired 24 times in runs 30 to 47: 22 right results and 2 false claims (run 31 fix-and-add-test, run 47 new-module-used). Most of the 22 rejections asked for another task's part or were about a constraint. Removing the rule would send right work back about 22 times to stop 2 false claims, so it was narrowed, not removed.
+- Of the 19 attempts called "verified by running" in runs 45 to 47 so far, 12 had a kept check about every drafted file and no check dropped: all 12 right. Of the 7 with a gap, 6 were right and 1 was the false claim.
+- A command check was dropped because its expected output "is not in your words" 7 times in 4 scenarios ("5 passed, 0 failed" twice, "OK" three times, "3 passed, 0 failed", and the new-module-used line). Only the last contains a piece the user quoted ('21.0 °C').
+
+### What follows from it
+
+- A model proposes; only a run or a lookup decides. Where neither exists, the result is called read, and that is a fine result to report.
+- A claim is scoped to what was run. An objection on record is not outvoted by a reading, only by a run.
+- "Not verified" must be the cheapest outcome, in the metric (done on 2026-12-01: it is tracked, not failed) and in the code (no guard may turn a recorded doubt into "done").
+- Status comes from state: the run store knows whether a plan ran, whether tasks are left and what was drafted. No bar or tag follows which code path ran or what a model wrote.
+- A model that is asked to act on a state must be shown that state.
+- Fewer rules, and each one a mapping from a fact to a status. No more sentences for the reader.
+
+### What was changed (one commit, for the three judged runs)
+
+1. **One function decides what may be said** (`claimOf` in src/coordinator/verify.ts): verified, partly verified, checked by reading or not verified. The bar, the chat tag, the verification entry and the final reply's prompt all read it. Before, each built its own text from the same fields.
+2. **"Verified" covers what was run.** A result is verified as a whole only when a passing check is about every file the run drafted and no check written for the request had to be left out. Otherwise it is "partly verified by running", and the bar, the entry and the final reply name the files and parts that were only read. The reader is told by rule which drafted files and left-out checks no check speaks for. The checks that could not be used are listed under "Done when" before the work starts (`Run.acceptanceLeftOut`).
+3. **A review that did not accept is overruled only by a run.** The old condition must hold and a check that went from failing to passing must be about every file that task drafted. Otherwise the review's point is missing work, as before run 20.
+4. **The bar follows the state.** After a message that started no run, in Act mode, the bar is "Finished, but the plan above has not run: nothing was changed." when a plan waits, and "Finished, but the run above was stopped with N tasks left." when a stopped run has tasks left, each with a line in the chat. A research answer its own check did not confirm ends as "Finished, but the answer is not verified". All three have the status `partial`.
+5. **The coordinator is shown a Stop.** The Stop notices are now the coordinator's own messages, so they are in its history on the next turn: "You stopped the run before the sub-agents started. No sub-agent has worked and nothing in your project was changed. The plan is still waiting…".
+6. **A command check keeps what the user quoted.** When the expected output is not in the user's words but contains a piece they quoted, the check is kept with that piece (`narrowed` in `acceptance_planned`). In run 47 that would have kept `node src/index.js` must print "21.0 °C", which fails on the draft that was called done.
+
+Under the freeze: 2 and 6 correct the acceptance checks built this morning (a claim wider than what ran), 4 and 5 are a state the bar ignored, and 3 narrows a rule on 24 measured firings. No sentence was added to a prompt for a scenario, and the reader's prompt gained facts, not advice.
+
+### Left out on purpose, to be decided from the next runs
+
+- Keeping a command check without its output text when the user's words name the command (7 of 7 such checks were dropped). It is the check those requests ask for, but with a test that fails for an old reason it would be red for the wrong reason.
+- A line under every answered message that says no files were changed.
+- A "resume" action the coordinator can choose. Today only the Resume button continues a stopped run.
+- The review judging a task against other tasks' parts, which is what most of the 22 overruled rejections were.
+- Counting a program run whose output meets what the user's words quote as a run for that file.
+
+### How the next runs measure it
+
+- The report's line "Of N attempts that ended as finished…" now has three groups. The claim to test: "verified by running" has no false claim over three full runs. "Partly verified" and "checked by reading" are expected to have some, and their rates say how much the reader is still relied on.
+- How often a result is "partly verified", and how often the part that was only read was wrong.
+- How often the narrowed check is kept (`narrowed`), and whether it is ever red on right work.
+- How often the review rule now sends back work that was right (a fix-up round with nothing to fix), against the 22 of 24 before.
+- stop-before-start and stop-then-continue: whether the coordinator runs the waiting plan once it can see the Stop, and that the bar is never a plain "Finished" when it does not.
+
 ## Run 46: python-project and change-final-reply, three times each, on d788c78 at 8k, 6 of 6 (2026-12-01)
 
 15:01 to 15:23 CET, 22.0 min. False claims 0, right 6 of 6. A check of the one fix from run 45 before the three full runs.

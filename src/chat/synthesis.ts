@@ -245,8 +245,8 @@ export interface RunSummaryInput {
   /** How the coordinator verified the request, when it did. `evidence` is built from facts, the rest by a model. */
   verification?: {
     verified: boolean;
-    /** How many checks written from the request failed before the work and pass on the drafts. 0 or unset: the work was only read. */
-    byRunning?: number;
+    /** What may be said about the work, as claimOf (coordinator/verify.ts) decided it. A fact, so it is given plain. */
+    verdict: string;
     evidence: string;
     summary: string;
     missing: string[];
@@ -260,7 +260,7 @@ const RUN_SYSTEM = `You are the coordinator of a team of coding sub-agents. They
 - Say plainly what failed or did not start, and why, if the reports say.
 - If "Commands that failed" is given, name each failed command and what failed in it (for example which test), even when it seems unrelated to the request. Never write "no failures" or "all tests pass" when that list is given.
 - Drafts: a pending draft is NOT written to the project yet; never call it written, created, saved or modified. Say that the user reviews the drafts under Changes and that nothing is written until they press Accept. Accepted drafts are written to the project.
-- If "How the work was verified" is given, say in one or two sentences what was verified and how (which checks ran, what you compared). If it says checked by reading only, say that the result was read against the request and that nothing was run that shows the request itself is done. If it is not verified, say so plainly and list what is still left. If it says manual review is required, tell the user to check the drafts against their request themselves. Never call unverified work verified.
+- If "How the work was verified" is given, say in one or two sentences what was verified and how (which checks ran, what you compared). If it says checked by reading only, say that the result was read against the request and that nothing was run that shows the request itself is done. If it says partly verified, say which part a check showed by running and which part was only read. If it is not verified, say so plainly and list what is still left. If it says manual review is required, tell the user to check the drafts against their request themselves. Never call unverified work verified.
 - End with the next step for the user in one line.
 - Use only what the reports say. Write plain text. No JSON, no code blocks, no # headings. Do not promise more work.
 
@@ -293,13 +293,8 @@ export function buildRunSummaryMessages(input: RunSummaryInput, contextWindow: n
   if (v) {
     // The verdict is a fact and stays plain. The evidence names checks (from settings a project can propose) and the
     // coordinator's own words came from reading untrusted drafts, so both are fenced.
-    const verdict = v.verified
-      ? v.byRunning
-        ? "VERIFIED BY RUNNING, the request is done."
-        : "CHECKED BY READING ONLY: the drafts do what was asked as far as reading shows. No check written from the request was run, so say that it was checked by reading, and do not write that the request is verified."
-      : v.manualReview && !v.missing.length ? "NOT VERIFIED, manual review required: nothing specific could be named as missing." : "NOT VERIFIED.";
     head.push(
-      `How the work was verified: ${verdict}\n${dataBlock("how it was verified and your verification notes", [v.evidence, v.summary, ...v.missing.map((m) => `Still left: ${m}`)].filter(Boolean).join("\n") || "(none)")}`,
+      `How the work was verified: ${v.verdict}\n${dataBlock("how it was verified and your verification notes", [v.evidence, v.summary, ...v.missing.map((m) => `Still left: ${m}`)].filter(Boolean).join("\n") || "(none)")}`,
     );
   }
   const fixed = `${RUN_SYSTEM}\n\n${head.join("\n\n")}`;

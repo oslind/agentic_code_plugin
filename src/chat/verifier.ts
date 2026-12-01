@@ -23,8 +23,8 @@ import { commandEventData } from "../worker/worker";
 import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } from "../coordinator/review";
 import { filesMentioning } from "../context/outline";
 import { conventionsText } from "../skills/catalog";
-import { aboutOldFailures, AnswerCheck, checkAnswer, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, unmetVerification, Verification, verifiedByRunning, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
-import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, Proposal, proposeAcceptance, uselessBefore } from "../coordinator/acceptance";
+import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
+import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, partsLeftOut, Proposal, proposeAcceptance, uselessBefore } from "../coordinator/acceptance";
 import { ChatHost, RunHooks } from "./host";
 import { ChatSession } from "./session";
 import { clip } from "./helpers";
@@ -337,6 +337,7 @@ export class Verifier {
         // fix-ups are now dropped before they run. Run 10: the only task never wrote its file, its review said
         // so twice, and verification still called the request done. A task not accepted holds "done" either way.
         notAccepted: latest.has(t.id) ? reviews.get(t.id) : undefined,
+        files: [...new Set((run.changes ?? []).filter((ch) => (ch.taskId === t.id || (ch.combinedWith ?? []).includes(t.id)) && ch.status !== "rejected" && ch.status !== "reverted").map((ch) => ch.path))],
       };
     });
     // The newest draft of each file that is not rejected (what the user would get), against the file before the run.
@@ -358,6 +359,9 @@ export class Verifier {
       // run anywhere else they would fail on a missing file.
       ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)).filter((f) => !(run.acceptance ?? []).some((a) => sameLine(a.command, f.line))), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
       ...(acceptance.length ? { acceptance } : {}),
+      // What the checks that ran say nothing about: a drafted file none of the passing ones is about, and a check
+      // that was written for the request and could not be used. A result with either is not verified as a whole.
+      ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && a.files.includes(path))), leftOut: run.acceptanceLeftOut ?? [] } : {}),
     };
     let v: Verification;
     if (acceptance.some((a) => !a.passed)) {
@@ -392,16 +396,16 @@ export class Verifier {
     if (!v.verified && !broken.length) broken.push(...programPartsUnmet(v.missing, ctx.programRuns ?? []));
     if (!v.verified && broken.length) v = { ...v, broken };
     signal.throwIfAborted();
-    // "Verified" is for what a program showed: a check that failed before the work and passes on the drafts.
-    const ran = verifiedByRunning(v).length;
-    this.host.log("info", `Verification ${round + 1}: ${v.verified ? (ran ? `verified by running ${ran} check(s)` : "done as far as reading shows, nothing run that shows it") : "not verified"}.${v.adjusted ? ` ${v.adjusted}` : ""}`);
+    // What may be said about the work is decided in one place (claimOf): "verified" is for what a program showed.
+    const claim = claimOf(v);
+    this.host.log("info", `Verification ${round + 1}: ${claim.level.replace("_", " ")}${claim.level === "partly_verified" ? ` (no check was run for ${[...(v.unchecked ?? []), ...(v.leftOut ?? []).map((d) => `"${d.what}"`)].join(", ")})` : ""}.${v.adjusted ? ` ${v.adjusted}` : ""}`);
     const left = v.missing.length ? `\n\nStill left:\n${v.missing.map((m) => `- ${m}`).join("\n")}` : "";
     await this.s.append(conversationId, {
       author: "coordinator",
       runId,
-      tag: v.verified ? (ran ? "verified" : "checked by reading") : v.manualReview ? "manual review required" : "not verified",
+      tag: claim.tag,
       tone: v.verified ? "success" : "warning",
-      text: `${v.verified ? (ran ? "Verified by running: the request is done." : "Checked by reading: the drafts do what you asked as far as I can read them. Nothing was run that shows the request itself is done.") : "Not verified yet."} ${v.evidence}${v.summary ? ` ${v.summary}` : ""}${left}${v.manualReview && !v.missing.length ? `\n\n${MANUAL_REVIEW}` : ""}`,
+      text: `${claim.lead} ${v.evidence}${v.summary ? ` ${v.summary}` : ""}${left}${v.manualReview && !v.missing.length ? `\n\n${MANUAL_REVIEW}` : ""}`,
       thought: v.thought,
       thinking: clip(v.thinking),
     });
@@ -451,9 +455,11 @@ export class Verifier {
     }
     // Checks whose script arrived with its line breaks escaped twice and was read as meant (run 45).
     let restored: string[] = [];
+    // Checks whose expected output was cut down to what the user's words quote (runs 45 to 47).
+    let narrowed: string[] = [];
     const none = async (why: string, dropped: { what: string; why: string }[] = []) => {
-      await this.tasks.setAcceptance(runId, []);
-      await this.tasks.log({ runId, type: "acceptance_planned", message: `no checks: ${why}`, data: { kept: [], dropped, ...(restored.length ? { restored } : {}) } });
+      await this.tasks.setAcceptance(runId, [], partsLeftOut(dropped));
+      await this.tasks.log({ runId, type: "acceptance_planned", message: `no checks: ${why}`, data: { kept: [], dropped, ...(restored.length ? { restored } : {}), ...(narrowed.length ? { narrowed } : {}) } });
       this.host.log("info", `Done when: no checks (${why}).${dropped.length ? ` Left out: ${dropped.map((d) => `${d.what} (${d.why})`).join("; ")}.` : ""}`);
       await this.s.append(conversationId, { author: "coordinator", runId, tag: "done when", text: `I have no check to run that shows when this request is done (${why}), so the result will be checked by reading the drafts against your request.` });
     };
@@ -470,7 +476,9 @@ export class Verifier {
     const checked = checkedProposals(proposals, { words, files, planned, commands, platform: process.platform });
     const dropped = [...checked.dropped];
     restored = checked.restored;
+    narrowed = checked.narrowed;
     if (restored.length) this.host.log("info", `Done when: restored the line breaks of ${restored.length} check script(s) that arrived on one line with "\\n" written out.`);
+    if (narrowed.length) this.host.log("info", `Done when: ${narrowed.length} command check(s) expected an output line that is not in your words; kept with the part of it your words quote.`);
     // The same rule as for any command a sub-agent asks for: nothing that points out of the project.
     const proposed = checked.checks.filter((k) => {
       const leaves = commandLeavesProject(k.command);
@@ -522,8 +530,9 @@ export class Verifier {
       await none(declined ? "you did not allow the one I wrote to run" : "none of the checks I wrote fails on the project as it is, or could be run", dropped);
       return;
     }
-    await this.tasks.setAcceptance(runId, kept);
-    await this.tasks.log({ runId, type: "acceptance_planned", message: `${kept.length} check(s)`, data: { kept: kept.map((k) => ({ id: k.id, what: k.what, command: k.command, prints: k.prints, script: k.script?.code })), dropped, ...(restored.length ? { restored } : {}) } });
+    const leftOut = partsLeftOut(dropped);
+    await this.tasks.setAcceptance(runId, kept, leftOut);
+    await this.tasks.log({ runId, type: "acceptance_planned", message: `${kept.length} check(s)`, data: { kept: kept.map((k) => ({ id: k.id, what: k.what, command: k.command, prints: k.prints, script: k.script?.code })), dropped, ...(restored.length ? { restored } : {}), ...(narrowed.length ? { narrowed } : {}) } });
     this.host.log("info", `Done when: ${kept.map((k) => `check ${k.id} \`${k.command}\` (${k.what})`).join("; ")}.${dropped.length ? ` Left out: ${dropped.map((d) => `${d.what} (${d.why})`).join("; ")}.` : ""}`);
     const scriptsShown = kept.filter((k) => k.script).map((k) => `${k.script!.file}:\n${fenced(k.script!.code)}`);
     await this.s.append(conversationId, {
@@ -534,6 +543,8 @@ export class Verifier {
         `Done when ${kept.length === 1 ? "this check passes" : "these checks pass"}. I wrote ${kept.length === 1 ? "it" : "them"} from your request and ran ${kept.length === 1 ? "it" : "them"} on a copy of your project as it is, where ${kept.length === 1 ? "it fails" : "they fail"}, as ${kept.length === 1 ? "it" : "they"} should before the work is done. The sub-agents work until ${kept.length === 1 ? "it passes" : "they pass"}, and I run ${kept.length === 1 ? "it" : "them"} again on all drafts together before I call the request done.`,
         doneWhenLines(kept).join("\n"),
         ...scriptsShown,
+        // Said up front: what these checks will not show, so "verified" later is not read as more than it is.
+        ...(leftOut.length ? [`I also wrote ${leftOut.length === 1 ? "a check" : `${leftOut.length} checks`} that I cannot use, so no check will be run for ${leftOut.length === 1 ? "that part" : "those parts"} of your request and ${leftOut.length === 1 ? "it" : "they"} will be checked by reading only:\n${leftOut.map((d) => `- ${d.what} (${d.why})`).join("\n")}`] : []),
         "A check is my reading of your request and can be wrong. If one asks for something you did not, say so.",
       ].join("\n\n"),
     });

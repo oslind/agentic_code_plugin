@@ -83,10 +83,16 @@ describe("run 31: a rejected review is overruled only by parts shown in real tex
     expect(v.missing[0]).toMatch(/Finish "Add average test": its review did not accept/);
   });
 
-  it("still overrules it when every part quotes the drafts or an output", () => {
+  it("overrules it when every part quotes the drafts or an output and a check ran for the task's files (since run 47, not on the quotes alone)", () => {
     const quoted = { asked: "add a test to test.js that average([]) returns 0", found: "ok   average of empty array", met: true };
-    const v = guardVerification({ verdict: "done", verified: "ok", missing: [], parts: [fix, quoted] }, { checks: [{ name: "tests", passed: true, output: "ok   average of empty array\n5 passed" }], tasks, drafts, userMessages: said });
+    const checks = [{ name: "tests", passed: true, output: "ok   average of empty array\n5 passed" }];
+    const read = guardVerification({ verdict: "done", verified: "ok", missing: [], parts: [fix, quoted] }, { checks, tasks, drafts, userMessages: said });
+    expect(read.verified).toBe(false);
+    expect(read.missing[0]).toMatch(/Finish "Add average test": its review did not accept/);
+    const ran = { id: 1, what: "the test for average([]) passes", command: "node test.js", prints: "average of empty array", files: ["test.js"], passed: true, output: "ok   average of empty array", before: "4 passed" };
+    const v = guardVerification({ verdict: "done", verified: "ok", missing: [], parts: [fix, quoted] }, { checks, tasks: [{ ...tasks[0]!, files: ["test.js"] }], drafts, userMessages: said, acceptance: [ran] });
     expect(v.verified).toBe(true);
+    expect(v.summary).toMatch(/a check that failed before the work passes for every file that task drafted/);
   });
 
   it("confirms a quote in backticks or as a +line, and not a sentence", () => {

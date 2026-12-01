@@ -13,7 +13,7 @@ import { compactConversation, compactionNote, planCompaction } from "./compactio
 import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchQuestions, researchRoundLimit } from "./coordinatorChat";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { Worker } from "../worker/worker";
-import { AnswerCheck, finishedText, Verification, verifiedByRunning, verifyRoundLimit } from "../coordinator/verify";
+import { AnswerCheck, claimOf, Verification, verifyRoundLimit } from "../coordinator/verify";
 import { changedFilesOf, describeOutcome } from "./outcome";
 import { Conversation } from "./types";
 import { resumableTasks, resumeState } from "../state/resume";
@@ -417,6 +417,11 @@ export class RunLoop {
           const answered = await this.answerFromReports(c, text, researchRuns, draft, limitReached, abort.signal, review, moreRounds > 0 && round < maxRounds, (await askedFiles()) ?? undefined, askedCut, tooMany, askedSkipped);
           // A cut-off answer is not a finished one, and the bar says so.
           if (answered.cutOff) ended = { status: "partial", text: "Finished, but the answer was cut off before it was complete." };
+          // Neither is one its own check did not confirm (open questions with no research rounds left, files not
+          // read, an edit request that research cannot carry out). Until 2026-12-01 the entry above such an answer
+          // said "not verified" and the bar under it said "Finished".
+          else if (answered.unverified) ended = { status: "partial", text: `Finished, but the answer is not verified: ${answered.unverified}.` };
+          else ended = { status: "finished", text: "Finished" };
           const open = answered.open && withoutDenied(answered.open);
           if (!open?.length) break;
           moreRounds--;
@@ -435,7 +440,11 @@ export class RunLoop {
       const message = abort.signal.aborted ? "Stopped." : (err as Error).message;
       ended = abort.signal.aborted ? { status: "stopped", text: "Stopped" } : { status: "failed", text: "Failed. See the message above." };
       this.host.log("error", message);
-      await this.s.append(c.id, { author: "system", kind: "error", text: message, tone: abort.signal.aborted ? "warning" : "error" });
+      // A Stop is said by the coordinator, so the coordinator reads it on its next turn (it does not see system
+      // entries): what it is asked to continue must be in front of it. Nothing in this method changes the project
+      // (research only reads, and a plan starts after it), so that is said as the fact it is.
+      if (abort.signal.aborted) await this.s.append(c.id, { author: "coordinator", tone: "warning", text: `Stopped. You stopped this message before any sub-agent changed anything, so nothing in your project was changed by it.${planned ? " The plan above was not started." : ""}` });
+      else await this.s.append(c.id, { author: "system", kind: "error", text: message, tone: "error" });
       // Research that finished before the failure still answers the question.
       if (!abort.signal.aborted && researchRuns.length && !planned) {
         await this.answerFromReports(c, text, researchRuns, draft, limitReached, abort.signal, undefined, false, asked ?? undefined, askedCut, tooMany, askedSkipped).catch((e) => this.host.log("warn", `Could not answer from the reports: ${(e as Error).message}`));
@@ -447,10 +456,42 @@ export class RunLoop {
       if (abort.signal.aborted) startRun = undefined;
       this.s.stopping = false;
       // A plan that starts now is still part of this prompt; runPlan shows the bar when it ends.
-      if (!startRun) this.s.done = { ...ended, time: new Date().toISOString(), conversationId: c.id };
+      if (!startRun) {
+        // The bar follows the state of the work, not the reply: a message that was dealt with while a plan still
+        // waits, or a stopped run still has tasks left, does not end under a plain "Finished".
+        const owed = ended.status === "finished" ? await this.owedWork(c.id).catch(() => undefined) : undefined;
+        if (owed) {
+          ended = { status: "partial", text: owed.bar };
+          await this.s.append(c.id, { author: "system", tone: "warning", text: owed.note }).catch(() => undefined);
+        }
+        this.s.done = { ...ended, time: new Date().toISOString(), conversationId: c.id };
+      }
       this.s.changed();
     }
     if (startRun) await this.runPlan(startRun);
+  }
+
+  /**
+   * Work this conversation still owes after a message was dealt with and no run was started for it, read from the
+   * run store and not from anything a model wrote: in Act mode, its latest plan has not run, or its latest run was
+   * stopped with tasks left. Run 47, stop-then-continue: a Stop landed before the sub-agents started, "continue"
+   * was answered "The median function and its test are added", and the bar said "Finished" over a plan that had
+   * never run. Whichever step a Stop lands in and whatever the reply says, the bar and a line in the chat say what
+   * is true of the work. In Plan mode a waiting plan is what a request ends with, so nothing is added there.
+   */
+  private async owedWork(conversationId: string): Promise<{ bar: string; note: string } | undefined> {
+    if (this.s.mode !== "act") return undefined;
+    const c = await this.conversations.load(conversationId);
+    const runId = c.runIds.at(-1);
+    const run = runId ? await this.tasks.load(runId).catch(() => undefined) : undefined;
+    if (!run || run.kind === "research") return undefined;
+    if (isUnstarted(run)) {
+      return { bar: "Finished, but the plan above has not run: nothing was changed.", note: "The plan above has not run, so nothing in your project was changed. Say go, or press Run it, to start it." };
+    }
+    const state = resumeState(run, process.pid);
+    if (state !== "stopped" && state !== "interrupted") return undefined;
+    const left = plural(resumableTasks(run).length, "task");
+    return { bar: `Finished, but the run above was stopped with ${left} left.`, note: `The run above was stopped with ${left} left, and this message did not continue it. Press Resume to continue it.` };
   }
 
   /**
@@ -647,7 +688,7 @@ export class RunLoop {
     askedCut = false,
     tooMany?: number,
     askedSkipped: string[] = [],
-  ): Promise<{ open?: string[]; cutOff?: CutOff }> {
+  ): Promise<{ open?: string[]; cutOff?: CutOff; unverified?: string }> {
     this.s.busy = "Coordinator is combining the reports into an answer…";
     this.s.changed();
     const reports: ResearchReport[] = [];
@@ -779,7 +820,9 @@ export class RunLoop {
       thought: draft?.thought,
       thinking: clip(result.thinking ?? draft?.thinking),
     });
-    return { cutOff: result.cutOff };
+    // What the check above said, for the bar: an answer tagged "not verified" does not end under a plain "Finished".
+    const unverified = check && !check.answered ? (check.missing.length ? `${check.missing.length} thing(s) still open` : "manual review required") : undefined;
+    return { cutOff: result.cutOff, ...(unverified ? { unverified } : {}) };
   }
 
   /**
@@ -822,7 +865,7 @@ export class RunLoop {
         })),
         drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected") },
         failedCommands: failedCommandsOf(runScope(c.entries, run.id)),
-        verification: verification && { verified: verification.verified, byRunning: verifiedByRunning(verification).length, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
+        verification: verification && { verified: verification.verified, verdict: claimOf(verification).verdict, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
       },
       { signal, onError: (m) => this.host.log("warn", m) },
     );
@@ -952,7 +995,18 @@ export class RunLoop {
         }
         if (!this.s.stopping) return true;
         ended = { status: "stopped", text: "Stopped before the sub-agents started." };
-        await this.s.append(conversationId, { author: "system", text: "Stopped before the sub-agents started.", tone: "warning" });
+        // Said by the coordinator, so it is in the conversation the coordinator reads on its next turn (system
+        // entries are not), as a run stopped later is by its outcome. Run 47, stop-then-continue: the Stop landed
+        // here, the entry was a system one, and the coordinator's history ended with its own "Plan: 2 task(s)…
+        // Starting now." To "continue" it then answered "The median function and its test are added".
+        await this.s.append(conversationId, {
+          author: "coordinator",
+          runId,
+          tone: "warning",
+          text: resume
+            ? "You stopped the run before its sub-agents went on. Nothing was changed since it was stopped, and its tasks are still left: press Resume to continue it."
+            : "You stopped the run before the sub-agents started. No sub-agent has worked and nothing in your project was changed. The plan is still waiting: say go, or press Run it, to start it.",
+        });
         return false;
       };
       if (resume) {
@@ -1007,12 +1061,12 @@ export class RunLoop {
       // The bar's live detail line counts the drafts; a count frozen in here would go stale after Accept.
       const review = waitingReview ? " Drafts are waiting for your review." : "";
       const notDone = outcome.failed.length + outcome.blocked.length;
+      // The bar says what claimOf allows, like the tag and the final reply: none of them words the result itself.
+      const claim = verification && claimOf(verification);
       ended = this.s.stopping
         ? { status: "stopped", text: `Stopped.${review}` }
-        : verification
-          ? verification.verified
-            ? { status: "finished", text: `${finishedText(verification)}${review}` }
-            : { status: "partial", text: `Finished, but not verified${verification.missing.length ? `: ${verification.missing.length} thing(s) still left` : verification.manualReview ? ": manual review required" : ""}.${review}` }
+        : claim
+          ? { status: claim.finished ? "finished" : "partial", text: `${claim.bar}${review}` }
           : ok
             ? { status: "finished", text: `Finished.${review}` }
             : { status: "partial", text: `Finished, but ${notDone} of ${finished.tasks.length} task(s) did not complete.${review}` };

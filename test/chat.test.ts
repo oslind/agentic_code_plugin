@@ -1087,6 +1087,185 @@ describe("ChatController", () => {
       expect((await failing.controller.state()).done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished\. Checked by reading only/) });
     });
 
+    describe("what the checks cover (run 47, new-module-used)", () => {
+      const CLI = "const { slugify } = require('./text');\nconsole.log(slugify('Hello World'));\n";
+      const twoPlan = JSON.stringify({
+        tasks: [
+          { id: "add-slugify", title: "Add slugify", instructions: "Add slugify(title) to src/text.js.", dependsOn: [], fileScope: ["src/text.js"] },
+          { id: "use-slugify", title: "Use slugify in cli", instructions: "Print the slug in src/cli.js.", dependsOn: ["add-slugify"], fileScope: ["src/cli.js"] },
+        ],
+      });
+      const BOTH = `${ASKED} Print the slug of 'Hello World' in src/cli.js.`;
+      const cliCheck = (prints: string) => ({ what: "node src/cli.js prints the slug", kind: "command", language: "", code: "", command: "node src/cli.js", prints });
+      /** Both tasks draft their file, and `reviews` are recorded as the coordinator's reviews of them. */
+      const draftBoth = (cli: string, reviews: Record<string, string> = {}) => async (_hooks: RunHooks, runId: string, store: TaskStore) => {
+        for (const t of (await store.load(runId)).tasks.filter((x) => x.status === "pending")) {
+          const file = t.fileScope[0]!;
+          await store.setStatus(runId, t.id, "running");
+          await store.updateTask(runId, t.id, { summary: `Changed ${file}.` });
+          await store.addChanges(runId, [{ path: file, taskId: t.id, original: file === "src/cli.js" ? "console.log('Hello World');\n" : "module.exports = {};\n", proposed: file === "src/cli.js" ? cli : RIGHT, status: "pending" }]);
+          if (reviews[t.id]) await store.log({ runId, taskId: t.id, type: "coordinator_review", message: "not_accepted", data: { feedback: reviews[t.id] } });
+          await store.setStatus(runId, t.id, "done");
+        }
+      };
+      const parts = [
+        { asked: "slugify in src/text.js", found: "+   return t.toLowerCase().split(' ').join('-');", met: true },
+        { asked: "print the slug in src/cli.js", found: "+ console.log(slugify('Hello World'));", met: true },
+      ];
+      const doneWithParts = JSON.stringify({ thought: "Looked.", parts, verdict: "done", verified: "Both parts are in the drafts.", missing: [] });
+      /** The reply to "what must the program print" when the user's words are read as saying nothing about it. */
+      const nothingSaid = JSON.stringify({ expectations: [] });
+      /** Sends, and allows the one command verification asks about: the drafted program no check is about. */
+      const sendAllowing = async (controller: ChatController, text: string) => {
+        const sending = controller.send(text);
+        const card = await waitForCard(controller, "approval");
+        expect(card.text).toMatch(/^I'd like to run `node src\/cli\.js` on the project without the drafts, and again with all drafts/);
+        await controller.decide(card.id, { kind: "allow" });
+        await sending;
+      };
+      beforeEach(async () => {
+        await fs.writeFile(path.join(ws, "src", "cli.js"), "console.log('Hello World');\n");
+      });
+
+      it("keeps a command check whose expected line the model made up around the user's quoted value, with that value", async () => {
+        const { controller, tasks, started } = setup([turn("On it.", "plan", "Add slugify and print it."), twoPlan, proposal(cliCheck("Slug: hello-world (from Hello World)")), doneWithParts, reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draftBoth(CLI) });
+        await controller.send(BOTH);
+        const run = await tasks.load(started[0]!);
+        expect(run.acceptance).toMatchObject([{ id: 1, files: ["src/text.js"] }, { id: 2, command: "node src/cli.js", prints: "hello-world", files: ["src/cli.js"], before: expect.stringMatching(/Hello World/) }]);
+        expect(run.acceptanceLeftOut).toBeUndefined();
+        const planned = (await tasks.readLog(started[0]!)).find((e) => e.type === "acceptance_planned")!;
+        expect(planned.data).toMatchObject({ narrowed: ["node src/cli.js prints the slug"], dropped: [] });
+        const state = await controller.state();
+        expect(state.current!.entries.find((e) => e.tag === "done when")!.text).toMatch(/- Check 2: node src\/cli\.js prints the slug \(`node src\/cli\.js`, must print "hello-world"\)/);
+        // Every drafted file is one a passing check is about, and no check was left out: verified, as a whole.
+        expect(state.current!.entries.some((e) => e.tag === "verified")).toBe(true);
+        expect(state.done).toMatchObject({ status: "finished", text: "Finished and verified by running 2 checks written from your request. Drafts are waiting for your review." });
+      });
+
+      it("says partly verified when a check passes and nothing was run for another drafted file, in the bar, the tag, the reader's prompt and the final reply", async () => {
+        // Nothing the user's words quote is in the made-up line, so that check cannot be used.
+        const { controller, provider, tasks, started } = setup([turn("On it.", "plan", "Add slugify and print it."), twoPlan, proposal(cliCheck("Slug printed")), nothingSaid, doneWithParts, reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draftBoth(CLI) });
+        await sendAllowing(controller, BOTH);
+        const run = await tasks.load(started[0]!);
+        expect(run.acceptance).toHaveLength(1);
+        expect(run.acceptanceLeftOut).toEqual([{ what: "node src/cli.js prints the slug", why: 'it expects the output "Slug printed", which is not in your words' }]);
+        const state = await controller.state();
+        const entries = state.current!.entries;
+        // Said before the work starts: what will not be shown by running.
+        expect(entries.find((e) => e.tag === "done when")!.text).toMatch(/I also wrote a check that I cannot use, so no check will be run for that part of your request and it will be checked by reading only:\n- node src\/cli\.js prints the slug \(it expects the output "Slug printed", which is not in your words\)/);
+        const reader = provider.requests.find((r) => r.jsonSchema?.name === "verification")!.messages.map((m) => m.content).join("\n");
+        expect(reader).toMatch(/Checked by rule: the passing check says nothing about the drafted files listed below, or about the parts of the request whose own check could not be used/);
+        expect(reader).toMatch(/drafted, no check: src\/cli\.js\ncheck left out \(it expects the output "Slug printed", which is not in your words\): node src\/cli\.js prints the slug/);
+        expect(entries.some((e) => e.tag === "verified")).toBe(false);
+        expect(entries.find((e) => e.tag === "partly verified")!.text).toMatch(/^Partly verified by running: the check passes for what it is about, but no check was run for src\/cli\.js, and a part whose check could not be used\. That part is done only as far as I can read the drafts\. I ran the check written from your request/);
+        expect(state.done).toMatchObject({ status: "finished", text: "Finished. Partly verified by running a check written from your request; src/cli.js, and a part whose check could not be used were checked by reading only. Drafts are waiting for your review." });
+        expect(provider.requests.at(-1)!.messages.map((m) => m.content).join("\n")).toMatch(/How the work was verified: PARTLY VERIFIED BY RUNNING: a check written from the request passes on the drafts, but no check was run for src\/cli\.js, and a part whose check could not be used; that part was only read\./);
+      });
+
+      it("does not let the reading overrule a review of a task nothing was run for, and lets a check that ran overrule one", async () => {
+        // As in run 47: the review of the second task says its file does not do what was asked, no check ran for
+        // that file, and the reader marks every part met with lines that are in the drafts.
+        const WRONG_CLI = "const { slugify } = require('./text');\nconsole.log('Hello World');\nconsole.log(slugify('Hello World').length);\n";
+        const lenient = JSON.stringify({ thought: "Looked.", parts: [parts[0], { asked: "print the slug in src/cli.js", found: "+ console.log(slugify('Hello World').length);", met: true }], verdict: "done", verified: "Both parts are in the drafts.", missing: [] });
+        const held = setup([turn("On it.", "plan", "Add slugify and print it."), twoPlan, proposal(cliCheck("Slug printed")), nothingSaid, lenient, reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draftBoth(WRONG_CLI, { "use-slugify": "src/cli.js does not print the slug: it prints its length." }) });
+        await sendAllowing(held.controller, BOTH);
+        const state = await held.controller.state();
+        const not = state.current!.entries.find((e) => e.tag === "not verified")!;
+        expect(not.text).toMatch(/Still left:\n- Finish "Use slugify in cli": its review did not accept its drafts: src\/cli\.js does not print the slug: it prints its length\./);
+        expect(state.current!.entries.some((e) => e.tag === "verified" || e.tag === "partly verified")).toBe(false);
+        expect(state.done).toMatchObject({ status: "partial", text: expect.stringMatching(/^Finished, but not verified: 1 thing\(s\) still left\./) });
+
+        // The same review of the task whose file check 1 is about: the check went from failing to passing, so
+        // nothing is sent back for it, and the user is told.
+        await fs.rm(path.join(dir, "state"), { recursive: true, force: true });
+        const ran = setup([turn("On it.", "plan", "Add slugify and print it."), twoPlan, proposal(cliCheck("Slug: hello-world")), doneWithParts, reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draftBoth(CLI, { "add-slugify": "No JSDoc comment was added." }) });
+        await ran.controller.send(BOTH);
+        const after = await ran.controller.state();
+        expect(after.current!.entries.find((e) => e.tag === "verified")!.text).toMatch(/A review did not accept the drafts of "Add slugify", but a check that failed before the work passes for every file that task drafted, and every part of your request is shown in the drafts, so nothing was sent back for it\./);
+        expect(after.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished and verified by running 2 checks/) });
+      });
+    });
+
+    describe("a Stop, and what is said after it (run 47, stop-then-continue)", () => {
+      /** Makes the check-writing call hang until Stop, as the model's slow first step did. */
+      function hangOnChecks(provider: ModelProvider) {
+        const inner = provider.chat.bind(provider);
+        let reached!: () => void;
+        const writing = new Promise<void>((r) => (reached = r));
+        const state = { hang: true };
+        provider.chat = (req) =>
+          req.jsonSchema?.name === "acceptance_checks" && state.hang
+            ? new Promise((_, reject) => {
+                reached();
+                req.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+              })
+            : inner(req);
+        return { writing, state };
+      }
+
+      it("tells the coordinator the run was stopped before it started, and never ends under a plain Finished while the plan has not run", async () => {
+        const { controller, provider, started } = setup([...start(), turn("The slugify function is added. Review the changes.", "none", "", { complete: true }), proposal(), verdict("done", "The check passes."), reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
+        const { writing, state: checks } = hangOnChecks(provider);
+        const sending = controller.send(ASKED);
+        await writing;
+        controller.cancel();
+        await sending;
+        let state = await controller.state();
+        expect(started).toEqual([]);
+        expect(state.done).toMatchObject({ status: "stopped", text: "Stopped before the sub-agents started." });
+        expect(state.current!.entries.at(-1)).toMatchObject({ author: "coordinator", tone: "warning", text: "You stopped the run before the sub-agents started. No sub-agent has worked and nothing in your project was changed. The plan is still waiting: say go, or press Run it, to start it." });
+
+        // As qwen answered in run 47: the reply says the work is there, and no run was started.
+        await controller.send("Continue where you left off and finish my request.");
+        state = await controller.state();
+        // The coordinator had the stop in front of it, as its own earlier message, and the waiting plan as a note.
+        const prompt = provider.requests.at(-1)!.messages;
+        expect(prompt.filter((m) => m.role === "assistant").at(-1)!.content).toMatch(/^You stopped the run before the sub-agents started\. No sub-agent has worked and nothing in your project was changed\./);
+        expect(prompt[0]!.content).toMatch(/A plan is proposed and waiting to run:/);
+        expect(started).toEqual([]);
+        // Whatever the reply says, the bar and a line in the chat say what is true of the work.
+        expect(state.current!.entries.at(-2)).toMatchObject({ author: "coordinator", kind: "answer", text: "The slugify function is added. Review the changes." });
+        expect(state.current!.entries.at(-1)).toMatchObject({ author: "system", tone: "warning", text: "The plan above has not run, so nothing in your project was changed. Say go, or press Run it, to start it." });
+        expect(state.done).toMatchObject({ status: "partial", text: "Finished, but the plan above has not run: nothing was changed." });
+
+        // "go" starts the waiting plan, and the run then ends as any run does.
+        checks.hang = false;
+        await controller.send("go");
+        state = await controller.state();
+        expect(started).toHaveLength(1);
+        expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished and verified by running a check/) });
+      });
+
+      it("says a stopped run still has tasks left when the next message does not continue it", async () => {
+        const { controller, started } = setup([...planReplies(), turn("Both tasks are done.", "none", "", { complete: true })], "act", {
+          saved: [],
+          during: async (_hooks, runId, store) => {
+            // The first sub-agent was at work when Stop came; the second never started.
+            await store.setStatus(runId, "add-model", "running");
+            controller.cancel();
+            await store.setStatus(runId, "add-model", "cancelled", "Stopped");
+          },
+        });
+        await controller.send("add users");
+        expect((await controller.state()).done).toMatchObject({ status: "stopped" });
+        await controller.send("Continue where you left off and finish my request.");
+        const state = await controller.state();
+        expect(started).toHaveLength(1);
+        expect(state.current!.entries.at(-1)).toMatchObject({ author: "system", text: "The run above was stopped with 2 tasks left, and this message did not continue it. Press Resume to continue it." });
+        expect(state.done).toMatchObject({ status: "partial", text: "Finished, but the run above was stopped with 2 tasks left." });
+      });
+
+      it("leaves the bar of an answered question alone in Plan mode, where a waiting plan is what a request ends with", async () => {
+        const { controller } = setup([turn("Plan below.", "plan", "Add a User model and an API that uses it."), plan, turn("Task 2 adds the API.", "none", "", { goal: "answer", complete: true })], "plan");
+        await controller.send("add users");
+        expect((await controller.state()).done).toMatchObject({ status: "finished", text: "Finished" });
+        await controller.send("What does the second task do?");
+        const state = await controller.state();
+        expect(state.current!.entries.at(-1)).toMatchObject({ author: "coordinator", kind: "answer" });
+        expect(state.done).toMatchObject({ status: "finished", text: "Finished" });
+      });
+    });
+
     it("writes no checks when they are off", async () => {
       const off = setup([...start(), verdict("done", "slugify is in the draft."), reply], "act", { ...on, acceptance: false, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
       await off.controller.send(ASKED);
@@ -1121,6 +1300,7 @@ describe("ChatController", () => {
     expect(entries.at(-1)).toMatchObject({ kind: "answer", text: "This project is a flight simulator, built with make (see the Makefile)." });
     // Read against the question, not run: the tag says so.
     expect(entries.at(-2)).toMatchObject({ tag: "checked by reading", text: expect.stringMatching(/covers every part/) });
+    expect((await controller.state()).done).toMatchObject({ status: "finished", text: "Finished" });
     expect(entries.some((e) => e.tag === "verified")).toBe(false);
     expect(entries.some((e) => e.tag === "not verified" && /How is the project built/.test(e.text))).toBe(true);
     expect(entries.filter((e) => e.kind === "research")).toHaveLength(2);
@@ -1151,6 +1331,29 @@ describe("ChatController", () => {
     expect(entries.filter((e) => e.kind === "research")).toHaveLength(1);
     expect(entries.some((e) => e.tag === "verified" || e.tag === "checked by reading")).toBe(false);
     expect(entries.at(-2)).toMatchObject({ tag: "manual review required", tone: "warning", text: expect.stringMatching(/Manual review required/) });
+    // The bar says what the tag says: until 2026-12-01 it said "Finished" under an answer marked not confirmed.
+    expect((await controller.state()).done).toMatchObject({ status: "partial", text: "Finished, but the answer is not verified: manual review required." });
+  });
+
+  it("does not end under a plain Finished when the answer check leaves questions open and no research rounds are left", async () => {
+    await fs.mkdir(path.join(dir, "ws"), { recursive: true });
+    await fs.writeFile(path.join(dir, "ws", "README.md"), "# Flight sim\n");
+    const worker = (summary: string) => JSON.stringify({ thought: "Done.", call: { tool: "finish", summary } });
+    const { controller } = setup(
+      [
+        JSON.stringify({ reply: "I'll have a sub-agent read the project.", action: "research", request: "", questions: ["What does this project do and how is it built?"] }),
+        worker("It is a flight simulator, described in README.md."),
+        turn("It is a flight simulator."),
+        "This project is a flight simulator. How it is built was not found.",
+        JSON.stringify({ answered: "no", missing: ["How is the project built?"] }),
+      ],
+      "plan",
+      { verify: true, maxResearchRounds: 1 },
+    );
+    await controller.send("What does this project do and how is it built?");
+    const state = await controller.state();
+    expect(state.current!.entries.at(-2)).toMatchObject({ tag: "not verified", text: expect.stringMatching(/No research rounds are left to look further\. Still open:\n- How is the project built\?/) });
+    expect(state.done).toMatchObject({ status: "partial", text: "Finished, but the answer is not verified: 1 thing(s) still open." });
   });
 
   it("keeps the outcome as the reply when the final reply comes back empty", async () => {
@@ -1233,7 +1436,9 @@ describe("ChatController", () => {
       await sending;
       const state = await controller.state();
       expect(state.busy).toBeUndefined();
-      expect(state.current!.entries.at(-1)).toMatchObject({ author: "system", text: "Stopped.", tone: "warning" });
+      // Said by the coordinator, so its next turn reads it, with what is true of the project.
+      expect(state.current!.entries.at(-1)).toMatchObject({ author: "coordinator", text: "Stopped. You stopped this message before any sub-agent changed anything, so nothing in your project was changed by it.", tone: "warning" });
+      expect(state.current!.entries.some((e) => e.kind === "error")).toBe(false);
       expect(started).toEqual([]);
       expect(state.done).toMatchObject({ status: "stopped", text: "Stopped" });
     });

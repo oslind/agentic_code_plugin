@@ -106,15 +106,25 @@ describe("run 37d, rename-then-run-tests: a review rejected for another task's f
     userMessages: ["Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used, then run the tests to check nothing broke."],
   };
 
-  it("is verified, with the review named, when all it named was an old bug nobody asked about", () => {
-    const v = guardVerification(decision, ctx as never);
+  // Since run 47 a reading alone does not overrule a review: a check must have run for the task's files.
+  const ran = { id: 1, what: "fahrenheitToCelsius(212) returns 100", command: "node .agentic-check-1.cjs", files: ["src/convert.js"], passed: true, output: "(no output)", before: "TypeError: fahrenheitToCelsius is not a function" };
+  const withCheck = { ...ctx, tasks: [{ ...ctx.tasks[0]!, files: ["src/convert.js"] }], acceptance: [ran] };
+
+  it("is verified, with the review named, when all it named was an old bug nobody asked about and a check ran for the task's file", () => {
+    const v = guardVerification(decision, withCheck as never);
     expect(v.verified).toBe(true);
     expect(v.summary).toContain("A review did not accept the drafts of");
     expect(v.missing).toEqual([]);
   });
 
+  it("sends the task back when nothing was run for its file", () => {
+    const v = guardVerification(decision, ctx as never);
+    expect(v.verified).toBe(false);
+    expect(v.missing[0]).toMatch(/^Finish "Rename toCelsius function": its review did not accept its drafts/);
+  });
+
   it("still holds when the quoted lines are not in the drafts", () => {
-    const v = guardVerification({ ...decision, parts: [{ ...decision.parts[0]!, found: "src/convert.js: function celsiusFromFahrenheit(f) {" }] }, ctx as never);
+    const v = guardVerification({ ...decision, parts: [{ ...decision.parts[0]!, found: "src/convert.js: function celsiusFromFahrenheit(f) {" }] }, withCheck as never);
     expect(v.verified).toBe(false);
   });
 });

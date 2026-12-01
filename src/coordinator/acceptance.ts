@@ -97,6 +97,15 @@ export function buildAcceptanceMessages(input: AcceptanceInput): ChatMessage[] {
 
 const squeeze = (t: string) => t.replace(/\s+/g, "");
 
+/**
+ * What the user's words write out in quotes or backticks: text the user gave letter for letter. A quote mark inside
+ * a word (an apostrophe) opens nothing.
+ */
+export function quotedPieces(words: string): string[] {
+  const found = [...words.matchAll(/(?<!\w)"([^"\n]{2,120})"(?!\w)|(?<!\w)'([^'\n]{2,120})'(?!\w)|`([^`\n]{2,120})`|“([^”\n]{2,120})”|‘([^’\n]{2,120})’/g)];
+  return [...new Set(found.map((m) => (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5])!.trim()).filter((q) => squeeze(q).length >= 3))];
+}
+
 /** A relative path inside the project, with no way out of it. */
 const SAFE_PATH = /^(?:\.\/)?[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
 const safePath = (p: string) => SAFE_PATH.test(p) && !p.split("/").includes("..");
@@ -198,7 +207,7 @@ export function scriptFile(id: number, language: "javascript" | "python", code: 
  * command must be one the project defines or `node`/`python` on a file of the project, and "prints" must be in the
  * user's words.
  */
-export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): { checks: Omit<AcceptanceCheck, "before">[]; dropped: { what: string; why: string }[]; restored: string[] } {
+export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): { checks: Omit<AcceptanceCheck, "before">[]; dropped: { what: string; why: string }[]; restored: string[]; narrowed: string[] } {
   const known = new Set([...ctx.files, ...ctx.planned].map((f) => f.replace(/^\.\//, "")));
   const said = squeeze(ctx.words);
   const python = ctx.platform === "win32" ? "python" : "python3";
@@ -206,6 +215,8 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
   const dropped: { what: string; why: string }[] = [];
   // Scripts whose line breaks were restored (withLineBreaks), named for the log: how often this happens is measured.
   const restored: string[] = [];
+  // Command checks whose expected output was cut down to what the user's words quote, named for the log.
+  const narrowed: string[] = [];
   for (const p of proposals) {
     const what = p.what.replace(/\s+/g, " ").trim();
     const drop = (why: string) => void dropped.push({ what, why });
@@ -257,7 +268,7 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
       continue;
     }
     const command = (p.command ?? "").replace(/\s+/g, " ").trim().replace(/^`|`$/g, "");
-    const prints = (p.prints ?? "").trim().replace(/^['"`“‘]+|['"`”’]+$/g, "");
+    let prints = (p.prints ?? "").trim().replace(/^['"`“‘]+|['"`”’]+$/g, "");
     if (!command) {
       drop("a command check with no command");
       continue;
@@ -276,8 +287,20 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
       }
     }
     if (prints && (squeeze(prints).length < 2 || !said.includes(squeeze(prints)))) {
-      drop(`it expects the output ${JSON.stringify(prints.slice(0, 60))}, which is not in your words`);
-      continue;
+      // Runs 45 to 47: five of five command checks came with a whole output line the model made up around the user's
+      // value ("Target: 21.0 °C (21.0 °C is 70 F)" for a request that quotes '21.0 °C'), and each was dropped whole.
+      // In run 47 the part it was about then had no check, was wrong, and the work was still called verified. What
+      // the user wrote out in quotes, and the made-up line contains, is from the user's words: the check is kept with
+      // that as what the output must contain. It asks for less than the model did, and for nothing the user did not.
+      const own = quotedPieces(ctx.words)
+        .filter((q) => squeeze(prints).includes(squeeze(q)))
+        .sort((a, b) => squeeze(b).length - squeeze(a).length)[0];
+      if (!own) {
+        drop(`it expects the output ${JSON.stringify(prints.slice(0, 60))}, which is not in your words`);
+        continue;
+      }
+      narrowed.push(what);
+      prints = own;
     }
     if (checks.some((c) => !c.script && squeeze(c.command) === squeeze(command) && squeeze(c.prints ?? "") === squeeze(prints))) {
       drop("the same command twice");
@@ -286,7 +309,15 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
     const runs = program?.[2]?.replace(/^\.\//, "");
     checks.push({ id, what, command, ...(prints ? { prints } : {}), files: runs && known.has(runs) ? [runs] : [] });
   }
-  return { checks, dropped, restored };
+  return { checks, dropped, restored, narrowed };
+}
+
+/**
+ * The proposals left out that leave a part of the request with nothing run for it: all of them but one that only
+ * repeats a check that is kept. Verification is told, and a result with one of these is never called verified whole.
+ */
+export function partsLeftOut(dropped: { what: string; why: string }[]): { what: string; why: string }[] {
+  return dropped.filter((d) => !/^the same (?:script|command) twice$/.test(d.why));
 }
 
 /** One model call: the checks proposed for the request, unchecked. */

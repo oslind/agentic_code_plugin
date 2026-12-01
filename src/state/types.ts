@@ -54,6 +54,11 @@ export interface Run {
    */
   acceptance?: AcceptanceCheck[];
   /**
+   * Checks that were written for the request and could not be used, with why: parts of the request that nothing is
+   * run for. Model-written text, so untrusted in prompts. A result with any of these is not verified as a whole.
+   */
+  acceptanceLeftOut?: { what: string; why: string }[];
+  /**
    * The VS Code extension host running this run right now. Set while its
    * sub-agents work and cleared when they stop, so a run left with this set
    * by a process that no longer exists was cut off by a restart.

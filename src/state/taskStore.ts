@@ -186,11 +186,12 @@ export class TaskStore {
     return this.lock.run(() => this.setStatusLocked(runId, taskId, status, error));
   }
 
-  /** Records the run's acceptance checks, once, before its sub-agents start. */
-  setAcceptance(runId: string, checks: AcceptanceCheck[]): Promise<void> {
+  /** Records the run's acceptance checks, once, before its sub-agents start, and the ones written that could not be used. */
+  setAcceptance(runId: string, checks: AcceptanceCheck[], leftOut: { what: string; why: string }[] = []): Promise<void> {
     return this.lock.run(async () => {
       const run = await this.load(runId);
       run.acceptance = checks;
+      if (leftOut.length) run.acceptanceLeftOut = leftOut;
       run.updatedAt = this.now().toISOString();
       await this.save(run);
     });

@@ -196,11 +196,16 @@ describe("run 20: what the parts list got wrong, each with its rule", () => {
     expect(guardVerification({ verdict: "done", verified: "Renamed.", missing: [], parts: [renamed, ran] }, { checks: [broke], tasks: [], drafts: renameDrafts, userMessages: said }).verified).toBe(false);
   });
 
-  it("does not let a review that did not accept overrule a request whose every part is shown (rename-everywhere)", () => {
-    const tasks = [{ title: "Fix test.js reference", status: "done", summary: "test.js already uses the new name.", notAccepted: "Your report says test.js was updated but no drafts show any changes" }];
-    const v = guardVerification({ verdict: "done", verified: "All three files use the new name.", missing: [], parts: [renamed] }, { checks: [old], tasks, drafts: renameDrafts, userMessages: said });
+  it("does not let a review that did not accept overrule a request whose every part is shown and whose files a check ran for (rename-everywhere)", () => {
+    const tasks = [{ title: "Fix test.js reference", status: "done", summary: "test.js already uses the new name.", notAccepted: "Your report says test.js was updated but no drafts show any changes", files: ["test.js"] }];
+    const ran = { id: 1, what: "the new name is exported", command: "node .agentic-check-1.cjs", files: ["test.js"], passed: true, output: "(no output)", before: "TypeError" };
+    const v = guardVerification({ verdict: "done", verified: "All three files use the new name.", missing: [], parts: [renamed] }, { checks: [old], tasks, drafts: renameDrafts, userMessages: said, acceptance: [ran] });
     expect(v.verified).toBe(true);
-    expect(v.summary).toMatch(/A review did not accept the drafts of "Fix test\.js reference", but every part of your request is shown/);
+    expect(v.summary).toMatch(/A review did not accept the drafts of "Fix test\.js reference", but a check that failed before the work passes for every file that task drafted, and every part of your request is shown/);
+    // Since run 47 the reading alone does not overrule it: with no check that ran for the task's files, the review counts.
+    const read = guardVerification({ verdict: "done", verified: "All three files use the new name.", missing: [], parts: [renamed] }, { checks: [old], tasks, drafts: renameDrafts, userMessages: said });
+    expect(read.verified).toBe(false);
+    expect(read.missing).toEqual(['Finish "Fix test.js reference": its review did not accept its drafts: Your report says test.js was updated but no drafts show any changes']);
     // Without parts, or with an unmet part, the review still counts (run 6D).
     expect(guardVerification({ verdict: "done", verified: "ok", missing: [] }, { checks: [], tasks, drafts: renameDrafts, userMessages: said }).verified).toBe(false);
     expect(guardVerification({ verdict: "done", verified: "ok", missing: [], parts: [{ ...renamed, met: false }] }, { checks: [], tasks, drafts: renameDrafts, userMessages: said }).verified).toBe(false);

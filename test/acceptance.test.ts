@@ -12,9 +12,11 @@ import {
   checksForTask,
   doneWhenLines,
   fenced,
+  partsLeftOut,
   passes,
   Proposal,
   ProposalContext,
+  quotedPieces,
   raisedIn,
   scriptFile,
   unmetNote,
@@ -120,6 +122,39 @@ describe("which proposed checks are worth running", () => {
     // Quote marks around the text are the model's, not part of it.
     expect(checks).toEqual([{ id: 1, what: "the program prints the slug", command: "node src/cli.js", prints: "hello-world", files: ["src/cli.js"] }]);
     expect(dropped.map((d) => d.why)).toEqual([expect.stringMatching(/"goodbye-world", which is not in your words/), expect.stringMatching(/not in your words/)]);
+  });
+
+  it("keeps a command whose expected line the model made up around a value the user quoted, with that value (run 47, new-module-used)", () => {
+    // The user's words and the model's check as they were in run 47: the whole line is not the user's, '21.0 °C' is.
+    const words = "Create src/format.js with formatTemp(celsius) that returns the number with one decimal followed by ' °C' (formatTemp(21) returns '21.0 °C'). Use it in src/index.js to print the target.";
+    const run47 = { words, files: ["src/index.js"], planned: ["src/format.js"], commands: [] };
+    const { checks, dropped, narrowed } = checkedProposals([command("node src/index.js", "Target: 21.0 °C (21.0 °C is 70 F)", "the target is printed with formatTemp")], run47);
+    // The longest piece the user quoted that the line contains, not the shorter ' °C'.
+    expect(checks).toEqual([{ id: 1, what: "the target is printed with formatTemp", command: "node src/index.js", prints: "21.0 °C", files: ["src/index.js"] }]);
+    expect(dropped).toEqual([]);
+    expect(narrowed).toEqual(["the target is printed with formatTemp"]);
+    // A line with nothing the user quoted in it is still not used, and neither is one whose only match is unquoted.
+    const none = checkedProposals([command("node src/index.js", "Target: 21 C"), command("node src/index.js", "the target, with one decimal")], run47);
+    expect(none.checks).toEqual([]);
+    expect(none.narrowed).toEqual([]);
+    expect(none.dropped.map((d) => d.why)).toEqual([expect.stringMatching(/"Target: 21 C", which is not in your words/), expect.stringMatching(/not in your words/)]);
+    // Text that is in the user's words as it stands is kept whole, and is not counted as narrowed.
+    expect(checkedProposals([command("node src/index.js", "21.0 °C")], run47)).toMatchObject({ checks: [{ prints: "21.0 °C" }], narrowed: [] });
+  });
+
+  it("finds what the user's words quote, in any quote marks, and no apostrophe inside a word", () => {
+    expect(quotedPieces("It's the user's file: print 'Total: 5' and \"done\", then `npm test`, “Klar” and ‘ok då’.")).toEqual(["Total: 5", "done", "npm test", "Klar", "ok då"]);
+    // One or two characters between quote marks say too little to be what a program must print.
+    expect(quotedPieces("Use 'x' and 'ab' as names, and print ' °C' after it.")).toEqual([]);
+    expect(quotedPieces("Nothing is quoted here, it's all prose.")).toEqual([]);
+    expect(quotedPieces("Print 'A' and 'A' again, then 'ABC' and 'ABC'.")).toEqual(["ABC"]);
+  });
+
+  it("counts every check that could not be used as a part left out, except one that was only there twice", () => {
+    const { dropped } = checkedProposals([script(GOOD), script(`${GOOD}  `), command("npm test"), command("npm  test"), command("node src/cli.js", "goodbye-world", "the program says goodbye"), command("rm -rf src", "", "the folder is gone")], ctx);
+    expect(dropped.map((d) => d.why)).toEqual(["the same script twice", "the same command twice", expect.stringMatching(/not in your words/), expect.any(String)]);
+    expect(partsLeftOut(dropped).map((d) => d.what)).toEqual(["the program says goodbye", "the folder is gone"]);
+    expect(partsLeftOut([])).toEqual([]);
   });
 
   it("keeps at most three, and none twice", () => {

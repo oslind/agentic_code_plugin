@@ -445,7 +445,7 @@
     return e.kind === "checkin" || e.kind === "consult" || (e.author === "agent" && e.kind === "command");
   }
 
-  const VERIFY_TAGS = ["verifying", "verified", "checked by reading", "not verified", "manual review required"];
+  const VERIFY_TAGS = ["verifying", "verified", "partly verified", "checked by reading", "not verified", "manual review required"];
   function isVerify(e) {
     return e.author === "coordinator" && VERIFY_TAGS.includes(e.tag);
   }
@@ -508,6 +508,8 @@
 
   const VERDICT = {
     verified: ["success", "✓", "Verified by running"],
+    // A check passed for a part of the work, and the rest was only read: said as such, never as "verified".
+    "partly verified": ["success", "✓", "Partly verified"],
     "checked by reading": ["success", "✓", "Checked by reading"],
     "manual review required": ["attention", "!", "Manual review"],
     "not verified": ["warning", "!", "Not verified"],

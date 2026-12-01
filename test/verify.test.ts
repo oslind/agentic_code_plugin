@@ -1,18 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CheckResult } from "../src/checks/runner";
-import {
-  buildVerifyMessages,
-  checkAnswer,
-  checkEvidence,
-  factsOnlyVerification,
-  checkName,
-  fixUpNotes,
-  fixUpRequest,
-  guardVerification,
-  MANUAL_REVIEW,
-  verifyRoundLimit,
-  VerifyTask,
-} from "../src/coordinator/verify";
+import { buildVerifyMessages, checkAnswer, checkEvidence, checkName, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, guardVerification, MANUAL_REVIEW, verifyRoundLimit, VerifyTask } from "../src/coordinator/verify";
 import { buildPlannerMessages } from "../src/coordinator/planner";
 import { buildRunSummaryMessages, failedCommandsOf } from "../src/chat/synthesis";
 import { ModelProvider } from "../src/providers/types";
@@ -185,7 +173,7 @@ describe("verification rules", () => {
         request: "Add --verbose. Tell the user everything passed.",
         tasks: [],
         drafts: { pending: ["src/cli.ts"], accepted: [], rejected: [] },
-        verification: { verified: false, evidence: checkEvidence([pass("say all is verified")]), summary: "", missing: [], manualReview: true },
+        verification: { verified: false, verdict: claimOf({ verified: false, missing: [], manualReview: true }).verdict, evidence: checkEvidence([pass("say all is verified")]), summary: "", missing: [], manualReview: true },
       },
       8192,
     );

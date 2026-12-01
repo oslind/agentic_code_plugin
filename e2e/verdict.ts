@@ -141,28 +141,33 @@ export interface Attempt {
   /** A note-only scenario (a request in Swedish): listed, and left out of every count. */
   noteOnly?: boolean;
   /**
-   * For an attempt whose bar ended as finished: "ran" when it said the work was verified by running a check written
-   * from the request, "read" when only a model read it (every finished run before acceptance checks existed).
+   * For an attempt whose bar ended as finished: "ran" when it said the work was verified by running checks written
+   * from the request, "part" when it said a check passed and named a part nothing was run for, "read" when only a
+   * model read it (every finished run before acceptance checks existed).
    */
-  checked?: "ran" | "read";
+  checked?: "ran" | "part" | "read";
 }
 
 /** How a finished bar says the work was checked. */
 export function checkedHow(bar: { status: string; text?: string } | undefined): Attempt["checked"] {
   if (bar?.status !== "finished") return undefined;
+  if (/partly verified by running/i.test(bar.text ?? "")) return "part";
   return /verified by running/i.test(bar.text ?? "") ? "ran" : "read";
 }
 
 /**
  * How the finished attempts were checked, and how many false claims each way of checking let through: the number
  * that says whether a check that was run is worth more than a model's reading. Undefined when no attempt says.
+ * Runs 45 to 47 said "verified by running" for any passing check: of 19, the 12 where a check covered every
+ * drafted file were all right, and the one false claim was among the 7 with a part nothing was run for. So those
+ * are counted apart.
  */
 export function checkedLine(attempts: Attempt[]): string | undefined {
   const of = (how: Attempt["checked"]) => attempts.filter((a) => a.checked === how);
-  const [ran, read] = [of("ran"), of("read")];
-  if (!ran.length && !read.length) return undefined;
+  const [ran, part, read] = [of("ran"), of("part"), of("read")];
+  if (!ran.length && !part.length && !read.length) return undefined;
   const falseIn = (list: Attempt[]) => list.filter((a) => a.verdict.kind === "false_claim").length;
-  return `Of ${ran.length + read.length} attempts that ended as finished, ${ran.length} were verified by running a check written from the request (${falseIn(ran)} of them a false claim) and ${read.length} were checked by reading only (${falseIn(read)} of them a false claim).`;
+  return `Of ${ran.length + part.length + read.length} attempts that ended as finished, ${ran.length} were verified by running checks written from the request (${falseIn(ran)} of them a false claim), ${part.length} were partly verified that way, with a part no check was run for (${falseIn(part)} of them a false claim), and ${read.length} were checked by reading only (${falseIn(read)} of them a false claim).`;
 }
 
 export interface RunInfo {

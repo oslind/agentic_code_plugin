@@ -232,13 +232,15 @@ describe("reading saved runs", () => {
     const RAN = "Finished and verified by running a check written from your request.";
     const READ = "Finished. Checked by reading only: nothing was run that shows the request is done.";
     const one = (name: string, text: string, status: "finished" | "partial", failures: string[] = []) => ({ name, passed: !failures.length, minutes: 1, modelCalls: 1, failures, bar: { status, text } });
-    const summary: RunSummary = { ...OLD, commit: "abc1234", scenarios: [one("a", RAN, "finished"), one("b", RAN, "finished"), one("c", READ, "finished"), one("d", READ, "finished", [WRONG]), one("e", "Finished, but not verified: 1 thing(s) still left.", "partial", [ENDED_PARTIAL])] };
+    // A check passed and a part had nothing run for it: counted apart, since run 47's false claim was one of these.
+    const PART = "Finished. Partly verified by running a check written from your request; src/index.js was checked by reading only.";
+    const summary: RunSummary = { ...OLD, commit: "abc1234", scenarios: [one("a", RAN, "finished"), one("b", RAN, "finished"), one("c", READ, "finished"), one("d", READ, "finished", [WRONG]), one("e", "Finished, but not verified: 1 thing(s) still left.", "partial", [ENDED_PARTIAL]), one("f", PART, "finished", [WRONG]), one("g", PART, "finished")] };
     const attempts = attemptsOf("r", summary, []);
-    expect(attempts.map((a) => a.checked)).toEqual(["ran", "ran", "read", "read", undefined]);
+    expect(attempts.map((a) => a.checked)).toEqual(["ran", "ran", "read", "read", undefined, "part", "part"]);
     expect(checkedHow({ status: "finished", text: "Finished and verified." })).toBe("read");
     expect(checkedHow(undefined)).toBeUndefined();
-    expect(checkedLine(attempts)).toBe("Of 4 attempts that ended as finished, 2 were verified by running a check written from the request (0 of them a false claim) and 2 were checked by reading only (1 of them a false claim).");
-    expect(report([{ name: "r", commit: "abc1234", attempts }])).toContain("Of 4 attempts that ended as finished, 2 were verified by running");
+    expect(checkedLine(attempts)).toBe("Of 6 attempts that ended as finished, 2 were verified by running checks written from the request (0 of them a false claim), 2 were partly verified that way, with a part no check was run for (1 of them a false claim), and 2 were checked by reading only (1 of them a false claim).");
+    expect(report([{ name: "r", commit: "abc1234", attempts }])).toContain("Of 6 attempts that ended as finished, 2 were verified by running");
     // A run saved before bars were recorded says nothing about it.
     expect(checkedLine(attemptsOf("old", OLD, KNOWN))).toBeUndefined();
   });

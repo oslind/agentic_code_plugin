@@ -33,6 +33,17 @@ import { ChatMessage, ModelProvider } from "../providers/types";
  * into "verified", even when the model cannot say what is missing; that is
  * an unverified result that needs the user's own review. When it is not done, the chat plans fix-up tasks
  * for what is left and runs them, up to the fix-up rounds of the oversight level (agentic.delegation.oversight).
+ *
+ * What may then be said about the work is decided in one place, claimOf, from what was recorded: the Finished
+ * bar, the chat tag, the verification entry and the final reply all read it there. Two rules hold in it and in the
+ * rules above, whatever a model says (2026-12-01, after the false claims of runs 26 to 47 were sorted by what let
+ * them through):
+ * - A claim covers what was run and no more. A check that passes shows the part of the request it is about;
+ *   "verified" for the whole needs every drafted file to be one a passing check is about, and no check that was
+ *   written for the request and could not be used.
+ * - Something recorded against the work (a check that fails, a task that did not finish, a review that did not
+ *   accept its drafts) is never outvoted by a model that reads the drafts and says done. It is resolved by work,
+ *   or the result is not verified and the user is told why.
  */
 
 /** Most fix-up rounds after one request, whatever the setting says. */
@@ -79,6 +90,8 @@ export interface VerifyTask {
   unfinished?: string;
   /** Set for a task of the latest round whose review did not accept its drafts, with the review's feedback. Untrusted. */
   notAccepted?: string;
+  /** The files it drafted, as paths in the project (drafts the user rejected left out). */
+  files?: string[];
 }
 
 export interface VerifyContext {
@@ -130,6 +143,10 @@ export interface VerifyContext {
   unchangedFiles?: string;
   /** The run's acceptance checks as they ended on all drafts together. Empty or unset when the run has none. */
   acceptance?: AcceptanceRun[];
+  /** With acceptance checks: the files the run drafted that no passing check is about. Nothing was run for them. Untrusted (paths). */
+  unchecked?: string[];
+  /** Checks written for the request that could not be used, with why: parts of the request nothing was run for. Untrusted. */
+  leftOut?: { what: string; why: string }[];
 }
 
 /** Why the user has to look at the work themselves when verification could not name anything to fix. */
@@ -159,6 +176,10 @@ export interface Verification {
   broken?: { line: string; output: string; before?: string }[];
   /** The run's acceptance checks as they ended on all drafts together, when it has any. */
   acceptance?: AcceptanceRun[];
+  /** The drafted files no passing acceptance check is about (VerifyContext.unchecked). */
+  unchecked?: string[];
+  /** The checks written for the request that could not be used (VerifyContext.leftOut). */
+  leftOut?: { what: string; why: string }[];
 }
 
 /**
@@ -170,15 +191,91 @@ export function verifiedByRunning(v: Pick<Verification, "verified" | "acceptance
 }
 
 /**
- * What the Finished bar says for verified work. "Verified" is kept for what was run: until 2026-12-01 the bar said
- * "Finished and verified" whenever a model that read the drafts said done, and runs 16 to 41 had a false one in
- * most full runs.
+ * How far the evidence carries the word "done":
+ * - verified: checks written from the request went from failing to passing, every drafted file is one such a check
+ *   is about, and no check written for the request had to be left out.
+ * - partly_verified: a check went from failing to passing, and the extension knows of a part nothing was run for.
+ * - read: nothing was run that shows the request done; a model read the drafts against it.
+ * - not_verified: something is left, or nobody could confirm it.
  */
-export function finishedText(v: Pick<Verification, "verified" | "acceptance" | "checks">): string {
+export type ClaimLevel = "verified" | "partly_verified" | "read" | "not_verified";
+
+export interface Claim {
+  level: ClaimLevel;
+  /** Whether the bar may say "Finished" without a "but". */
+  finished: boolean;
+  /** The Finished bar's text. */
+  bar: string;
+  /** The chat tag of the verification entry. */
+  tag: "verified" | "partly verified" | "checked by reading" | "not verified" | "manual review required";
+  /** What the verification entry starts with. */
+  lead: string;
+  /** The verdict the writer of the final reply is given as a fact. */
+  verdict: string;
+}
+
+/** The parts the extension knows nothing was run for, in a few words: drafted files first, then checks left out. */
+function notRunFor(v: Pick<Verification, "unchecked" | "leftOut">): string | undefined {
+  const files = v.unchecked ?? [];
+  const left = (v.leftOut ?? []).length;
+  if (!files.length && !left) return undefined;
+  const named = files.slice(0, 3).join(", ") + (files.length > 3 ? ` and ${files.length - 3} more` : "");
+  const other = left ? `${left === 1 ? "a part" : `${left} parts`} whose check could not be used` : "";
+  return [named, other].filter(Boolean).join(", and ");
+}
+
+/**
+ * What may be said about verified or unverified work, decided here and nowhere else. The bar, the chat tag, the
+ * verification entry and the final reply read it from this, so none of them can say more than the others.
+ *
+ * Until 2026-12-01 each of them worded the result itself, from `verified` and a count of passing checks. Run 47,
+ * new-module-used: one check (formatTemp(21) returns '21.0 °C') passed, the check for the other half of the request
+ * had been left out, src/index.js printed "Target: 21 C", and bar, tag and reply all said "verified by running".
+ * "Verified" is kept for what was run, and where the extension knows of a part that nothing was run for, it says so.
+ */
+export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "checks" | "missing" | "manualReview" | "unchecked" | "leftOut">): Claim {
+  if (!v.verified) {
+    return {
+      level: "not_verified",
+      finished: false,
+      bar: `Finished, but not verified${v.missing.length ? `: ${v.missing.length} thing(s) still left` : v.manualReview ? ": manual review required" : ""}.`,
+      tag: v.manualReview ? "manual review required" : "not verified",
+      lead: "Not verified yet.",
+      verdict: v.manualReview && !v.missing.length ? "NOT VERIFIED, manual review required: nothing specific could be named as missing." : "NOT VERIFIED.",
+    };
+  }
   const ran = verifiedByRunning(v).length;
-  if (ran) return `Finished and verified by running ${ran === 1 ? "a check" : `${ran} checks`} written from your request.`;
-  const passed = (v.checks ?? []).filter((c) => c.passed && !c.skipped).length;
-  return passed ? "Finished. Your project's checks pass, and the request itself was checked by reading only." : "Finished. Checked by reading only: nothing was run that shows the request is done.";
+  if (!ran) {
+    const passed = (v.checks ?? []).filter((c) => c.passed && !c.skipped).length;
+    return {
+      level: "read",
+      finished: true,
+      bar: passed ? "Finished. Your project's checks pass, and the request itself was checked by reading only." : "Finished. Checked by reading only: nothing was run that shows the request is done.",
+      tag: "checked by reading",
+      lead: "Checked by reading: the drafts do what you asked as far as I can read them. Nothing was run that shows the request itself is done.",
+      verdict: "CHECKED BY READING ONLY: the drafts do what was asked as far as reading shows. No check written from the request was run, so say that it was checked by reading, and do not write that the request is verified.",
+    };
+  }
+  const checks = ran === 1 ? "a check" : `${ran} checks`;
+  const gap = notRunFor(v);
+  if (gap) {
+    return {
+      level: "partly_verified",
+      finished: true,
+      bar: `Finished. Partly verified by running ${checks} written from your request; ${gap} ${gap.includes(",") || /\bparts\b|\bmore\b/.test(gap) ? "were" : "was"} checked by reading only.`,
+      tag: "partly verified",
+      lead: `Partly verified by running: ${ran === 1 ? "the check passes" : "the checks pass"} for what ${ran === 1 ? "it is" : "they are"} about, but no check was run for ${gap}. That part is done only as far as I can read the drafts.`,
+      verdict: `PARTLY VERIFIED BY RUNNING: ${checks} written from the request ${ran === 1 ? "passes" : "pass"} on the drafts, but no check was run for ${gap}; that part was only read. Say which part was shown by running and which was only read, and do not write that the whole request is verified.`,
+    };
+  }
+  return {
+    level: "verified",
+    finished: true,
+    bar: `Finished and verified by running ${checks} written from your request.`,
+    tag: "verified",
+    lead: "Verified by running: the request is done.",
+    verdict: "VERIFIED BY RUNNING, the request is done.",
+  };
 }
 
 const SYSTEM = `You are the coordinator of a team of coding sub-agents. They say they have finished the user's request. Before you tell the user it is done, verify it.
@@ -263,6 +360,18 @@ export function buildVerifyMessages(ctx: VerifyContext, contextWindow: number): 
     evidence.push(
       `Checked by running, by the extension and not by a model: ${ran.length === 1 ? "this check was" : "these checks were"} written from the user's request before the work started, failed on the project as it was, and ${ran.length === 1 ? "passes" : "pass"} on all drafts together. A part of the request that a check shows is met: copy the check's line into "found". The checks may not cover every part of the request; judge the other parts from the drafts.\n${dataBlock("the checks that pass on all drafts together", fit(shown, 900) ?? "")}`,
     );
+    // What the passing checks say nothing about, named by rule: run 47, new-module-used, was called done with one
+    // check passing for src/format.js while src/index.js, which no check ran, printed the wrong thing.
+    const files = (ctx.unchecked ?? []).slice(0, 6);
+    const left = (ctx.leftOut ?? []).slice(0, 3);
+    if (files.length || left.length) {
+      evidence.push(
+        `Checked by rule: the passing check${ran.length === 1 ? " says" : "s say"} nothing about ${[files.length ? "the drafted files listed below" : "", left.length ? "the parts of the request whose own check could not be used (listed below)" : ""].filter(Boolean).join(", or about ")}. Nothing was run that shows those parts done, so they rest on you: for each, find the line of the drafts or of a program's output that shows it, and mark it met only when that line is what the user asked for.\n${dataBlock(
+          "what no check was run for",
+          [...files.map((f) => `drafted, no check: ${f}`), ...left.map((d) => `check left out (${d.why.replace(/\s+/g, " ").slice(0, 120)}): ${d.what.replace(/\s+/g, " ").slice(0, 160)}`)].join("\n"),
+        )}`,
+      );
+    }
   }
   const each = Math.max(150, Math.floor(1200 / Math.max(1, ctx.tasks.length)));
   ctx.tasks.forEach((t, i) => {
@@ -525,9 +634,14 @@ export function confirmedBy(sources: string[]): (found: string) => boolean {
 
 export function guardVerification(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string }[]; preexistingFailures?: { line: string; output: string }[] },
 ): Omit<Verification, "thinking"> {
-  return { ...guardByRules(d, ctx), ...(ctx.acceptance?.length ? { acceptance: ctx.acceptance } : {}) };
+  return { ...guardByRules(d, ctx), ...coverageOf(ctx) };
+}
+
+/** The acceptance checks as they ended, and what they do not cover, carried from the context into the result. */
+function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftOut">): Pick<Verification, "acceptance" | "unchecked" | "leftOut"> {
+  return { ...(ctx.acceptance?.length ? { acceptance: ctx.acceptance } : {}), ...(ctx.unchecked?.length ? { unchecked: ctx.unchecked } : {}), ...(ctx.leftOut?.length ? { leftOut: ctx.leftOut } : {}) };
 }
 
 function guardByRules(
@@ -599,7 +713,8 @@ function guardByRules(
   // Run 20, rename-everywhere: three verdicts were "done" with every part met and shown in the drafts, and each was
   // overruled because a task's review had not accepted its drafts (it wanted another task's file changed; a fix-up
   // then had nothing left to draft). With every part of the request shown and nothing else wrong, a review that
-  // did not accept is told to the user and no longer sends sub-agents back.
+  // did not accept was told to the user and no longer sent sub-agents back. Since run 47 that also needs a check
+  // that ran (see `overruled` below).
   // "not_done" that named only failures from before the request is "done" by rule (see below).
   const saysDone = d.verdict === "done" || (missing.length === 0 && removals.length > 0 && removals.every((m) => aboutOldFailures([m], oldLines).length > 0));
   // Run 31, fix-and-add-test: the test task's drafts were not accepted, and the part "add a test to test.js" was met
@@ -611,8 +726,18 @@ function guardByRules(
   // every part met: everything it named was outside the request, so a review that did not accept is overruled as for "done".
   const onlyOutside = saysDone || (d.verdict === "not_done" && missing.length === 0 && removals.length > 0);
   const shown = onlyOutside && parts.length > 0 && unmetKept.length === 0 && parts.every((p) => (p.met && real(p.found)) || (noNewFailure && /\bfail/i.test(p.found)));
-  const reviewNote = rejected.length && shown && forced.length === 0 ? ` A review did not accept the drafts of ${rejected.map((t) => `"${one(t.title, 80)}"`).join(", ")}, but every part of your request is shown in the drafts, so nothing was sent back.` : "";
-  if (!reviewNote) forced.push(...rejected.map((t) => `Finish "${t.title}": its review did not accept its drafts${t.notAccepted ? `: ${t.notAccepted.replace(/\s+/g, " ").slice(0, 200)}` : "."}`));
+  // Runs 30 to 47: this rule let a reading overrule a rejected review 24 times. 22 of those results were right (the
+  // review had asked for another task's part, or for what the user ruled out), and 2 were false claims: run 31,
+  // fix-and-add-test, and run 47, new-module-used, where the review said "the target in src/index.js is not
+  // formatted with formatTemp()", the reader marked that part met on a line that used formatTemp on something else,
+  // and the program printed "Target: 21 C". A reading is a model's word against another model's, so by itself it no
+  // longer outvotes a review. A run does: when a check written from the request failed before the work and passes
+  // now for every file the task drafted, the review is overruled, and the user is told. Otherwise the objection is
+  // missing work, as it was before run 20.
+  const ranFor = new Set((ctx.acceptance ?? []).filter((a) => a.passed).flatMap((a) => a.files));
+  const overruled = shown && forced.length === 0 ? rejected.filter((t) => !!t.files?.length && t.files.every((f) => ranFor.has(f))) : [];
+  const reviewNote = overruled.length ? ` A review did not accept the drafts of ${overruled.map((t) => `"${one(t.title, 80)}"`).join(", ")}, but a check that failed before the work passes for every file ${overruled.length === 1 ? "that task" : "those tasks"} drafted, and every part of your request is shown in the drafts, so nothing was sent back for it.` : "";
+  forced.push(...rejected.filter((t) => !overruled.includes(t)).map((t) => `Finish "${t.title}": its review did not accept its drafts${t.notAccepted ? `: ${t.notAccepted.replace(/\s+/g, " ").slice(0, 200)}` : "."}`));
   const evidence = checkEvidence(ctx.checks, ctx.acceptance);
   const summary = `${d.verified.trim()}${reviewNote}`;
   // Nothing changed, "done", and no part to show it by: nobody showed the request is met.
@@ -666,7 +791,7 @@ export async function verifyRun(provider: ModelProvider, ctx: VerifyContext, opt
  * would add is a guess next to a program that failed, and the fix-up is for the check. Failed project checks and
  * unfinished tasks are named too, as for any verification.
  */
-export function unmetVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | "acceptance"> & { drafts?: string; failedCommands?: { line: string; output: string }[] }): Verification {
+export function unmetVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | "acceptance" | "unchecked" | "leftOut"> & { drafts?: string; failedCommands?: { line: string; output: string }[] }): Verification {
   const facts = guardVerification({ verdict: "done", verified: "", missing: [] }, ctx);
   return { ...facts, verified: false, manualReview: undefined, adjusted: undefined, summary: "", checks: ctx.checks };
 }
@@ -676,10 +801,10 @@ export function unmetVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | 
  * checks or tasks are not done (and can be fixed); otherwise the work is not
  * called verified, because nobody read the drafts against the request.
  */
-export function factsOnlyVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | "acceptance">, why: string): Verification {
+export function factsOnlyVerification(ctx: Pick<VerifyContext, "checks" | "tasks" | "acceptance" | "unchecked" | "leftOut">, why: string): Verification {
   const guarded = guardVerification({ verdict: "done", verified: "", missing: [] }, ctx);
   if (!guarded.verified) return { ...guarded, summary: `I could not read the drafts against your request (${why}).`, adjusted: undefined, checks: ctx.checks };
-  return { verified: false, evidence: guarded.evidence, summary: `I could not read the drafts against your request (${why}), so the work is not verified.`, missing: [], checks: ctx.checks, manualReview: true, ...(ctx.acceptance?.length ? { acceptance: ctx.acceptance } : {}) };
+  return { verified: false, evidence: guarded.evidence, summary: `I could not read the drafts against your request (${why}), so the work is not verified.`, missing: [], checks: ctx.checks, manualReview: true, ...coverageOf(ctx) };
 }
 
 /**

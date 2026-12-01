@@ -162,7 +162,7 @@ describe("end-to-end harness", () => {
     const order: string[] = [];
     await runScenario(stopScenario(), slowChangeModel(2500, order), { stallMs: 30000, timeoutMs: 40000, maxParallel: 1, outDir: out });
     const transcript = await fs.readFile(path.join(out, "transcript.md"), "utf8");
-    expect(transcript).not.toMatch(/Stopped before the sub-agents started/);
+    expect(transcript).not.toMatch(/before the sub-agents started/);
     // The sub-agent's first step had been asked for before Stop came.
     expect(order).toContain("acceptance_checks");
     expect(order.indexOf("worker_turn")).toBeGreaterThan(order.indexOf("acceptance_checks"));
@@ -173,7 +173,10 @@ describe("end-to-end harness", () => {
     const order: string[] = [];
     await runScenario(stopScenario("starting"), slowChangeModel(8000, order), { stallMs: 30000, timeoutMs: 40000, maxParallel: 1, outDir: out });
     const transcript = await fs.readFile(path.join(out, "transcript.md"), "utf8");
-    expect(transcript).toMatch(/Stopped before the sub-agents started/);
+    // Said by the coordinator, so its next turn reads it; then the bar and a line in the chat say the plan has not run,
+    // whatever the reply to "continue" says (the fake model answers with action "none").
+    expect(transcript).toMatch(/You stopped the run before the sub-agents started\. No sub-agent has worked and nothing in your project was changed\. The plan is still waiting/);
+    expect(transcript).toMatch(/The plan above has not run, so nothing in your project was changed\. Say go, or press Run it, to start it\./);
     expect(order).not.toContain("worker_turn");
     expect(SCENARIOS.find((s) => s.name === "stop-before-start")).toMatchObject({ stopAt: "starting", stopAfterMs: 3000 });
   }, 60000);
