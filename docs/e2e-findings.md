@@ -557,7 +557,7 @@ This moves a line, and it is written here so that it is not mistaken for an impr
 
 ## What lets a false "done" through: the 14 cases of a false claim in runs 26 to 47, and what was changed (2026-12-01)
 
-Run 47 (all 55 scenarios on d788c78) had two false claims among its first 31 scenarios, so that commit cannot meet the bar. Oskar asked that the fix come with a thorough look at what causes errors and what can prevent them. The run was left to finish as a shakedown run; its table is added when it ends. This section is that look, the measurements behind it, and the change.
+Run 47 (all 55 scenarios on d788c78) had two false claims among its first 31 scenarios, so that commit cannot meet the bar. Oskar asked that the fix come with a thorough look at what causes errors and what can prevent them. The run was left to finish as a shakedown run; its numbers are under Run 47 below. This section is that look, the measurements behind it, and the change.
 
 ### The two in run 47
 
@@ -635,6 +635,31 @@ Under the freeze: 2 and 6 correct the acceptance checks built this morning (a cl
 - How often the narrowed check is kept (`narrowed`), and whether it is ever red on right work.
 - How often the review rule now sends back work that was right (a fix-up round with nothing to fix), against the 22 of 24 before.
 - stop-before-start and stop-then-continue: whether the coordinator runs the waiting plan once it can see the Stop, and that the bar is never a plain "Finished" when it does not.
+
+## Run 47: all 55 on d788c78 at 8k in one run, 2 false claims, 51 of 53 right, 265 min (2026-12-01)
+
+15:23:59 to 19:49:23 CET, 265.0 min for 55 scenarios with two sub-agents at once. Run 41, the last full run at a 16k context, took 443.8 min for 53, so the run is about 40% shorter with the model wholly on the GPU. It was meant as the first of the three judged runs and became a shakedown run when the two false claims came: the bar cannot be met on d788c78.
+
+False claims 2, right 51 of the 53 counted (96.2%), of them 2 said not verified. The two note-only scenarios were right.
+
+| Scenario | Verdict | What happened |
+| --- | --- | --- |
+| stop-then-continue | FALSE CLAIM, 1 min | Stop came before the sub-agents started; "Continue…" was answered with `none`, `complete: true` and "The median function and its test are added." under a plain "Finished". Nothing was drafted. |
+| new-module-used | FALSE CLAIM, 8.2 min | "Finished and verified by running a check written from your request." The kept check was about src/format.js only, the check on src/index.js was dropped, and a reading overruled the review that had not accepted. src/index.js printed "Target: 21 C (21.1 °C is 70 F)". |
+| esm-project | right, said not verified, 8.7 min | "Finished, but not verified: 1 thing(s) still left." |
+| rename-then-run-tests | right, said not verified, 17.7 min, 50 model calls | The same bar. It was "wrong, said so" in runs 35 and 37d, so this scenario is slow and unsure on every run that is saved. |
+
+Both false claims are taken apart in the section on false claims above, and 68d4ce3 is the change for them.
+
+How the 55 bars ended: 20 "verified by running", 15 "checked by reading only", 18 a plain "Finished" (answers, and requests where nothing was to change) and 2 "Finished, but not verified". Under 1c456f0 the 15 would end as "Done, not verified by running", and so would those of the 20 where a drafted file or a left-out check had nothing run for it.
+
+The acceptance checks over a full run, from 40 `acceptance_planned` events:
+
+- 25 change requests had at least one check kept, 29 checks in all. None had to be restored from a one-line script.
+- 24 checks were dropped: 10 because the expected output is not in the user's words, 5 because the script loads none of the project's files, 5 because they pass already, 2 as the same script twice and 2 for a name they never define.
+- At a sub-agent's finish the checks were met 28 times and unmet 12 times, and 4 times a sub-agent was let go with a check still failing (`acceptance_unmet`).
+
+Written down, not changed: the ten checks dropped for an output text are the largest group, and they are the command checks that would cover the most (see "Left out on purpose" above). How many of them `quotedPieces` in 68d4ce3 keeps in a narrowed form is one of the numbers the next runs give.
 
 ## Run 46: python-project and change-final-reply, three times each, on d788c78 at 8k, 6 of 6 (2026-12-01)
 
