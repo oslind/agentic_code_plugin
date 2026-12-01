@@ -164,14 +164,16 @@ The model settings (`AGENTIC_E2E_MODEL`, `AGENTIC_E2E_CONTEXT` and the others) a
 
 ## Scenarios
 
-All in `e2e/scenarios.ts`, on a small thermostat project in plain Node (its `node test.js` has one failing test). Every scenario must end: no stall, no timeout, nothing still waiting for the user, no error in the chat, a Finished bar, and the coordinator's last message must be an answer or final reply. If a command's latest run failed, that answer must say so. On top of that:
+All in `e2e/scenarios.ts` and `e2e/scenarios2.ts`, on a small thermostat project in plain Node (`e2e/projects.ts`). Its five tests pass. Until 2026-12-01 nearly every scenario started from a copy with a planted bug and one failing test, so 48 of 53 requests met a red test they were not about. Now only the scenarios about that test or bug start from it (`thermostatWithBug`: command-use, verify-fix, fix-and-add-test, research-finds-bug, impossible-constraint, fix-old-failing-test), plus two that ask on purpose what happens when an old failure is not the request's: old-failure-not-asked and rename-with-old-failure. Results from run 42 and earlier are on the old project, so compare rates across that line with care.
+
+Every scenario must end: no stall, no timeout, nothing still waiting for the user, no error in the chat, a Finished bar, and the coordinator's last message must be an answer or final reply. If a command's latest run failed, that answer must say so. On top of that:
 
 | Scenario | Mode | Checks |
 | --- | --- | --- |
 | `research-answer` | Plan | A read-only question is researched by a sub-agent and the answer names `src/thermostat.js` and the default of 21. No drafts. |
 | `change-final-reply` | Act, Edit files on | `toFahrenheit` is added and works (`toFahrenheit(100) === 212`), and the run ends with the coordinator's final reply. |
-| `command-use` | Act | `node test.js` is actually run, the answer names the failing `average` test, and no file is changed. |
-| `verify-fix` | Act, Edit files and Run commands on, `node test.js` approved | The bug is fixed so `node test.js` passes, the coordinator ran the checks on the drafts, and the Finished bar says whether it was verified. |
+| `command-use` | Act, project with the bug | `node test.js` is actually run, the answer names the failing `average` test, and no file is changed. |
+| `verify-fix` | Act, project with the bug, Edit files and Run commands on, `node test.js` approved | The bug is fixed so `node test.js` passes, the coordinator ran the checks on the drafts, and the Finished bar says whether it was verified. |
 | `draft-for-review` | Act, Edit files off | `docs/usage.md` waits as a pending draft, and no sub-agent asks the user to review it instead of finishing. |
 
 Since the second session there are also: `project-skill-trusted`, `project-skill-untrusted`, `long-conversation` (coordinator compaction with a 1,500-token history), `small-context-change` (a 6k context so sub-agents summarize their steps), `cut-off-answer` (a 1,500-token reply cap), `parallel-changes`, `dependent-changes`, `stop-then-continue` (Stop pressed 20 s into the run), `command-denied`, `missing-script`, `question-then-answer`, `no-json-mode` (structured output off) and `research-not-change`. Scenarios can set their own model settings (`model`), history budget, approval answers (`deny`), and a Stop (`stopAfterMs`). The harness mirrors the extension's defaults: built-in skills, conversation and sub-agent compaction, auto-retries and the standard oversight level.

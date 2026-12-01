@@ -476,7 +476,8 @@ A review of runs 16 to 41 (1,098 attempts) found that full runs have been at 88 
 
 - No fix for a single failed scenario. A failure is written down; it becomes a fix when repeated attempts show a rate.
 - Every attempt gets a verdict (right; right, said not verified; false claim; wrong, said so; stopped; did not end cleanly), and a release needs three full runs of one commit with no false claim, at least 95% right and no scenario not right more than once. `npm run e2e:report` adds runs up and compares a fix before and after; see [e2e.md](e2e.md), "What a run is judged on".
-- Next: a default test project whose tests pass, and acceptance checks the plugin runs itself, so "verified" means a command failed before the change and passes after it.
+- The default test project's tests now pass. The copy with the planted average bug is only for the six scenarios about that test or bug, and for two new ones that ask on purpose what an old failure outside the request does (old-failure-not-asked, rename-with-old-failure). That makes 55 scenarios, and rates from run 42 and earlier are on the old project.
+- Next: acceptance checks the plugin runs itself, so "verified" means a command failed before the change and passes after it.
 
 ## Run 42: 9 scenarios on 30aad1a, stopped after 3 (2026-12-01)
 

@@ -11,7 +11,8 @@ import { execFile } from "child_process";
 import { promises as fs } from "fs";
 import * as os from "os";
 import * as path from "path";
-import { thermostat } from "../projects";
+// The benchmark keeps the project with the planted bug: fix-bug and explain-bug are about it, and earlier results stay comparable.
+import { thermostatWithBug as thermostat } from "../projects";
 
 export interface BenchContext {
   /** A project file as it is now, or undefined if it does not exist. */

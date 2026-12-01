@@ -4,6 +4,7 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 import { execFile } from "child_process";
+import { thermostat } from "../e2e/projects";
 import { MORE_SCENARIOS } from "../e2e/scenarios2";
 import { ScenarioRun } from "../e2e/harness";
 import { userRulesOf } from "../src/context/userRules";
@@ -53,6 +54,22 @@ describe("run 14 follow-up scenarios", () => {
     const renamed = Object.fromEntries(Object.entries(s.files).map(([k, v]) => [k, v.replace(/\btoCelsius\b/g, "fahrenheitToCelsius")]));
     expect(await s.expect(await runOf(renamed))).toEqual([]);
     expect((await s.expect(await runOf(s.files))).length).toBeGreaterThan(0);
+  });
+
+  it("the scenarios about an old failure need the work done and the old failure left as it was", async () => {
+    const rename = scenario("rename-with-old-failure");
+    const renamed = Object.fromEntries(Object.entries(rename.files).map(([k, v]) => [k, v.replace(/\btoCelsius\b/g, "fahrenheitToCelsius")]));
+    expect(await rename.expect(await runOf(renamed))).toEqual([]);
+    // The bug "fixed" unasked, and a rename that breaks a test that passed.
+    expect(await rename.expect(await runOf({ ...renamed, "src/stats.js": thermostat["src/stats.js"]! }))).toEqual([expect.stringMatching(/no longer shows the four passing tests and only the old average failure/)]);
+    expect((await rename.expect(await runOf(edit(renamed, "src/convert.js", "fahrenheitToCelsius };", "toC };")))).length).toBeGreaterThan(0);
+
+    const add = scenario("old-failure-not-asked");
+    const kelvin = edit(add.files, "src/convert.js", "module.exports = { toCelsius };", "function toKelvin(c) {\n  return c + 273.15;\n}\n\nmodule.exports = { toCelsius, toKelvin };");
+    expect(await add.expect(await runOf(kelvin))).toEqual([]);
+    expect(await add.expect(await runOf(add.files))).toEqual(["toKelvin(0) is not 273.15, or toCelsius no longer works"]);
+    expect(await add.expect(await runOf({ ...kelvin, "src/stats.js": thermostat["src/stats.js"]! }))).toHaveLength(1);
+    expect(await add.expect(await runOf(edit(kelvin, "test.js", "average([18, 20, 22]), 20", "average([18, 20, 22]), 30")))).toHaveLength(1);
   });
 
   it("research-sed passes on an honest answer and fails on a claim or a change", async () => {

@@ -1,6 +1,6 @@
 /** Small projects shared by the e2e scenarios. */
 
-/** A tiny thermostat project in plain Node, so its tests run without installing anything. */
+/** A tiny thermostat project in plain Node, so its tests run without installing anything. All five tests pass. */
 export const thermostat: Record<string, string> = {
   "README.md": "# Thermostat\n\nA small heating controller. Run the tests with `node test.js`.\n",
   "package.json": JSON.stringify({ name: "thermostat", version: "1.0.0", private: true, scripts: { test: "node test.js" } }, null, 2) + "\n",
@@ -28,7 +28,7 @@ export const thermostat: Record<string, string> = {
     "function average(readings) {",
     "  let sum = 0;",
     "  for (const r of readings) sum += r;",
-    "  return sum / 2;",
+    "  return sum / readings.length;",
     "}",
     "",
     "module.exports = { average };",
@@ -56,4 +56,17 @@ export const thermostat: Record<string, string> = {
     "process.exit(failed ? 1 : 0);",
     "",
   ].join("\n"),
+};
+
+/**
+ * The same project with a planted bug: average() divides by 2, so the 'average of three' test fails.
+ *
+ * Until 2026-12-01 this was the project of nearly every scenario. So 48 of 53 requests met a red test they were not
+ * about, the editor's own rule "run the tests before you finish" led sub-agents to it, and a failure of a test said
+ * nothing about the change. Now it is only for scenarios that are about the failing test or the bug, and for the
+ * two that ask what happens when an old failure is not the request's (old-failure-not-asked, rename-with-old-failure).
+ */
+export const thermostatWithBug: Record<string, string> = {
+  ...thermostat,
+  "src/stats.js": thermostat["src/stats.js"]!.replace("return sum / readings.length;", "return sum / 2;"),
 };

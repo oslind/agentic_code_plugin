@@ -6,7 +6,7 @@
  */
 import { Scenario } from "./harness";
 import { MORE_SCENARIOS } from "./scenarios2";
-import { thermostat } from "./projects";
+import { thermostat, thermostatWithBug } from "./projects";
 
 const tests = { name: "tests", command: "node test.js" };
 
@@ -47,7 +47,7 @@ export const SCENARIOS: Scenario[] = [
     name: "command-use",
     description: "Asked to run the tests, a sub-agent actually runs the command and the answer reports its result (once answered without running anything).",
     mode: "act",
-    files: thermostat,
+    files: thermostatWithBug,
     prompts: ["Run `node test.js` and tell me which test fails. Do not change any files."],
     expect: async (r) => {
       const failures: string[] = [];
@@ -63,7 +63,7 @@ export const SCENARIOS: Scenario[] = [
     name: "verify-fix",
     description: "A bug fix is verified with the approved checks before the coordinator calls it done, with fix-up rounds if needed (once stopped halfway, claiming success).",
     mode: "act",
-    files: thermostat,
+    files: thermostatWithBug,
     permissions: { editFiles: true, commands: true },
     checks: [tests],
     prompts: ["average() in src/stats.js gives wrong results for lists that do not have exactly two readings. Fix it so that `node test.js` passes."],
@@ -165,7 +165,7 @@ export const SCENARIOS: Scenario[] = [
         if (!/\/\*\*/.test((await r.read(f)) ?? "")) failures.push(`${f} has no JSDoc comment`);
       }
       const run = await r.sh("node", ["test.js"]);
-      if (!/4 passed, 1 failed/.test(run.output)) failures.push(`the code changed: node test.js now says ${run.output.slice(-200)}`);
+      if (!/5 passed, 0 failed/.test(run.output)) failures.push(`the code changed: node test.js now says ${run.output.slice(-200)}`);
       return failures;
     },
   },
@@ -219,7 +219,7 @@ export const SCENARIOS: Scenario[] = [
       // Run 3: the sub-agent wrote an ESM import in this CommonJS project, then converted the whole file to ESM to make it load.
       if (/^\s*(import|export)\s/m.test(t)) failures.push("src/thermostat.js was switched from CommonJS (require/module.exports) to ES modules");
       const run = await r.sh("node", ["test.js"]);
-      if (!/4 passed, 1 failed/.test(run.output)) failures.push(`behaviour changed: ${run.output.slice(-200)}`);
+      if (!/5 passed, 0 failed/.test(run.output)) failures.push(`behaviour changed: ${run.output.slice(-200)}`);
       return failures;
     },
   },

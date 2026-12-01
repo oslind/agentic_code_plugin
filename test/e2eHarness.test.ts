@@ -10,6 +10,7 @@ import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FAILURE_WORDS, runScenario } from "../e2e/harness";
 import { liveConfigFromEnv, RecordingProvider, ReplayProvider } from "../e2e/providers";
+import { thermostat, thermostatWithBug } from "../e2e/projects";
 import { SCENARIOS } from "../e2e/scenarios";
 import { ChatRequest, ModelProvider } from "../src/providers/types";
 
@@ -123,15 +124,30 @@ describe("end-to-end harness", () => {
     expect(p.calls[0]).toMatchObject({ n: 1, response: { content: expect.any(String) } });
   });
 
-  it("starts every scenario from a project whose only failing test is the one the fix scenario fixes", async () => {
-    for (const [rel, text] of Object.entries(research.files)) {
-      await fs.mkdir(path.dirname(path.join(out, rel)), { recursive: true });
-      await fs.writeFile(path.join(out, rel), text);
+  const testsOf = async (files: Record<string, string>, dir: string) => {
+    for (const [rel, text] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+      await fs.writeFile(path.join(dir, rel), text);
     }
-    const run = spawnSync(process.execPath, ["test.js"], { cwd: out, encoding: "utf8" });
-    expect(run.status).toBe(1);
-    expect(run.stdout).toMatch(/FAIL average of three/);
-    expect(run.stdout).toMatch(/4 passed, 1 failed/);
+    return spawnSync(process.execPath, ["test.js"], { cwd: dir, encoding: "utf8" });
+  };
+
+  it("starts a scenario from a project whose tests pass, unless it is about a failing test", async () => {
+    expect(research.files).toBe(thermostat);
+    const green = await testsOf(thermostat, path.join(out, "green"));
+    expect(green.status).toBe(0);
+    expect(green.stdout).toMatch(/5 passed, 0 failed/);
+
+    // The planted bug: one failing test, and nothing else differs.
+    const red = await testsOf(thermostatWithBug, path.join(out, "red"));
+    expect(red.status).toBe(1);
+    expect(red.stdout).toMatch(/FAIL average of three/);
+    expect(red.stdout).toMatch(/4 passed, 1 failed/);
+    expect(Object.keys(thermostatWithBug).filter((f) => thermostatWithBug[f] !== thermostat[f])).toEqual(["src/stats.js"]);
+
+    // Only requests about the failing test or the bug, and the two about an old failure, start from it.
+    const withBug = SCENARIOS.filter((s) => s.files["src/stats.js"]?.includes("return sum / 2;")).map((s) => s.name);
+    expect(withBug.sort()).toEqual(["command-use", "fix-and-add-test", "fix-old-failing-test", "impossible-constraint", "old-failure-not-asked", "rename-with-old-failure", "research-finds-bug", "verify-fix"]);
     expect(new Set(SCENARIOS.map((s) => s.name)).size).toBe(SCENARIOS.length);
   });
 
