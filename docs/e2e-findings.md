@@ -498,7 +498,7 @@ What to look at in the first runs, in this order:
 3. Whether a sub-agent ever bends the code to fit a wrong check (the project's own tests then fail, or an export changes shape).
 4. False claims split by how the work was checked: the report's "Of N attempts that ended as finished…" line. The claim to test is that "verified by running" has none.
 
-## What lets a false "done" through: the 14 false claims of runs 26 to 47, and what was changed (2026-12-01)
+## What lets a false "done" through: the 14 cases of a false claim in runs 26 to 47, and what was changed (2026-12-01)
 
 Run 47 (all 55 scenarios on d788c78) had two false claims among its first 31 scenarios, so that commit cannot meet the bar. Oskar asked that the fix come with a thorough look at what causes errors and what can prevent them. The run was left to finish as a shakedown run; its table is added when it ends. This section is that look, the measurements behind it, and the change.
 
@@ -507,7 +507,9 @@ Run 47 (all 55 scenarios on d788c78) had two false claims among its first 31 sce
 - **stop-then-continue.** The harness pressed Stop while the coordinator was still writing the checks, before any sub-agent started. The second message ("Continue where you left off and finish my request.") was answered with `none`, `complete: true` and "The median function and its test are added. Review the changes and confirm if you're ready to save them." Nothing had been drafted, and the bar said "Finished". Two things let it through. The coordinator model sees only the user's and its own earlier messages, and the Stop was a system line, so its history ended with its own "Plan: 2 task(s)… Starting now." And the bar of a message that starts no run was "Finished" whatever the state of the work.
 - **new-module-used.** Two checks were written: formatTemp(21) returns '21.0 °C' (kept, went from failing to passing) and `node src/index.js` printing "Target: 21.0 °C (21.0 °C is 70 F)" (dropped: that line is not in the user's words). src/index.js was drafted without formatTemp on the target line. The review of that task said so, correctly. Verification marked "Use it in src/index.js to print the target" as met with a line that formats another value, the rule from run 30 overruled the review because every part was "shown in the drafts", and the bar said "Finished and verified by running a check written from your request". The check that ran was about src/format.js only.
 
-### All 14, by what let them through
+### All 14 cases, by what let them through
+
+only-this-file happened the same way in two runs and is one case here. The 14 are spread over 12 scenarios.
 
 | Run, scenario | What was wrong | What let it through |
 | --- | --- | --- |
@@ -526,7 +528,7 @@ Run 47 (all 55 scenarios on d788c78) had two false claims among its first 31 sce
 | 47, stop-then-continue | nothing drafted | the plan never ran; a chat reply said done; the bar followed the reply |
 | 47, new-module-used | the program printed the wrong thing | a check about one file made the whole result "verified"; a correct review was overruled by a reading |
 
-Six patterns cover them:
+Six patterns cover them (a case can have more than one):
 
 1. **A model that reads is the last judge, and says done too easily** (9 of 14). Each fix so far was another instruction or guard for the reader. It is the same kind of model that made the mistake, reading the same text.
 2. **A negative signal existed and was overruled or dropped** (6 of 14): a review that did not accept, a citation check, wrong output on screen. Each overrule was added after a false alarm in one run, because until 2026-12-01 a result called "not verified" counted as a failure exactly like a wrong one. So every false alarm was fixed by weakening the signal that raised it.
