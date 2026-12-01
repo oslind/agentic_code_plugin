@@ -9,7 +9,7 @@ import * as path from "path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ChatSession } from "../src/chat/session";
 import { Verifier } from "../src/chat/verifier";
-import { buildVerifyMessages, guardVerification } from "../src/coordinator/verify";
+import { buildVerifyMessages, guardVerification, notInDrafts } from "../src/coordinator/verify";
 import { TaskStore } from "../src/state/taskStore";
 
 const TABLE = "function f22() {\n  return 22;\n}\nfunction f23() {\n  // value 23\n  return 23;\n}\n";
@@ -73,5 +73,18 @@ describe("the verifier reads the named files when nothing was drafted", () => {
     // A draft that ends as the file was is no change either.
     expect((await verifier.unchanged(root, new Map([["src/table.js", { path: "src/table.js", original: TABLE, proposed: TABLE }]]), ASKED)).noDrafts).toBe(true);
     expect(await verifier.unchanged(root, new Map([["src/table.js", { path: "src/table.js", original: TABLE, proposed: TABLE.replace("23;", "230;") }]]), ASKED)).toEqual({});
+  });
+});
+
+describe("a quote of the removed line shows a removal (run 41, remove-export)", () => {
+  const drafts = "--- src/thermostat.js\n   return mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET;\n }\n-module.exports = { targetTemp, DEFAULT_TARGET };\n+module.exports = { targetTemp };";
+  it("is found among the removed lines, cut short or with its file name", () => {
+    expect(notInDrafts("src/thermostat.js: - module.exports = { targetTemp, DEFAULT_TARGET };", drafts)).toEqual([]);
+    expect(notInDrafts("- module.exports = { targetTemp, DEFAULT_TARGET", drafts)).toEqual([]);
+    expect(notInDrafts("- module.exports = { targetTemp, DEFAULT_TARGET };\n+ module.exports = { targetTemp };", drafts)).toEqual([]);
+  });
+  it("is still caught when the drafts did not remove it", () => {
+    expect(notInDrafts("- module.exports = { targetTemp, DEFAULT_TARGET, warm };", drafts)).toEqual(["- module.exports = { targetTemp, DEFAULT_TARGET, warm };"]);
+    expect(notInDrafts("- return mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET;", drafts)).toHaveLength(1);
   });
 });

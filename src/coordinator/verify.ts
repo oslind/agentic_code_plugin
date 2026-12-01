@@ -388,15 +388,23 @@ export function notInDrafts(found: string, drafts: string, outputs: string[] = [
     const parts = piece.split(/\s+\+\s+/).map(strip).filter((p) => squeeze(p).length >= 8);
     return parts.length > 1 && parts.every(there);
   };
+  // Run 41, remove-export: "- module.exports = { targetTemp, DEFAULT_TARGET };" quoted the removed line to show the
+  // removal, and was looked for among the lines the drafts keep, where it can never be. A quote marked "-" must be a
+  // line the drafts removed.
+  const gone = squeeze(drafts.split("\n").filter((l) => /^-(?!-)/.test(l.trim())).map((l) => l.trim().replace(/^-\s?/, "")).join("\n"));
+  const removed = (piece: string) => {
+    const q = squeeze(strip(piece.replace(/^-\s?/, "")));
+    return q.length < 8 || gone.includes(q);
+  };
   return found
     .replace(/\\r?\\n|\\n/g, "\n")
     .split(/\n|\.{3}|…/)
     // Run 36, rename-then-run-tests: several quotes on one line, each with its file ("a.js: x; , b.js: y").
     .flatMap((piece) => piece.split(FILE_QUOTE_START))
-    .map((piece) => withoutPath(piece.trim().replace(/^["'`]+(?=\+)/, "")))
-    .filter((piece) => /^\+(?!\+)/.test(piece) || codeLine(piece))
-    .map(strip)
-    .filter((piece) => !there(piece) && !inParts(piece));
+    .map((piece) => withoutPath(piece.trim().replace(/^["'`]+(?=[+-])/, "")))
+    .filter((piece) => (/^-(?!-)/.test(piece) ? !removed(piece) : /^\+(?!\+)/.test(piece) || codeLine(piece)))
+    .filter((piece) => /^-(?!-)/.test(piece) || (!there(strip(piece)) && !inParts(strip(piece))))
+    .map((piece) => (/^-(?!-)/.test(piece) ? piece.trim() : strip(piece)));
 }
 
 /**
