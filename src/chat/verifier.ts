@@ -9,6 +9,7 @@ import { citedCode } from "../context/citations";
 import { ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
 import { PendingChange, Task } from "../state/types";
+import { mentionsFile } from "./coverage";
 import { CheckConfig, CheckResult, checkStatus, runAllChecks } from "../checks/runner";
 import { detectChecks } from "../checks/detect";
 import { Expectation, expectedOutput, printingFiles, ProgramRun, quotesSomething, unmetExpectations } from "../coordinator/expectedOutput";
@@ -298,6 +299,7 @@ export class Verifier {
       findings: researchFindings(runScope(c.entries, runId)),
       findingsCode: await this.findingsCode(workspaceRoot, researchEntries(runScope(c.entries, runId)).map((e) => e.text).join("\n")),
       conventions: conventionsText(await this.host.skills?.(workspaceRoot).catch(() => undefined)),
+      ...(await this.unchanged(workspaceRoot, newest, said)),
       ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
     };
     let v: Verification;
@@ -657,6 +659,23 @@ export class Verifier {
     if (decision?.kind !== "allow") return false;
     if (decision.remember) this.s.allowedFor(runId).add(check.command);
     return true;
+  }
+
+  /**
+   * Run 41, one-edit-in-long-file: a run that changed nothing was verified "done" on the plan's own sentence. With no
+   * draft that changes a file, verification gets the files the user's words name as they are now, and its "done"
+   * must be shown by their lines (guardVerification).
+   */
+  private async unchanged(workspaceRoot: string, newest: Map<string, PendingChange>, said: string): Promise<{ noDrafts?: boolean; unchangedFiles?: string }> {
+    if ([...newest.values()].some((c) => c.proposed !== c.original)) return {};
+    const project = await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined);
+    const all = ((await project?.listFiles("**", 2000).catch(() => [] as string[])) ?? []).filter((p) => !p.includes("node_modules/"));
+    const texts: string[] = [];
+    for (const p of all.filter((f) => mentionsFile(said, f, all)).slice(0, 3)) {
+      const text = await project?.readFile(p, 64 * 1024).catch(() => undefined);
+      if (text !== undefined) texts.push(`--- ${p}\n${text}`);
+    }
+    return { noDrafts: true, ...(texts.length ? { unchangedFiles: texts.join("\n\n") } : {}) };
   }
 
   /** What the programs must print, from the user's words, once per run (cached when a program ran). */

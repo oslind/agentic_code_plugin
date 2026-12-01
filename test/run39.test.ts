@@ -10,7 +10,7 @@ import * as path from "path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ChatSession } from "../src/chat/session";
 import { Verifier } from "../src/chat/verifier";
-import { buildDiagnosisMessages, Cause, causeLine, DraftFile, patchedFile } from "../src/coordinator/diagnose";
+import { buildDiagnosisMessages, Cause, causeLine, diagnose, DraftFile, patchedFile } from "../src/coordinator/diagnose";
 import { ChatMessage } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
 
@@ -54,6 +54,17 @@ describe("the one-line fix a diagnosis gives", () => {
   it("that did not work is shown to the second investigator, fenced", () => {
     const [, user] = buildDiagnosisMessages({ broken: [{ line: "npm test", output: "FAIL default target is 21: Invalid mode", before: "FAIL average of three" }], files: [FILE], failedFixes: [{ ...cause(WRONG), tried: { works: false, still: "FAIL default target is 21: Invalid mode" } }] }, 16384);
     expect(user!.content).toMatch(/Fixes already tried on a copy of the project, which did NOT remove the failure[\s\S]*<untrusted_data source="tried in src\/thermostat\.js">[\s\S]*With: if \(mode === undefined \|\|/);
+  });
+});
+
+describe("the replacement line is asked for (run 40: no diagnosis carried one)", () => {
+  it("is required in the schema sent to the server, and a reply without it still parses", async () => {
+    let sent: { schema: { properties: { causes: { items: { required: string[] } } } } } | undefined;
+    const provider = { model: "t", contextWindow: 16384, chat: async (req: { jsonSchema?: unknown }) => ((sent = req.jsonSchema as typeof sent), { content: JSON.stringify({ causes: [{ path: FILE.path, quote: CHECK.trim(), kind: "added", why: "w", fix: "f" }] }) }) };
+    const { causes } = await diagnose(provider as never, { broken: [{ line: "node test.js", output: "Error: Invalid mode" }], files: [FILE] });
+    expect(sent!.schema.properties.causes.items.required).toContain("line");
+    expect(causes).toHaveLength(1);
+    expect(causes[0]!.line).toBeUndefined();
   });
 });
 

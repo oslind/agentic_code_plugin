@@ -112,6 +112,13 @@ export interface VerifyContext {
   findingsCode?: string;
   /** The project's trusted conventions (AGENTS.md, .clinerules), already fenced by conventionsText(). */
   conventions?: string;
+  /** True when the run left no draft at all (none pending, accepted or kept): no file was changed. */
+  noDrafts?: boolean;
+  /**
+   * With no drafts, the files the user's words name as they are now, read by the extension. Untrusted. The only
+   * place a "done" with nothing changed can be shown (a request the code already meets).
+   */
+  unchangedFiles?: string;
 }
 
 /** Why the user has to look at the work themselves when verification could not name anything to fix. */
@@ -228,6 +235,7 @@ export function buildVerifyMessages(ctx: VerifyContext, contextWindow: number): 
     }
   });
   evidence.push(dataBlock("all drafts of the run", fit(ctx.drafts, 3000) ?? "(no drafts: no files were changed)"));
+  if (ctx.noDrafts && ctx.unchangedFiles?.trim()) evidence.push(`Checked by rule: no file was changed. "done" is only right when these files already do what the user asked; copy the line that shows it.\n${dataBlock("the files the request names, as they are now (unchanged)", fit(ctx.unchangedFiles, 2500) ?? "")}`);
   ctx.checks.forEach((c, i) => {
     if (c.passed || c.skipped || c.failedBefore === "before") return;
     const split = c.newFailures?.length ? `Checked by rule: new with the drafts: ${c.newFailures.slice(0, 4).join(" | ")}. Already failing before the drafts, not this request's to fix: ${(c.oldFailures ?? []).slice(0, 4).join(" | ")}.\n` : "";
@@ -465,7 +473,7 @@ export function confirmedBy(sources: string[]): (found: string) => boolean {
 
 export function guardVerification(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string }[]; preexistingFailures?: { line: string; output: string }[] },
 ): Omit<Verification, "thinking"> {
   // A check that failed only the way it failed before the run is not this request's to fix (run 16, old-test-pins-value).
   const failed = ctx.checks.filter((c) => !c.passed && !c.skipped && c.failedBefore !== "before");
@@ -503,7 +511,15 @@ export function guardVerification(
       .map((p) => `Not as asked: ${one(p.asked, 200)}${p.found.trim() ? ` (the drafts have: ${one(p.found, 160)})` : " (nothing in the drafts shows it)"}.`),
     ...misquoted.map((p) => `Not as asked: ${one(p.asked, 200)} (the line quoted for it is not in the drafts: ${one(notInDrafts(p.found, ctx.drafts ?? "", outputs)[0]!, 120)}).`),
   ];
-  const unmetKept = unmet.filter((m) => !aboutOldFailures([m], oldLines).length && !(ctx.userMessages ? unaskedFixes([m.replace(/^Not as asked: /, "")], [...ctx.userMessages, ctx.request ?? ""]).length : 0));
+  // Run 41, one-edit-in-long-file: the sub-agent changed f23 to 230, undid it after an old test failed, and reported
+  // the change; the run left no draft, and the verdict was "done" with "found" the plan's own sentence ("modify
+  // function f23 to return 230"). With nothing changed, a part is only met by a line really in the project's files
+  // as they are now or in an output: anything else is a claim, and the part is not met.
+  const asIs = confirmedBy([ctx.unchangedFiles ?? "", ...outputs]);
+  if (ctx.noDrafts && d.verdict === "done") {
+    for (const p of parts.filter((x) => x.met && !asIs(x.found))) unmet.push(`Not shown: ${one(p.asked, 200)} (no file was changed, and no line of the project as it is shows it${p.found.trim() ? `; "${one(p.found, 100)}" is not a line of the files or of an output` : ""}). Make the change, or, if the file already does exactly this, change nothing and quote the line that shows it.`);
+  }
+  const unmetKept = unmet.filter((m) => !aboutOldFailures([m], oldLines).length && !(ctx.userMessages ? unaskedFixes([m.replace(/^Not (?:as asked|shown): /, "")], [...ctx.userMessages, ctx.request ?? ""]).length : 0));
   // "not_done" that names nothing to do, with unmet parts: the parts are what is left.
   if (d.verdict === "not_done" && missing.length === 0) missing = unmetKept.slice(0, 6);
   const forced: string[] = [
@@ -536,8 +552,12 @@ export function guardVerification(
   if (!reviewNote) forced.push(...rejected.map((t) => `Finish "${t.title}": its review did not accept its drafts${t.notAccepted ? `: ${t.notAccepted.replace(/\s+/g, " ").slice(0, 200)}` : "."}`));
   const evidence = checkEvidence(ctx.checks);
   const summary = `${d.verified.trim()}${reviewNote}`;
+  // Nothing changed, "done", and no part to show it by: nobody showed the request is met.
+  if (ctx.noDrafts && d.verdict === "done" && parts.length === 0 && forced.length === 0) {
+    return { verified: false, evidence, summary, missing: [], thought: d.thought, manualReview: true, adjusted: "It said done, but no file was changed and it showed nothing that already meets the request, so the work is not verified." };
+  }
   if (forced.length) {
-    const adjusted = d.verdict === "done" ? `It said done, but ${d.verdict === "done" && unmetKept.length && !failed.length ? "it marked a part of your request as not met" : failed.length ? "a check failed" : caused.length ? "a command fails because of the drafts" : unfinished.length ? "a task did not finish" : rejected.length ? "a task's review did not accept its drafts" : "a draft cannot load"}, so it is not.` : undefined;
+    const adjusted = d.verdict === "done" ? `It said done, but ${ctx.noDrafts && unmetKept.length && !failed.length ? "no file was changed and nothing in the project shows the request already met" : d.verdict === "done" && unmetKept.length && !failed.length ? "it marked a part of your request as not met" : failed.length ? "a check failed" : caused.length ? "a command fails because of the drafts" : unfinished.length ? "a task did not finish" : rejected.length ? "a task's review did not accept its drafts" : "a draft cannot load"}, so it is not.` : undefined;
     missing = [...forced, ...missing.filter((m) => !forced.includes(m))].slice(0, 6);
     return { verified: false, evidence, summary, missing, thought: d.thought, adjusted };
   }

@@ -470,6 +470,10 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
+## Run 40: 6 scenarios on 1ca8806 (confirmation of 42e2a03), 6 of 6 (2026-11-30)
+
+23:00 to 00:55 CET (114.6 min). validate-input, new-module-used, old-test-pins-value, question-then-answer, rename-everywhere and new-module-used-twice all passed. Gates: 45 allowed, 3 held test changes accepted. No fix trial ran: none of the diagnoses (question-then-answer, old-test-pins-value, new-module-used-twice x2) carried a replacement line, because qwen leaves optional fields out. The schema sent to the server now requires `line` ("" when the fix is not one line), and the reply is still parsed with it optional.
+
 ## Run 39: all 53 on 60bebd4 in one run, 51 of 53 (2026-11-30)
 
 08:56 to 20:02 CET (665.7 min, slower than run 38 because several scenarios had long fix-up rounds), no stops. **No false "verified" or "done".** 96%: the release bar (no false claims, at least 95%) is met for the second full run in a row. Both Swedish scenarios passed. Gates: 187 allowed, 2 denied (command-denied), 8 held test changes (7 accepted, 1 rejected), nothing changed on disk before review.

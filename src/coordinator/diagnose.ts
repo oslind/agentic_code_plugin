@@ -61,6 +61,8 @@ export interface Trial {
   still?: string;
 }
 
+const LINE = 'The exact code line that should stand where the quoted line is, so the failure goes away (it may hold more than one statement). "" when the fix is not one line.';
+
 export const diagnosisSchema = z.object({
   causes: z
     .array(
@@ -72,11 +74,19 @@ export const diagnosisSchema = z.object({
           .describe("added: a line the changes added or changed (+). removed: a line the changes removed (-) that the code still needs. unchanged: a line the changes did not touch that still expects the old behaviour the user asked to change, such as a test of the old value"),
         why: z.string().min(1).max(400).describe("How this line causes the error in the output, in one sentence"),
         fix: z.string().min(1).max(400).describe("What the file needs instead, concretely: the line to put back, or what the line should say"),
-        line: z.string().max(400).optional().describe("The exact code line that should replace the quoted line, when the fix is one line (it may hold more than one statement). Leave out when it is not."),
+        line: z.string().max(400).optional().describe(LINE),
       }),
     )
     .max(4)
     .describe("One entry per cause, most likely first. Empty when the diff does not show the cause."),
+});
+
+/**
+ * What the server is asked for: the same, with `line` required. Run 40: no diagnosis carried a line, so no fix was
+ * tried (qwen leaves optional fields out). The reply is still parsed with `line` optional.
+ */
+const diagnosisSendSchema = z.object({
+  causes: z.array(diagnosisSchema.shape.causes.element.extend({ line: z.string().max(400).describe(LINE) })).max(4).describe("One entry per cause, most likely first. Empty when the diff does not show the cause."),
 });
 
 const SYSTEM = `You investigate why a command fails after code changes. You get the command's output with the changes and without them, and the diff of every changed file. Find the changed line that causes the new failure.
@@ -227,7 +237,7 @@ export function requestedValue(c: Cause, files: DraftFile[], userWords: string |
 /** One model call. Returns the causes whose quoted line was found by code, apart from lines that are the request. */
 export async function diagnose(provider: ModelProvider, input: DiagnosisInput, opts: { signal?: AbortSignal } = {}): Promise<Diagnosis> {
   if (!input.broken.length || !input.files.length) return { causes: [], kept: [] };
-  const res = await callStructured({ maxTokens: VERDICT_MAX_TOKENS, provider, messages: buildDiagnosisMessages(input, provider.contextWindow), schema: diagnosisSchema, schemaName: "diagnosis", signal: opts.signal });
+  const res = await callStructured({ maxTokens: VERDICT_MAX_TOKENS, provider, messages: buildDiagnosisMessages(input, provider.contextWindow), schema: diagnosisSchema, sendSchema: diagnosisSendSchema, schemaName: "diagnosis", signal: opts.signal });
   const checked = checkedCauses(
     res.causes.map((c) => ({ ...c, path: c.path.trim(), line: c.line?.trim() || undefined })),
     input.files,
