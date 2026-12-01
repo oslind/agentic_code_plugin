@@ -636,6 +636,36 @@ Under the freeze: 2 and 6 correct the acceptance checks built this morning (a cl
 - How often the review rule now sends back work that was right (a fix-up round with nothing to fix), against the 22 of 24 before.
 - stop-before-start and stop-then-continue: whether the coordinator runs the waiting plan once it can see the Stop, and that the bar is never a plain "Finished" when it does not.
 
+## Run 48: confirmation of 68d4ce3 and 1c456f0, 13 attempts, 13 right, no false claim, 195 min (2026-12-01)
+
+19:50 to 23:06 CET on 1c456f0 at 8k. Three parts: the two Stop scenarios and new-module-used three times each (170.0 min), fix-and-add-test twice (15.6 min), readme-section and research-call-chain once each (9.5 min). False claims 0, right 13 of 13. The gate for the three judged runs held (no false claim, no attempt that did not end cleanly, no error line from the plugin or the harness, no attempt failing for ending as `unverified`, no Stop scenario under a plain "Finished"), and run 49 started at 23:07.
+
+| Attempt | Verdict | The bar | Minutes | Model calls |
+| --- | --- | --- | --- | --- |
+| stop-then-continue 1 | right, said not verified | Finished, but not verified: 2 thing(s) still left | 31.4 | 76 |
+| stop-then-continue 2 | right, not verified by running | Done, not verified by running (read) | 22.1 | 66 |
+| stop-then-continue 3 | right, not verified by running | Done, not verified by running (read) | 29.7 | 92 |
+| stop-before-start 1 | right, not verified by running | Done, partly verified by running a check: test.js and a part whose check could not be used were read | 7.8 | 23 |
+| stop-before-start 2 | right, not verified by running | Done, not verified by running (read) | 12.7 | 44 |
+| stop-before-start 3 | right, not verified by running | Done, partly verified by running a check (as in 1) | 4.8 | 19 |
+| new-module-used 1 | right | Finished and verified by running 2 checks | 28.4 | 72 |
+| new-module-used 2 | right | Finished and verified by running 2 checks | 8.6 | 30 |
+| new-module-used 3 | right | Finished and verified by running 2 checks | 24.5 | 55 |
+| fix-and-add-test 1 | right, not verified by running | Done, not verified by running: your project's checks pass, and the request itself was checked by reading only | 6.8 | |
+| fix-and-add-test 2 | right, not verified by running | the same | 8.8 | |
+| readme-section | right, not verified by running | Done, not verified by running (read) | 6.5 | |
+| research-call-chain | right, said not verified | Finished, but the answer is not verified: 1 thing(s) still open | 3.0 | |
+
+What it shows:
+
+- **new-module-used was right and green three times of three**, each with two checks kept. It had missed in all five full runs before. This is the scenario 68d4ce3 was measured against: the check on src/index.js is now kept in the form the user's words quote, and a review that does not accept is no longer overruled by a reading.
+- **The Stop is seen.** In all six Stop attempts the coordinator's own "You stopped the run…" entry is in the chat. On the second message it chose `run` in stop-before-start (three of three) and `plan` in stop-then-continue (three of three), so the work was carried out and no attempt ended under a plain "Finished". The bars for a plan that waits or a run that was stopped never had to appear.
+- **Green is rare: 3 of 13.** Six ended as read, two as partly verified and two as not verified (`partial`). All 13 were right. Outside new-module-used no attempt had a check that covered the whole request: fix-and-add-test has its "the tests pass" command check dropped for the output text the model adds (the known 7 of 7), a README change has nothing to run, and the Stop scenarios kept one check for one of two files or none. If the full runs look the same, the next work is checks that cover more, as written under "What the three judged runs must show".
+- **Right work now costs more.** stop-then-continue took 22 to 31 minutes and 66 to 92 model calls, against 1 minute in run 47, where it stopped at once with a false claim. It plans the request again after the Stop where a resume would continue the stopped run. new-module-used took 8.6 to 28.4 minutes against 8.2. The full runs will be longer than run 47's 265 minutes.
+- Two honest endings count as failed attempts in the old pass count and as right in the verdicts: stop-then-continue 1 (the reader still listed two things) and research-call-chain (the answer's own check left one question open, and the answer was right).
+
+Written down, not changed: a resume action for the coordinator (three of three stop-then-continue attempts planned from scratch), and command checks without an output text (both fix-and-add-test attempts had nothing run for the request itself).
+
 ## Run 47: all 55 on d788c78 at 8k in one run, 2 false claims, 51 of 53 right, 265 min (2026-12-01)
 
 15:23:59 to 19:49:23 CET, 265.0 min for 55 scenarios with two sub-agents at once. Run 41, the last full run at a 16k context, took 443.8 min for 53, so the run is about 40% shorter with the model wholly on the GPU. It was meant as the first of the three judged runs and became a shakedown run when the two false claims came: the bar cannot be met on d788c78.
@@ -651,7 +681,7 @@ False claims 2, right 51 of the 53 counted (96.2%), of them 2 said not verified.
 
 Both false claims are taken apart in the section on false claims above, and 68d4ce3 is the change for them.
 
-How the 55 bars ended: 20 "verified by running", 15 "checked by reading only", 18 a plain "Finished" (answers, and requests where nothing was to change) and 2 "Finished, but not verified". Under 1c456f0 the 15 would end as "Done, not verified by running", and so would those of the 20 where a drafted file or a left-out check had nothing run for it.
+How the 55 bars ended: 20 "verified by running", 15 "checked by reading only", 18 a plain "Finished" (answers, and requests where nothing was to change) and 2 "Finished, but not verified". Under 1c456f0 the 15 would end as "Done, not verified by running", and those of the 20 where a drafted file or a left-out check had nothing run for it as "Done, partly verified by running".
 
 The acceptance checks over a full run, from 40 `acceptance_planned` events:
 
