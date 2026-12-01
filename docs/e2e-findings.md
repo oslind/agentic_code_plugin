@@ -498,6 +498,30 @@ What to look at in the first runs, in this order:
 3. Whether a sub-agent ever bends the code to fit a wrong check (the project's own tests then fail, or an export changes shape).
 4. False claims split by how the work was checked: the report's "Of N attempts that ended as finished…" line. The claim to test is that "verified by running" has none.
 
+## Run 45: nine scenarios at 8k context on aaea22b, the first run with the acceptance checks, 9 of 9 (2026-12-01)
+
+14:05 to 14:54 CET, 48.8 min; the same nine took 86 min at 16k in run 41. Model `qwen3-8b-8k` with `AGENTIC_E2E_CONTEXT=8192`, fully on the GPU. **False claims 0, right 9 of 9, none said not verified.** One pass says nothing about rates; the run was to see that the new code works on the model and that 8k holds.
+
+| Scenario | Min | How the bar said it was checked | Checks kept | Checks dropped, and why |
+| --- | --- | --- | --- | --- |
+| change-final-reply | 3.1 | verified by running | toFahrenheit(0) returns 32 | |
+| verify-fix | 2.0 | verified by running | average([18, 20, 22]) returns 20 | `node test.js` with "5 passed, 0 failed": that text is not in the user's words |
+| dependent-changes | 4.7 | verified by running | src/config.js exports NIGHT_DROP=3 and DEFAULT_TARGET=21 | "thermostat.js uses the imported values": passes already |
+| validate-input | 11.8 | checked by reading | | "targetTemp throws for another mode": passes already (see below) |
+| new-module-used | 9.8 | verified by running, 2 checks | formatTemp(21) returns '21.0 °C'; `node src/index.js 21` prints "21.0 °C" | |
+| readme-section | 2.9 | checked by reading | | a script that reads README.md: loads none of the project's code |
+| python-project | 7.4 | the project's checks pass, read otherwise | | three scripts: "its own code does not parse" (see below) |
+| already-done | 4.0 | checked by reading | | "toCelsius(212) returns 100": passes already, as it should here |
+| new-module-esm | 3.1 | verified by running, 2 checks | formatResult(5) returns 'Result: 5'; `node src/main.js` prints 'Result: 5' | |
+
+- Every kept check was met when its sub-agent finished (8 `acceptance` events, all met; no `acceptance_unmet`), and passed again on all drafts together. No error, stall or open card.
+- **python-project, a defect in the new code, fixed:** the model sent all three scripts on one line with the line breaks escaped twice (`import calc\nassert calc.mean([1, 2, 3]) == 2.0`, a backslash and an "n"), so none parsed and the request was only read. A backslash-n outside a string is code in neither language, so `withLineBreaks` now takes one level of escaping off a script that has no line break at all and whose first backslash-n is outside quotes. The run's `acceptance_planned` event names such checks under `restored`, so later runs show how often it happens.
+- **validate-input, written down, not changed:** the check was `try { targetTemp('invalid') } catch (e) { if (e.message !== …) throw … }`, which passes when nothing is thrown. The run on the project as it is dropped it, as it is meant to, and the result was checked by reading. How often a check is dropped as "passes already" on a request that is not already done is one of the rates to watch.
+- **verify-fix, written down:** the whole command check was dropped because the model added an output text of its own. The command alone (`node test.js` must pass) would have been a good check.
+- **readme-section, written down:** the model wrote a check for a documentation request, with mode temperatures it made up. It was dropped, for the reason that it loads no code.
+- **How 8k held:** 193 model calls, largest prompt 3,703 tokens (median 2,041), none above 6,000, largest reply 3,889. Median time per call 11.2 s (nine in ten under 34.6 s), against 20 s and 76 s at 16k in runs 38, 39 and 41. Five replies were empty because the thinking ran to the cap (a review and the check writer at their 3,072-token cap; two sub-agent steps in validate-input filled the window at about 4,000 tokens); each was asked again once and answered. validate-input summarized its steps ten times and new-module-used four times; nothing was cut off in a transcript.
+- **Decision:** the full runs go on the 8k model.
+
 ## Speed test: context size against what fits on the GPU (2026-12-01)
 
 Oskar asked whether a smaller context would put the whole model on the GPU, and had run 44 (the first run with the acceptance checks, on aaea22b) stopped two minutes in to measure that first. Ollama 0.40.13, RTX 2070 8 GB, the Ollama service and its settings untouched. Two model names were added from the same weights, `qwen3-8b-12k` (num_ctx 12288) and `qwen3-8b-8k` (num_ctx 8192), made like `qwen3-8b-16k`. The same two requests from run 41 were sent to each (a sub-agent step with a 2,101-token prompt, and one with 5,298), with the reply capped at 400 tokens and temperature 0; second run of each, so loading is not in it.

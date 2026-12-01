@@ -20,6 +20,7 @@ import {
   unmetNote,
   unmetWhy,
   uselessBefore,
+  withLineBreaks,
 } from "../src/coordinator/acceptance";
 import { AcceptanceCheck } from "../src/state/types";
 
@@ -44,6 +45,31 @@ describe("which proposed checks are worth running", () => {
     const { checks } = checkedProposals([script(code)], ctx);
     expect(checks[0]).toMatchObject({ command: "node .agentic-check-1.mjs", script: { file: ".agentic-check-1.mjs" }, files: ["src/slug.js"] });
     expect(scriptFile(2, "python", "import calc")).toBe(".agentic-check-2.py");
+  });
+
+  it("reads a script whose line breaks arrived escaped twice as it was meant (run 45, python-project)", () => {
+    // Exactly as the model sent all three checks: one line, with a backslash and an "n" where the line break belongs.
+    const sent = "import calc\\nassert calc.mean([1, 2, 3]) == 2.0";
+    expect(sent).not.toContain("\n");
+    const { checks, dropped, restored } = checkedProposals([script(sent, { language: "python", what: "mean([1, 2, 3]) returns 2.0" }), script(GOOD)], ctx);
+    expect(dropped).toEqual([]);
+    expect(checks[0]).toMatchObject({ command: "python3 .agentic-check-1.py", script: { code: "import calc\nassert calc.mean([1, 2, 3]) == 2.0\n" }, files: ["calc.py"] });
+    // Named for the log, so a run shows how often it happens. A script that came right is not.
+    expect(restored).toEqual(["mean([1, 2, 3]) returns 2.0"]);
+    expect(checks[1]!.script!.code).toBe(`${GOOD}\n`);
+    // Quotes and tabs escaped once too often come back with the line breaks.
+    expect(withLineBreaks(String.raw`const assert = require(\"assert\");\nconst { slugify } = require(\"./src/text\");\n\tassert.strictEqual(slugify(\"A B\"), \"a-b\");`)).toBe(
+      'const assert = require("assert");\nconst { slugify } = require("./src/text");\n\tassert.strictEqual(slugify("A B"), "a-b");',
+    );
+  });
+
+  it("leaves a script alone when its line breaks are real, or when its only backslash-n is inside a string", () => {
+    const real = "from calc import add\nassert add(1, 2) == 3, 'a\\nb'";
+    expect(withLineBreaks(real)).toBe(real);
+    const oneLine = "const assert = require('assert'); assert.strictEqual(require('./src/text').lines(), 'a\\nb');";
+    expect(withLineBreaks(oneLine)).toBe(oneLine);
+    expect(checkedProposals([script(oneLine)], ctx).restored).toEqual([]);
+    expect(withLineBreaks("assert True")).toBe("assert True");
   });
 
   it("writes a Python script for python3, or python on Windows", () => {

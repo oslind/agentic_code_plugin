@@ -996,6 +996,19 @@ describe("ChatController", () => {
       expect(planned).toMatchObject({ message: "1 check(s)", data: { kept: [{ id: 1, command: "node .agentic-check-1.cjs" }], dropped: [] } });
     });
 
+    it("keeps a check whose line breaks arrived escaped twice, and names it in the run's events (run 45)", async () => {
+      // As qwen sent the Python checks of run 45: the whole script on one line, with "\\n" written out.
+      const oneLine = JSON.stringify({ checks: [{ what: "slugify('Hello World') returns 'hello-world'", kind: "script", language: "javascript", code: SCRIPT.replace(/\n/g, "\\n"), command: "", prints: "" }] });
+      expect(JSON.parse(oneLine).checks[0].code).not.toContain("\n");
+      const { controller, tasks, started } = setup([...start(), oneLine, verdict("done", "The check passes."), reply], "act", { ...on, workspace: ws, verifyRounds: 2, during: draft(RIGHT) });
+      await controller.send(ASKED);
+      const run = await tasks.load(started[0]!);
+      expect(run.acceptance).toMatchObject([{ id: 1, script: { code: `${SCRIPT}\n` }, before: expect.stringMatching(/TypeError: slugify is not a function/) }]);
+      const planned = (await tasks.readLog(started[0]!)).find((e) => e.type === "acceptance_planned")!;
+      expect(planned.data).toMatchObject({ restored: ["slugify('Hello World') returns 'hello-world'"], dropped: [] });
+      expect((await controller.state()).done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished and verified by running a check/) });
+    });
+
     it("does not ask a model to read when the check fails on the drafts: not verified, by rule, and the drafts are kept", async () => {
       const { controller, provider, tasks, started } = setup([...start(), proposal(), reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draft(WRONG) });
       await controller.send(ASKED);

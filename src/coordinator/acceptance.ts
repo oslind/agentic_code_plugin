@@ -167,6 +167,24 @@ export interface ProposalContext {
   platform?: NodeJS.Platform;
 }
 
+/**
+ * A script whose line breaks arrived escaped one time too many, with one level of escaping taken off; any other
+ * script as it is. Run 45, python-project: all three checks came as `import calc\nassert calc.mean([1, 2]) == 1.5`
+ * with a backslash and an "n" where the line break belongs, and were dropped as not parsing. A backslash-n outside a
+ * string is code in neither language, so the script is read as what was meant. Only a script with no line break at
+ * all is touched, and only when its first backslash-n is outside quotes: a one-line script that has "\n" inside a
+ * string is left alone.
+ */
+export function withLineBreaks(code: string): string {
+  if (code.includes("\n")) return code;
+  const at = code.indexOf("\\n");
+  if (at < 0) return code;
+  const before = code.slice(0, at);
+  const inString = ['"', "'", "`"].some((q) => before.split(q).length % 2 === 0);
+  if (inString) return code;
+  return code.replace(/\\(r\\n|[nrt"'\\])/g, (_, c: string) => (c === "n" || c === "r\\n" ? "\n" : c === "r" ? "" : c === "t" ? "\t" : c));
+}
+
 /** The file a check's script is written to, in copies of the project only. A dot-file, so test runners and linters do not pick it up. */
 export function scriptFile(id: number, language: "javascript" | "python", code: string): string {
   if (language === "python") return `.agentic-check-${id}.py`;
@@ -180,12 +198,14 @@ export function scriptFile(id: number, language: "javascript" | "python", code: 
  * command must be one the project defines or `node`/`python` on a file of the project, and "prints" must be in the
  * user's words.
  */
-export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): { checks: Omit<AcceptanceCheck, "before">[]; dropped: { what: string; why: string }[] } {
+export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): { checks: Omit<AcceptanceCheck, "before">[]; dropped: { what: string; why: string }[]; restored: string[] } {
   const known = new Set([...ctx.files, ...ctx.planned].map((f) => f.replace(/^\.\//, "")));
   const said = squeeze(ctx.words);
   const python = ctx.platform === "win32" ? "python" : "python3";
   const checks: Omit<AcceptanceCheck, "before">[] = [];
   const dropped: { what: string; why: string }[] = [];
+  // Scripts whose line breaks were restored (withLineBreaks), named for the log: how often this happens is measured.
+  const restored: string[] = [];
   for (const p of proposals) {
     const what = p.what.replace(/\s+/g, " ").trim();
     const drop = (why: string) => void dropped.push({ what, why });
@@ -195,7 +215,9 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
     }
     const id = checks.length + 1;
     if (p.kind === "script") {
-      const code = (p.code ?? "").replace(/\r\n/g, "\n").trim();
+      const given = (p.code ?? "").replace(/\r\n/g, "\n").trim();
+      const code = withLineBreaks(given).trim();
+      if (code !== given) restored.push(what);
       const language = p.language === "python" || (!p.language && /^\s*(?:def |from \w+ import |import \w+\s*$)/m.test(code) && !/\brequire\s*\(|;\s*$/m.test(code)) ? "python" : "javascript";
       if (!code) {
         drop("a script check with no code");
@@ -264,7 +286,7 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
     const runs = program?.[2]?.replace(/^\.\//, "");
     checks.push({ id, what, command, ...(prints ? { prints } : {}), files: runs && known.has(runs) ? [runs] : [] });
   }
-  return { checks, dropped };
+  return { checks, dropped, restored };
 }
 
 /** One model call: the checks proposed for the request, unchecked. */

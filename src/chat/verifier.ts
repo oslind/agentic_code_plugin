@@ -449,9 +449,11 @@ export class Verifier {
       const text = await project.readFile(f, 64 * 1024).catch(() => undefined);
       if (text !== undefined) texts.push(`--- ${f}\n${text.slice(0, 2500)}`);
     }
+    // Checks whose script arrived with its line breaks escaped twice and was read as meant (run 45).
+    let restored: string[] = [];
     const none = async (why: string, dropped: { what: string; why: string }[] = []) => {
       await this.tasks.setAcceptance(runId, []);
-      await this.tasks.log({ runId, type: "acceptance_planned", message: `no checks: ${why}`, data: { kept: [], dropped } });
+      await this.tasks.log({ runId, type: "acceptance_planned", message: `no checks: ${why}`, data: { kept: [], dropped, ...(restored.length ? { restored } : {}) } });
       this.host.log("info", `Done when: no checks (${why}).${dropped.length ? ` Left out: ${dropped.map((d) => `${d.what} (${d.why})`).join("; ")}.` : ""}`);
       await this.s.append(conversationId, { author: "coordinator", runId, tag: "done when", text: `I have no check to run that shows when this request is done (${why}), so the result will be checked by reading the drafts against your request.` });
     };
@@ -467,6 +469,8 @@ export class Verifier {
     }
     const checked = checkedProposals(proposals, { words, files, planned, commands, platform: process.platform });
     const dropped = [...checked.dropped];
+    restored = checked.restored;
+    if (restored.length) this.host.log("info", `Done when: restored the line breaks of ${restored.length} check script(s) that arrived on one line with "\\n" written out.`);
     // The same rule as for any command a sub-agent asks for: nothing that points out of the project.
     const proposed = checked.checks.filter((k) => {
       const leaves = commandLeavesProject(k.command);
@@ -519,7 +523,7 @@ export class Verifier {
       return;
     }
     await this.tasks.setAcceptance(runId, kept);
-    await this.tasks.log({ runId, type: "acceptance_planned", message: `${kept.length} check(s)`, data: { kept: kept.map((k) => ({ id: k.id, what: k.what, command: k.command, prints: k.prints, script: k.script?.code })), dropped } });
+    await this.tasks.log({ runId, type: "acceptance_planned", message: `${kept.length} check(s)`, data: { kept: kept.map((k) => ({ id: k.id, what: k.what, command: k.command, prints: k.prints, script: k.script?.code })), dropped, ...(restored.length ? { restored } : {}) } });
     this.host.log("info", `Done when: ${kept.map((k) => `check ${k.id} \`${k.command}\` (${k.what})`).join("; ")}.${dropped.length ? ` Left out: ${dropped.map((d) => `${d.what} (${d.why})`).join("; ")}.` : ""}`);
     const scriptsShown = kept.filter((k) => k.script).map((k) => `${k.script!.file}:\n${fenced(k.script!.code)}`);
     await this.s.append(conversationId, {
