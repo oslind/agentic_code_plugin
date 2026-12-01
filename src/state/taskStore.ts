@@ -4,7 +4,7 @@ import { randomUUID } from "crypto";
 import { Mutex } from "../util/mutex";
 import { ChatMessage } from "../providers/types";
 import { combineDrafts } from "../changes/combine";
-import { PendingChange, Run, RunEvent, Task, TaskCheckpoint, TaskStatus, TRANSITIONS } from "./types";
+import { AcceptanceCheck, PendingChange, Run, RunEvent, Task, TaskCheckpoint, TaskStatus, TRANSITIONS } from "./types";
 
 export type NewTask = Pick<Task, "title" | "instructions"> &
   Partial<Pick<Task, "id" | "parentId" | "dependsOn" | "fileScope" | "skills">>;
@@ -184,6 +184,16 @@ export class TaskStore {
 
   setStatus(runId: string, taskId: string, status: TaskStatus, error?: string): Promise<Task> {
     return this.lock.run(() => this.setStatusLocked(runId, taskId, status, error));
+  }
+
+  /** Records the run's acceptance checks, once, before its sub-agents start. */
+  setAcceptance(runId: string, checks: AcceptanceCheck[]): Promise<void> {
+    return this.lock.run(async () => {
+      const run = await this.load(runId);
+      run.acceptance = checks;
+      run.updatedAt = this.now().toISOString();
+      await this.save(run);
+    });
   }
 
   /** Records results on a task without changing its status. */

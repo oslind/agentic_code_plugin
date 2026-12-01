@@ -477,7 +477,26 @@ A review of runs 16 to 41 (1,098 attempts) found that full runs have been at 88 
 - No fix for a single failed scenario. A failure is written down; it becomes a fix when repeated attempts show a rate.
 - Every attempt gets a verdict (right; right, said not verified; false claim; wrong, said so; stopped; did not end cleanly), and a release needs three full runs of one commit with no false claim, at least 95% right and no scenario not right more than once. `npm run e2e:report` adds runs up and compares a fix before and after; see [e2e.md](e2e.md), "What a run is judged on".
 - The default test project's tests now pass. The copy with the planted average bug is only for the six scenarios about that test or bug, and for two new ones that ask on purpose what an old failure outside the request does (old-failure-not-asked, rename-with-old-failure). That makes 55 scenarios, and rates from run 42 and earlier are on the old project.
-- Next: acceptance checks the plugin runs itself, so "verified" means a command failed before the change and passes after it.
+- Next: acceptance checks the plugin runs itself, so "verified" means a command failed before the change and passes after it. Built the same day, see the next section.
+
+## Acceptance checks ("Done when"), built 2026-12-01, not yet run on a model
+
+What the review asked for as its main change: "verified" should mean that something failed before the work and passes after it, and a sub-agent should have that as its exit condition where it works, not as a verdict three steps later.
+
+- Before the sub-agents start, one model call (the verification model, when one is set) turns the user's words into at most three checks: a script that loads the project's code and asserts, or a project command, optionally with text its output must contain, which must be in the user's words. Code checks each proposal (`checkedProposals` in src/coordinator/acceptance.ts): a script may only load project or planned files and assert, a command must be one the project defines or `node`/`python` on a project file.
+- The extension runs each on a copy of the project as it is. A check is kept only when it fails there and the failure is not its own (`uselessBefore`): one that passes already, is not installed, timed out, does not parse, uses a name it never defines or mixes require and import is dropped. A function or export that does not exist yet is the failure a check should have.
+- A task has the checks about its files as its exit condition (`checksForTask`; the only task of a run has all). At finish the extension runs them on its drafts and gives the output back in the same conversation, up to `maxFixRounds` times. After that the draft is kept (`acceptance_unmet`): a wrong check must not throw away right work.
+- Verification runs every check on all drafts together. One that fails is missing work by rule, and no reader is asked. When all pass, the reader still reads the drafts, with the checks shown as run by the extension, and can say not done for a part no check covers.
+- The bar says "Finished and verified by running N check(s) written from your request" only when a check went from failing to passing. Otherwise it says "Finished. Checked by reading only", or that the project's own checks pass and the request was read. The chat tag is **verified** or **checked by reading**, and the final reply is told which.
+- A check that fails the same way after a fix-up round stops the fix-ups, with a message that the check may be the thing that is wrong.
+
+What this run of work did not do, on purpose: no rule was removed yet (expected output, parts unmet, the quote rules and most of the review prompt overlap with this and come out one at a time, each measured), and nothing was tuned to a scenario.
+
+What to look at in the first runs, in this order:
+1. How many change requests get at least one kept check, and why the others get none (`acceptance_planned`: kept and dropped with reasons).
+2. How often a kept check is wrong: red before for a reason the right work does not remove (a wrong import shape, a value the model worked out itself). These end as "not verified" with the result right, and they show as `acceptance_unmet` followed by a right result.
+3. Whether a sub-agent ever bends the code to fit a wrong check (the project's own tests then fail, or an export changes shape).
+4. False claims split by how the work was checked: the report's "Of N attempts that ended as finished…" line. The claim to test is that "verified by running" has none.
 
 ## Run 42: 9 scenarios on 30aad1a, stopped after 3 (2026-12-01)
 

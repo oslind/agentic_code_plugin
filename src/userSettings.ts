@@ -164,13 +164,15 @@ export interface OversightSteps {
   verify: boolean;
   /** Fix-up rounds when verification finds work left. */
   verifyRounds: number;
+  /** Whether checks are written from the request before the work starts, and run on the project and on the drafts. One model call per request. */
+  acceptance: boolean;
 }
 
 export const OVERSIGHT: Record<OversightLevel, OversightSteps> = {
-  off: { checkIns: 0, progressEvery: 0, reviewRounds: 0, verify: false, verifyRounds: 0 },
-  light: { checkIns: 1, progressEvery: 0, reviewRounds: 0, verify: true, verifyRounds: 1 },
-  standard: { checkIns: 2, progressEvery: 8, reviewRounds: 1, verify: true, verifyRounds: 2 },
-  thorough: { checkIns: 4, progressEvery: 4, reviewRounds: 2, verify: true, verifyRounds: 4 },
+  off: { checkIns: 0, progressEvery: 0, reviewRounds: 0, verify: false, verifyRounds: 0, acceptance: false },
+  light: { checkIns: 1, progressEvery: 0, reviewRounds: 0, verify: true, verifyRounds: 1, acceptance: true },
+  standard: { checkIns: 2, progressEvery: 8, reviewRounds: 1, verify: true, verifyRounds: 2, acceptance: true },
+  thorough: { checkIns: 4, progressEvery: 4, reviewRounds: 2, verify: true, verifyRounds: 4, acceptance: true },
 };
 
 export interface OversightLimits extends OversightSteps {

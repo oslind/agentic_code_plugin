@@ -8,14 +8,14 @@ import { WorkspaceSandbox } from "../tools/sandbox";
 import { citedCode } from "../context/citations";
 import { ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
-import { PendingChange, Task } from "../state/types";
+import { AcceptanceCheck, PendingChange, Task } from "../state/types";
 import { mentionsFile } from "./coverage";
 import { CheckConfig, CheckResult, checkStatus, runAllChecks } from "../checks/runner";
 import { detectChecks } from "../checks/detect";
 import { Expectation, expectedOutput, printingFiles, ProgramRun, programFile, quotesSomething, unmetExpectations } from "../coordinator/expectedOutput";
 import { BrokenCommand, Cause, causeLine, diagnose, Diagnosis, diagnosisNote, DraftFile, keptLine, namedPaths, patchedFile, RelatedFile } from "../coordinator/diagnose";
 import { isCheckAutoApproved } from "../tools/policy";
-import { COMMAND_RISK } from "../tools/commandGuard";
+import { COMMAND_RISK, COMMAND_RISK_PLAIN, commandLeavesProject } from "../tools/commandGuard";
 import { ConversationStore } from "./conversationStore";
 import { mergeSameFileTasks, offTargetTasks } from "../coordinator/plan";
 import { isReadOnlyPlan } from "./coordinatorChat";
@@ -23,7 +23,8 @@ import { commandEventData } from "../worker/worker";
 import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } from "../coordinator/review";
 import { filesMentioning } from "../context/outline";
 import { conventionsText } from "../skills/catalog";
-import { aboutOldFailures, AnswerCheck, checkAnswer, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
+import { aboutOldFailures, AnswerCheck, checkAnswer, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, unmetVerification, Verification, verifiedByRunning, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
+import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, Proposal, proposeAcceptance, uselessBefore } from "../coordinator/acceptance";
 import { ChatHost, RunHooks } from "./host";
 import { ChatSession } from "./session";
 import { clip } from "./helpers";
@@ -150,6 +151,20 @@ export function isSafeScriptPath(p: string): boolean {
   return /^[A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:c|m)?js$/.test(p) && !p.split("/").includes("..") && !p.includes("//");
 }
 
+/** The same command line, whatever the spacing. */
+const sameLine = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+
+/**
+ * The acceptance checks that still fail, with what each printed: two verifications in a row with the same value
+ * mean a fix-up round changed nothing a check can see.
+ */
+export function unmetSignature(v: Pick<Verification, "acceptance">): string {
+  return (v.acceptance ?? [])
+    .filter((a) => !a.passed)
+    .map((a) => `${a.id}:${a.output.replace(/\s+/g, " ").trim()}`)
+    .join("\n");
+}
+
 export class Verifier {
   private readonly host: ChatHost;
   private readonly tasks: TaskStore;
@@ -202,6 +217,7 @@ export class Verifier {
     let verification: Verification | undefined;
     // Tasks of the latest round: one of them not finishing means the request is not done.
     let latest = new Set((await this.tasks.load(runId)).tasks.map((t) => t.id));
+    let unmetBefore = "";
     for (let round = 0; ; round++) {
       if (this.s.stopping) return { outcome, verification };
       const abort = new AbortController();
@@ -212,6 +228,22 @@ export class Verifier {
         if (verification.verified) return { outcome, verification };
         // Nothing specific to fix: no fix-up tasks are invented, the user reviews the work.
         if (verification.manualReview && verification.missing.length === 0) return { outcome, verification };
+        // A check is a model's reading of the request and can be wrong. When the checks fail exactly as they did
+        // before the last fix-up round, no further round is started: the drafts stay, and the user judges the check.
+        const unmetNow = unmetSignature(verification);
+        if (round > 0 && unmetNow && unmetNow === unmetBefore) {
+          const unmet = (verification.acceptance ?? []).filter((a) => !a.passed);
+          const still = `${unmet.map((a) => `check ${a.id}`).join(" and ")} still fail${unmet.length === 1 ? "s" : ""}`;
+          await this.s.append(conversationId, {
+            author: "coordinator",
+            runId,
+            tone: "warning",
+            tag: "not verified",
+            text: `After the last fix-up, ${still} exactly as before, so I am not sending sub-agents back again. Either the work does not do what the check asks, or the check asks for something your request did not: I wrote the checks from your request, and they can be wrong. The drafts are kept as they are. What each check runs is under "Done when" above.`,
+          });
+          return { outcome, verification };
+        }
+        unmetBefore = unmetNow;
         if (round >= maxRounds) {
           await this.s.append(conversationId, {
             author: "coordinator",
@@ -270,16 +302,19 @@ export class Verifier {
   ): Promise<Verification> {
     this.s.busy = "Coordinator is verifying the work…";
     this.s.changed();
+    const doneWhen = ((await this.tasks.load(runId)).acceptance ?? []).length;
     await this.s.append(conversationId, {
       author: "coordinator",
       runId,
       tag: "verifying",
-      text: checks.length
-        ? `Verifying the work before I call it done: running ${checks.length} check(s) on a copy of the project with all drafts together, then reading the drafts against your request.`
+      text: checks.length + doneWhen
+        ? `Verifying the work before I call it done: running ${[doneWhen ? `${doneWhen} check(s) written from your request` : "", checks.length ? `${checks.length} check(s) of the project` : ""].filter(Boolean).join(" and ")} on a copy of the project with all drafts together, then reading the drafts against your request.`
         : "Verifying the work before I call it done: reading the drafts against your request. No checks are set up for this project, so nothing is run.",
     });
     const c = await this.conversations.load(conversationId);
     const results = await this.runVerifyChecks(conversationId, workspaceRoot, runId, checks, signal, userMessagesOf(runScope(c.entries, runId)).join("\n"));
+    signal.throwIfAborted();
+    const acceptance = await this.runAcceptance(conversationId, workspaceRoot, runId, signal);
     signal.throwIfAborted();
     const run = await this.tasks.load(runId);
     // The latest review of each task: one that ended "not accepted" (sent back as often as allowed) holds "done".
@@ -319,21 +354,32 @@ export class Verifier {
       findingsCode: await this.findingsCode(workspaceRoot, researchEntries(runScope(c.entries, runId)).map((e) => e.text).join("\n")),
       conventions: conventionsText(await this.host.skills?.(workspaceRoot).catch(() => undefined)),
       ...(await this.unchanged(workspaceRoot, newest, said)),
-      ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
+      // The acceptance checks are judged by their own runs above. Their script files exist only in those copies, so
+      // run anywhere else they would fail on a missing file.
+      ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)).filter((f) => !(run.acceptance ?? []).some((a) => sameLine(a.command, f.line))), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
+      ...(acceptance.length ? { acceptance } : {}),
     };
     let v: Verification;
-    try {
-      // Counted against the run's model-call budget, like every other coordinator call about its sub-agents.
-      v = await verifyRun(this.s.verifierProvider(workspaceRoot, runId), ctx, { signal });
-    } catch (err) {
-      if (signal.aborted) throw err;
-      this.host.log("warn", `The coordinator could not verify the run: ${(err as Error).message}`);
-      v = factsOnlyVerification(ctx, "the model call failed");
+    if (acceptance.some((a) => !a.passed)) {
+      // A check written from the request fails on the drafts: not done, by rule, and nobody is asked to read.
+      v = unmetVerification(ctx);
+    } else {
+      try {
+        // Counted against the run's model-call budget, like every other coordinator call about its sub-agents.
+        v = await verifyRun(this.s.verifierProvider(workspaceRoot, runId), ctx, { signal });
+      } catch (err) {
+        if (signal.aborted) throw err;
+        this.host.log("warn", `The coordinator could not verify the run: ${(err as Error).message}`);
+        v = factsOnlyVerification(ctx, "the model call failed");
+      }
     }
     // By rule, not from the model: the final reply then has the real output in front of it.
     v = { ...v, evidence: `${v.evidence}${printedEvidence(ctx.programOutputs)}` };
     // What the drafts broke, with the output with and without them: the diagnosis before a fix-up works from this.
     const broken: BrokenCommand[] = [
+      // With what the check runs, since its command line names only a file the diagnosis cannot read. A check that
+      // must print something does not show a fix by passing or failing, so no fix is tried for it.
+      ...acceptance.filter((a) => !a.passed).map((a) => ({ line: a.command, output: `${a.code ? `The check's script:\n${a.code.trim()}\n\n` : ""}${a.prints ? `Its output must contain: ${a.prints}\n` : ""}Its output with all drafts:\n${a.output}`, before: a.before, ...(a.prints ? { printsWrong: true } : {}) })),
       ...(ctx.failedCommands ?? []).map((f) => ({ line: f.line, output: f.output, before: f.before })),
       ...results.filter((r) => !r.passed && !r.skipped && r.failedBefore === "new").map((r) => ({ line: checks.find((k) => k.name === r.name)?.command ?? r.name, output: r.output })),
     ];
@@ -346,18 +392,185 @@ export class Verifier {
     if (!v.verified && !broken.length) broken.push(...programPartsUnmet(v.missing, ctx.programRuns ?? []));
     if (!v.verified && broken.length) v = { ...v, broken };
     signal.throwIfAborted();
-    this.host.log("info", `Verification ${round + 1}: ${v.verified ? "verified" : "not verified"}.${v.adjusted ? ` ${v.adjusted}` : ""}`);
+    // "Verified" is for what a program showed: a check that failed before the work and passes on the drafts.
+    const ran = verifiedByRunning(v).length;
+    this.host.log("info", `Verification ${round + 1}: ${v.verified ? (ran ? `verified by running ${ran} check(s)` : "done as far as reading shows, nothing run that shows it") : "not verified"}.${v.adjusted ? ` ${v.adjusted}` : ""}`);
     const left = v.missing.length ? `\n\nStill left:\n${v.missing.map((m) => `- ${m}`).join("\n")}` : "";
     await this.s.append(conversationId, {
       author: "coordinator",
       runId,
-      tag: v.verified ? "verified" : v.manualReview ? "manual review required" : "not verified",
+      tag: v.verified ? (ran ? "verified" : "checked by reading") : v.manualReview ? "manual review required" : "not verified",
       tone: v.verified ? "success" : "warning",
-      text: `${v.verified ? "Verified: the request is done." : "Not verified yet."} ${v.evidence}${v.summary ? ` ${v.summary}` : ""}${left}${v.manualReview && !v.missing.length ? `\n\n${MANUAL_REVIEW}` : ""}`,
+      text: `${v.verified ? (ran ? "Verified by running: the request is done." : "Checked by reading: the drafts do what you asked as far as I can read them. Nothing was run that shows the request itself is done.") : "Not verified yet."} ${v.evidence}${v.summary ? ` ${v.summary}` : ""}${left}${v.manualReview && !v.missing.length ? `\n\n${MANUAL_REVIEW}` : ""}`,
       thought: v.thought,
       thinking: clip(v.thinking),
     });
     return v;
+  }
+
+  /**
+   * "Done when": before the sub-agents start, one model call turns the user's words into at most three checks, and
+   * the extension runs each on a copy of the project as it is. Only a check that fails there for a reason the work
+   * can change is kept (coordinator/acceptance.ts). The kept checks are shown to the user, are the exit condition of
+   * the sub-agents whose files they are about, and run on all drafts together at verification.
+   *
+   * A check is a command: it needs "Run commands" on, or the user's yes on a card that shows what it runs. The yes
+   * holds for the rest of the run, since the same check runs again on the drafts.
+   */
+  async prepareAcceptance(conversationId: string, workspaceRoot: string, runId: string, checks: CheckConfig[], signal: AbortSignal): Promise<void> {
+    try {
+      await this.writeAcceptance(conversationId, workspaceRoot, runId, checks, signal);
+    } catch (err) {
+      if (signal.aborted) throw err;
+      // The run goes on without checks, and its result is then checked by reading.
+      this.host.log("warn", `Could not prepare the checks for the request: ${(err as Error).message}`);
+    }
+  }
+
+  private async writeAcceptance(conversationId: string, workspaceRoot: string, runId: string, checks: CheckConfig[], signal: AbortSignal): Promise<void> {
+    const limits = this.host.delegationLimits();
+    if (!limits.verify || !limits.acceptance) return;
+    const run = await this.tasks.load(runId);
+    // Written before any work, or not at all: a run that already has drafts has no "before" for a check to fail on.
+    if (run.acceptance !== undefined || (run.changes ?? []).length || this.s.budget.exhausted(runId)) return;
+    const root = await this.host.openFolder(workspaceRoot);
+    const words = userRequestOf(run, (await this.conversations.load(conversationId)).entries);
+    if (!root || !words) return;
+    this.s.busy = "Coordinator is writing checks that show when the request is done…";
+    this.s.changed();
+    const project = await WorkspaceSandbox.create(workspaceRoot);
+    const files = (await project.listFiles("**", 2000).catch(() => [] as string[])).filter((f) => !f.includes("node_modules/"));
+    const planned = [...new Set(run.tasks.flatMap((t) => t.fileScope).filter((f) => !/[*?[\]{}]/.test(f)))];
+    const test = await this.testCommand(workspaceRoot);
+    const commands = [...new Set([...checks.map((k) => k.command), ...(test ? [test] : [])])];
+    // The files the request is about, as they are: the names they export are what a check has to load.
+    const texts: string[] = [];
+    for (const f of [...new Set([...files.filter((x) => mentionsFile(words, x, files)), ...planned.filter((x) => files.includes(x))])].slice(0, 3)) {
+      const text = await project.readFile(f, 64 * 1024).catch(() => undefined);
+      if (text !== undefined) texts.push(`--- ${f}\n${text.slice(0, 2500)}`);
+    }
+    const none = async (why: string, dropped: { what: string; why: string }[] = []) => {
+      await this.tasks.setAcceptance(runId, []);
+      await this.tasks.log({ runId, type: "acceptance_planned", message: `no checks: ${why}`, data: { kept: [], dropped } });
+      this.host.log("info", `Done when: no checks (${why}).${dropped.length ? ` Left out: ${dropped.map((d) => `${d.what} (${d.why})`).join("; ")}.` : ""}`);
+      await this.s.append(conversationId, { author: "coordinator", runId, tag: "done when", text: `I have no check to run that shows when this request is done (${why}), so the result will be checked by reading the drafts against your request.` });
+    };
+    let proposals: Proposal[];
+    try {
+      // Counted against the run's model-call budget. The model that verifies writes the checks, when one is set.
+      proposals = await proposeAcceptance(this.s.verifierProvider(workspaceRoot, runId), { words, fileTree: await this.host.fileTree(workspaceRoot, signal).catch(() => undefined), moduleStyle: await moduleStyleOf(workspaceRoot), commands, namedFiles: texts.join("\n\n"), planned }, { signal });
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.host.log("warn", `Could not write the checks for the request: ${(err as Error).message}`);
+      await none("I could not write one");
+      return;
+    }
+    const checked = checkedProposals(proposals, { words, files, planned, commands, platform: process.platform });
+    const dropped = [...checked.dropped];
+    // The same rule as for any command a sub-agent asks for: nothing that points out of the project.
+    const proposed = checked.checks.filter((k) => {
+      const leaves = commandLeavesProject(k.command);
+      if (leaves) dropped.push({ what: k.what, why: leaves });
+      return !leaves;
+    });
+    if (!proposed.length) {
+      await none(proposals.length ? "what I wrote could not be run as a check" : "nothing in it can be shown by running a program", dropped);
+      return;
+    }
+    const allowed = this.s.allowedFor(runId);
+    const approve = async (k: (typeof proposed)[number]): Promise<boolean> => {
+      if (!this.host.permissions().commands && !allowed.has(k.command)) {
+        const { decision } = await this.s.waitFor(conversationId, {
+          author: "coordinator",
+          kind: "approval",
+          runId,
+          text: `I'd like to run \`${k.command}\` (check "done-when ${k.id}"), which I wrote from your request to show when it is done: ${k.what.replace(/[.\s]+$/, "")}. It runs now on a copy of your project as it is, where it should fail, and again on the drafts during this run.${k.script ? `\n\n${k.script.file}, which is written into the copies only:\n${fenced(k.script.code)}\n\n` : " "}${COMMAND_RISK_PLAIN} Turn on "Run commands" to stop being asked.`,
+        });
+        if (decision?.kind !== "allow") return false;
+      }
+      // For the rest of the run: the sub-agents and verification run the same check on the drafts.
+      allowed.add(k.command);
+      return true;
+    };
+    const scratch = new ScratchCopy(root, [`accept-${runId.slice(0, 8)}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
+    const kept: AcceptanceCheck[] = [];
+    try {
+      const scripts = new Map(proposed.flatMap((k) => (k.script ? [[k.script.file, k.script.code] as const] : [])));
+      let folder: string | undefined;
+      const results = await runAllChecks(proposed.map((k) => ({ name: `done-when ${k.id}`, command: k.command, timeoutMs: ACCEPTANCE_TIMEOUT_MS })), async () => (folder = await scratch.sync(scripts)), signal, (cfg) => approve(proposed.find((k) => `done-when ${k.id}` === cfg.name)!), this.host.terminal?.(workspaceRoot));
+      signal.throwIfAborted();
+      for (const [i, k] of proposed.entries()) {
+        const r = results[i];
+        const useless = r ? uselessBefore(k, r) : "it was not run";
+        if (useless) dropped.push({ what: k.what, why: useless });
+        else kept.push({ ...k, before: checkOutput(r!.output, 600, folder) });
+      }
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.host.log("warn", `Could not run the checks on the project as it is: ${(err as Error).message}`);
+      await none("they could not be run on a copy of the project", dropped);
+      return;
+    } finally {
+      await scratch.remove().catch(() => undefined);
+    }
+    if (!kept.length) {
+      const declined = proposed.every((k) => dropped.some((d) => d.what === k.what && d.why === "it was not allowed to run"));
+      await none(declined ? "you did not allow the one I wrote to run" : "none of the checks I wrote fails on the project as it is, or could be run", dropped);
+      return;
+    }
+    await this.tasks.setAcceptance(runId, kept);
+    await this.tasks.log({ runId, type: "acceptance_planned", message: `${kept.length} check(s)`, data: { kept: kept.map((k) => ({ id: k.id, what: k.what, command: k.command, prints: k.prints, script: k.script?.code })), dropped } });
+    this.host.log("info", `Done when: ${kept.map((k) => `check ${k.id} \`${k.command}\` (${k.what})`).join("; ")}.${dropped.length ? ` Left out: ${dropped.map((d) => `${d.what} (${d.why})`).join("; ")}.` : ""}`);
+    const scriptsShown = kept.filter((k) => k.script).map((k) => `${k.script!.file}:\n${fenced(k.script!.code)}`);
+    await this.s.append(conversationId, {
+      author: "coordinator",
+      runId,
+      tag: "done when",
+      text: [
+        `Done when ${kept.length === 1 ? "this check passes" : "these checks pass"}. I wrote ${kept.length === 1 ? "it" : "them"} from your request and ran ${kept.length === 1 ? "it" : "them"} on a copy of your project as it is, where ${kept.length === 1 ? "it fails" : "they fail"}, as ${kept.length === 1 ? "it" : "they"} should before the work is done. The sub-agents work until ${kept.length === 1 ? "it passes" : "they pass"}, and I run ${kept.length === 1 ? "it" : "them"} again on all drafts together before I call the request done.`,
+        doneWhenLines(kept).join("\n"),
+        ...scriptsShown,
+        "A check is my reading of your request and can be wrong. If one asks for something you did not, say so.",
+      ].join("\n\n"),
+    });
+  }
+
+  /**
+   * The run's acceptance checks on a copy of the project with every draft of the run, each shown in the chat. A
+   * check the user does not allow now is left out: it then shows nothing either way.
+   */
+  private async runAcceptance(conversationId: string, workspaceRoot: string, runId: string, signal: AbortSignal): Promise<AcceptanceRun[]> {
+    const run = await this.tasks.load(runId);
+    const accept = run.acceptance ?? [];
+    const root = accept.length ? await this.host.openFolder(workspaceRoot) : undefined;
+    if (!root) return [];
+    const scratch = new ScratchCopy(root, [`accept-all-${runId.slice(0, 8)}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
+    try {
+      // The scripts last, so no draft stands in for a check.
+      const files = new Map([...pendingBase(run.changes), ...accept.flatMap((a) => (a.script ? [[a.script.file, a.script.code] as const] : []))]);
+      let folder: string | undefined;
+      const results = await runAllChecks(accept.map((a) => ({ name: `done-when ${a.id}`, command: a.command, timeoutMs: ACCEPTANCE_TIMEOUT_MS })), async () => (folder = await scratch.sync(files)), signal, (check) => this.approveVerifyCheck(conversationId, runId, check, new Set()), this.host.terminal?.(workspaceRoot));
+      signal.throwIfAborted();
+      const out: AcceptanceRun[] = [];
+      for (const [i, a] of accept.entries()) {
+        const r = results[i];
+        if (!r || r.skipped) continue;
+        const ended = acceptanceRun(a, r, folder);
+        out.push(ended);
+        await this.s.append(conversationId, {
+          author: "coordinator",
+          runId,
+          kind: "command",
+          tag: `check done-when ${a.id}`,
+          tone: ended.passed ? "success" : "warning",
+          text: `Check ${a.id} from your request (${a.what}) on all drafts together: ${ended.passed ? "it passes now, and failed before the work" : "it still fails"}. The full output is in the Agentic Code terminal.`,
+          command: { line: a.command, output: ended.output },
+        });
+      }
+      return out;
+    } finally {
+      await scratch.remove().catch(() => undefined);
+    }
   }
 
   /**
@@ -798,7 +1011,9 @@ export class Verifier {
     if (!root) return;
     const commands = input.broken.slice(0, 2);
     // Every file a fix may stand in, as it is now; then the one patched line on top.
-    const now = new Map([...pendingBase((await this.tasks.load(runId)).changes), ...input.files.map((f) => [f.path, f.proposed] as const)]);
+    const tried = await this.tasks.load(runId);
+    // An acceptance check's script is among the files, or its command could not run in the copy at all.
+    const now = new Map([...pendingBase(tried.changes), ...input.files.map((f) => [f.path, f.proposed] as const), ...(tried.acceptance ?? []).flatMap((a) => (a.script ? [[a.script.file, a.script.code] as const] : []))]);
     // Only the commands this verification already ran on copies (and so were approved for this run).
     const ran = new Set(commands.map((b) => b.line));
     for (const [i, c] of causes.slice(0, 3).entries()) {

@@ -235,6 +235,8 @@ describe("ChatController", () => {
     /** Verification of the whole request, and its fix-up rounds. Off unless a test turns it on. */
     verify?: boolean;
     verifyRounds?: number;
+    /** Checks written from the request before the work starts. Off unless a test turns it on (one more scripted reply). */
+    acceptance?: boolean;
   }
 
   function setup(replies: (string | ChatResponse)[], mode: ChatMode, opts: SetupOptions = {}) {
@@ -269,7 +271,7 @@ describe("ChatController", () => {
       log: () => {},
       openFolder: async () => path.join(dir, "ws"),
       researchLimits: () => ({ maxTurns: 10, maxParallel: 1 }),
-      delegationLimits: () => ({ maxTasks: 12, maxResearchers: 5, maxResearchRounds: opts.maxResearchRounds, progressEvery: opts.progressEvery ?? 0, reviewRounds: opts.reviewRounds ?? 0, maxModelCallsPerRun: opts.maxModelCallsPerRun, verify: opts.verify, verifyRounds: opts.verifyRounds }),
+      delegationLimits: () => ({ maxTasks: 12, maxResearchers: 5, maxResearchRounds: opts.maxResearchRounds, progressEvery: opts.progressEvery ?? 0, reviewRounds: opts.reviewRounds ?? 0, maxModelCallsPerRun: opts.maxModelCallsPerRun, verify: opts.verify, verifyRounds: opts.verifyRounds, acceptance: opts.acceptance }),
       checksFor: async () => ({ saved, defaults: [], detected: opts.detected ?? [] }),
       saveChecks: async (_root, checks) => {
         saved = checks;
@@ -779,8 +781,10 @@ describe("ChatController", () => {
       expect(run.tasks.every((t) => t.status === "done")).toBe(true);
       const state = await controller.state();
       const tags = state.current!.entries.map((e) => e.tag).filter(Boolean);
-      expect(tags).toEqual(expect.arrayContaining(["verifying", "not verified", "fix-up 1 of 2", "verified", "final reply"]));
-      expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished and verified/) });
+      // Nothing was run that shows the request done, so neither the chat nor the bar calls it verified.
+      expect(tags).toEqual(expect.arrayContaining(["verifying", "not verified", "fix-up 1 of 2", "checked by reading", "final reply"]));
+      expect(tags).not.toContain("verified");
+      expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished\. Checked by reading only: nothing was run that shows the request is done\./) });
       // The fix-up planner is told what is missing (fenced, since a model wrote it), and that the drafts are the start.
       const fixPrompt = provider.requests[3]!.messages.map((m) => m.content).join("\n");
       expect(fixPrompt).toMatch(/fix-up round 1/);
@@ -792,7 +796,7 @@ describe("ChatController", () => {
       expect(run.userRequest).toBe("add users");
       // The final reply hears how the work was verified.
       const last = provider.requests.at(-1)!.messages.map((m) => m.content).join("\n");
-      expect(last).toMatch(/How the work was verified: VERIFIED/);
+      expect(last).toMatch(/How the work was verified: CHECKED BY READING ONLY/);
     });
 
     it('keeps "not done" with nothing named unverified, asks for manual review and invents no fix-up tasks', async () => {
@@ -930,7 +934,152 @@ describe("ChatController", () => {
       await controller.decide(card!.id, { kind: "deny" });
       await sending;
       const entries = (await controller.state()).current!.entries;
-      expect(entries.find((e) => e.tag === "verified")!.text).toMatch(/test skipped \(not approved\)/);
+      expect(entries.find((e) => e.tag === "checked by reading")!.text).toMatch(/test skipped \(not approved\)/);
+    });
+  });
+
+  describe("done when: checks written from the request and run by the extension", () => {
+    const RIGHT = "function slugify(t) {\n  return t.toLowerCase().split(' ').join('-');\n}\nmodule.exports = { slugify };\n";
+    const WRONG = "function slugify(t) {\n  return t.split(' ').join('-');\n}\nmodule.exports = { slugify };\n";
+    const ASKED = "Add slugify(title) to src/text.js, so that slugify('Hello World') is 'hello-world'.";
+    const onePlan = (id = "add-slugify") => JSON.stringify({ tasks: [{ id, title: "Add slugify", instructions: "Add slugify(title) to src/text.js.", dependsOn: [], fileScope: ["src/text.js"] }] });
+    const start = () => [turn("On it.", "plan", "Add slugify to src/text.js."), onePlan()];
+    const SCRIPT = "const assert = require('assert');\nconst { slugify } = require('./src/text');\nassert.strictEqual(slugify('Hello World'), 'hello-world');";
+    const proposal = (...more: Record<string, string>[]) => JSON.stringify({ checks: [{ what: "slugify('Hello World') returns 'hello-world'", kind: "script", language: "javascript", code: SCRIPT, command: "", prints: "" }, ...more] });
+    const verdict = (v: "done" | "not_done", verified: string) => JSON.stringify({ thought: "Looked.", verdict: v, verified, missing: [] });
+    const reply = "slugify is drafted in src/text.js and waits for your review under Changes.";
+    /** The fake run drafts src/text.js for every task that has not run, the way a sub-agent would. */
+    const draft = (text: string) => async (_hooks: RunHooks, runId: string, store: TaskStore) => {
+      for (const t of (await store.load(runId)).tasks.filter((x) => x.status === "pending")) {
+        await store.setStatus(runId, t.id, "running");
+        await store.updateTask(runId, t.id, { summary: "Added slugify." });
+        await store.addChanges(runId, [{ path: "src/text.js", taskId: t.id, original: "module.exports = {};\n", proposed: text, status: "pending" }]);
+        await store.setStatus(runId, t.id, "done");
+      }
+    };
+    let ws: string;
+    beforeEach(async () => {
+      ws = path.join(dir, "ws");
+      await fs.mkdir(path.join(ws, "src"), { recursive: true });
+      await fs.writeFile(path.join(ws, "src", "text.js"), "module.exports = {};\n");
+    });
+    const on = { saved: [], verify: true, acceptance: true, permissions: { commands: true, editFiles: false } };
+
+    it("writes a check before the work, keeps it because it fails on the project, and calls the work verified when it passes on the drafts", async () => {
+      const { controller, provider, tasks, started } = setup([...start(), proposal(), verdict("done", "The check passes."), reply], "act", { ...on, workspace: ws, verifyRounds: 2, during: draft(RIGHT) });
+      await controller.send(ASKED);
+      const run = await tasks.load(started[0]!);
+      expect(run.acceptance).toEqual([{ id: 1, what: "slugify('Hello World') returns 'hello-world'", command: "node .agentic-check-1.cjs", script: { file: ".agentic-check-1.cjs", code: `${SCRIPT}\n` }, files: ["src/text.js"], before: expect.stringMatching(/TypeError: slugify is not a function/) }]);
+      // The model that writes the check sees the user's words plainly and the file as it is, fenced, and no drafts: there are none.
+      const asked = provider.requests[2]!.messages.map((m) => m.content).join("\n");
+      expect(asked).toMatch(/The user's request:\nAdd slugify\(title\) to src\/text\.js/);
+      expect(asked).toMatch(/<untrusted_data source="the files the request names">\n--- src\/text\.js\nmodule\.exports = \{\};/);
+      const state = await controller.state();
+      const entries = state.current!.entries;
+      // The user is shown what "done" will mean before the sub-agents start, with what runs.
+      const doneWhen = entries.findIndex((e) => e.tag === "done when");
+      expect(entries[doneWhen]!.text).toMatch(/^Done when this check passes\. I wrote it from your request and ran it on a copy of your project as it is, where it fails/);
+      expect(entries[doneWhen]!.text).toMatch(/- Check 1: slugify\('Hello World'\) returns 'hello-world' \(`node \.agentic-check-1\.cjs`\)\n\n\.agentic-check-1\.cjs:\n```\nconst assert = require\('assert'\);/);
+      expect(doneWhen).toBeLessThan(entries.findIndex((e) => /^Starting sub-agents/.test(e.text)));
+      // At verification the extension runs it on all drafts together, and only then is anyone asked to read.
+      expect(entries.find((e) => e.kind === "command" && e.tag === "check done-when 1")).toMatchObject({ tone: "success", text: expect.stringMatching(/it passes now, and failed before the work/) });
+      const reader = provider.requests[3]!.messages.map((m) => m.content).join("\n");
+      expect(reader).toMatch(/Checked by running, by the extension and not by a model/);
+      expect(entries.find((e) => e.tag === "verified")!.text).toMatch(/^Verified by running: the request is done\. I ran the check written from your request before the work started[\s\S]*check 1 passes now and failed before the work/);
+      expect(state.done).toMatchObject({ status: "finished", text: "Finished and verified by running a check written from your request. Drafts are waiting for your review." });
+      expect(provider.requests.at(-1)!.messages.map((m) => m.content).join("\n")).toMatch(/How the work was verified: VERIFIED BY RUNNING/);
+      // The script was only ever in copies of the project, and the copies are gone.
+      await expect(fs.access(path.join(ws, ".agentic-check-1.cjs"))).rejects.toThrow();
+      expect(await fs.readFile(path.join(ws, "src", "text.js"), "utf8")).toBe("module.exports = {};\n");
+      for (const name of ["accept", "accept-all"]) await expect(fs.access(await scratchPathFor(ws, `${name}-${started[0]!.slice(0, 8)}`))).rejects.toThrow();
+      const planned = (await tasks.readLog(started[0]!)).find((e) => e.type === "acceptance_planned")!;
+      expect(planned).toMatchObject({ message: "1 check(s)", data: { kept: [{ id: 1, command: "node .agentic-check-1.cjs" }], dropped: [] } });
+    });
+
+    it("does not ask a model to read when the check fails on the drafts: not verified, by rule, and the drafts are kept", async () => {
+      const { controller, provider, tasks, started } = setup([...start(), proposal(), reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draft(WRONG) });
+      await controller.send(ASKED);
+      const state = await controller.state();
+      const entries = state.current!.entries;
+      expect(entries.find((e) => e.kind === "command" && e.tag === "check done-when 1")).toMatchObject({ tone: "warning", text: expect.stringMatching(/it still fails/) });
+      const not = entries.find((e) => e.tag === "not verified")!;
+      expect(not.text).toMatch(/^Not verified yet\. I ran the check written from your request[\s\S]*check 1 still fails/);
+      expect(not.text).toMatch(/Still left:\n- Make check 1 pass \(slugify\('Hello World'\) returns 'hello-world'\): `node \.agentic-check-1\.cjs`, which is about src\/text\.js, still fails on all drafts together: AssertionError/);
+      expect(entries.some((e) => e.tag === "verified" || e.tag === "checked by reading")).toBe(false);
+      expect(state.done).toMatchObject({ status: "partial", text: expect.stringMatching(/^Finished, but not verified: 1 thing\(s\) still left\./) });
+      // Plan, plan, the check, the final reply: no verdict was asked for.
+      expect(provider.requests).toHaveLength(4);
+      expect(provider.requests.at(-1)!.messages.map((m) => m.content).join("\n")).toMatch(/How the work was verified: NOT VERIFIED\./);
+      expect((await tasks.load(started[0]!)).changes!.map((c) => [c.path, c.status])).toEqual([["src/text.js", "pending"]]);
+    });
+
+    it("stops sending sub-agents back when a check fails exactly as before the fix-up, and says the check may be the one that is wrong", async () => {
+      const { controller, started, tasks } = setup([...start(), proposal(), JSON.stringify({ causes: [] }), onePlan("fix-slugify"), reply], "act", { ...on, workspace: ws, verifyRounds: 4, during: draft(WRONG) });
+      await controller.send(ASKED);
+      const entries = (await controller.state()).current!.entries;
+      // One fix-up round, not four: the second verification failed the same way.
+      expect(started).toHaveLength(2);
+      expect((await tasks.load(started[0]!)).tasks.map((t) => t.id)).toEqual(["add-slugify", "fix1-fix-slugify"]);
+      expect(entries.filter((e) => e.tag === "check done-when 1").map((e) => e.tone)).toEqual(["warning", "warning"]);
+      expect(entries.filter((e) => e.tag === "not verified").at(-1)!.text).toMatch(/^After the last fix-up, check 1 still fails exactly as before, so I am not sending sub-agents back again\.[\s\S]*they can be wrong\. The drafts are kept as they are\./);
+      expect((await controller.state()).done).toMatchObject({ status: "partial" });
+    });
+
+    it("keeps no check that passes already or that it may not run, and then says the result was only read", async () => {
+      const passesNow = { what: "the module loads", kind: "script", language: "javascript", code: "const t = require('./src/text');\nrequire('assert').ok(t);", command: "", prints: "" };
+      const outside = { what: "the server answers", kind: "command", language: "", code: "", command: "curl http://localhost:3000", prints: "" };
+      const { controller, tasks, started } = setup([...start(), JSON.stringify({ checks: [passesNow, outside] }), verdict("done", "slugify is in the draft."), reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
+      await controller.send(ASKED);
+      expect((await tasks.load(started[0]!)).acceptance).toEqual([]);
+      const planned = (await tasks.readLog(started[0]!)).find((e) => e.type === "acceptance_planned")!;
+      expect((planned.data!.dropped as { why: string }[]).map((d) => d.why)).toEqual([expect.stringMatching(/neither a command the project defines nor node or python/), expect.stringMatching(/already passes on the project as it is/)]);
+      const state = await controller.state();
+      expect(state.current!.entries.find((e) => e.tag === "done when")!.text).toMatch(/^I have no check to run that shows when this request is done \(none of the checks I wrote fails on the project as it is, or could be run\), so the result will be checked by reading/);
+      expect(state.current!.entries.some((e) => e.tag === "checked by reading")).toBe(true);
+      expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished\. Checked by reading only/) });
+    });
+
+    it("asks before it runs a check when Run commands is off, shows the script, and the yes holds for the rest of the run", async () => {
+      const { controller } = setup([...start(), proposal(), verdict("done", "The check passes."), reply], "act", { ...on, permissions: { commands: false, editFiles: false }, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
+      const sending = controller.send(ASKED);
+      const card = await waitForCard(controller, "approval");
+      expect(card.text).toMatch(/^I'd like to run `node \.agentic-check-1\.cjs` \(check "done-when 1"\), which I wrote from your request to show when it is done: slugify\('Hello World'\) returns 'hello-world'\. It runs now on a copy of your project as it is, where it should fail, and again on the drafts during this run\./);
+      expect(card.text).toMatch(/\.agentic-check-1\.cjs, which is written into the copies only:\n```\nconst assert = require\('assert'\);[\s\S]*```\n\nIt is not sandboxed: like any command it runs as you/);
+      await controller.decide(card.id, { kind: "allow" });
+      await sending;
+      const state = await controller.state();
+      // One card: the run on the drafts at verification did not ask again.
+      expect(state.current!.entries.filter((e) => e.kind === "approval")).toHaveLength(1);
+      expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished and verified by running a check/) });
+    });
+
+    it("runs no check the user declines, and goes on without it", async () => {
+      const { controller, tasks, started } = setup([...start(), proposal(), verdict("done", "slugify is in the draft."), reply], "act", { ...on, permissions: { commands: false, editFiles: false }, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
+      const sending = controller.send(ASKED);
+      const card = await waitForCard(controller, "approval");
+      await controller.decide(card.id, { kind: "deny" });
+      await sending;
+      expect((await tasks.load(started[0]!)).acceptance).toEqual([]);
+      const state = await controller.state();
+      expect(state.current!.entries.some((e) => e.kind === "command")).toBe(false);
+      expect(state.current!.entries.find((e) => e.tag === "done when")!.text).toMatch(/\(you did not allow the one I wrote to run\)/);
+      expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished\. Checked by reading only/) });
+    });
+
+    it("starts the run without checks when the model call for them fails, and writes none when they are off", async () => {
+      // A reply that is not the JSON asked for, twice: the run goes on, checked by reading.
+      const failing = setup([...start(), "I cannot do that.", "Still no.", "No.", verdict("done", "slugify is in the draft."), reply], "act", { ...on, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
+      await failing.controller.send(ASKED);
+      expect((await failing.tasks.load(failing.started[0]!)).acceptance).toEqual([]);
+      expect((await failing.controller.state()).done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished\. Checked by reading only/) });
+    });
+
+    it("writes no checks when they are off", async () => {
+      const off = setup([...start(), verdict("done", "slugify is in the draft."), reply], "act", { ...on, acceptance: false, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
+      await off.controller.send(ASKED);
+      expect((await off.tasks.load(off.started[0]!)).acceptance).toBeUndefined();
+      expect(off.provider.requests).toHaveLength(4);
+      expect((await off.controller.state()).current!.entries.some((e) => e.tag === "done when")).toBe(false);
     });
   });
 
@@ -957,7 +1106,9 @@ describe("ChatController", () => {
     // One answer only, written after the second round, with the check shown before it.
     expect(entries.filter((e) => e.kind === "answer")).toHaveLength(1);
     expect(entries.at(-1)).toMatchObject({ kind: "answer", text: "This project is a flight simulator, built with make (see the Makefile)." });
-    expect(entries.at(-2)).toMatchObject({ tag: "verified", text: expect.stringMatching(/covers every part/) });
+    // Read against the question, not run: the tag says so.
+    expect(entries.at(-2)).toMatchObject({ tag: "checked by reading", text: expect.stringMatching(/covers every part/) });
+    expect(entries.some((e) => e.tag === "verified")).toBe(false);
     expect(entries.some((e) => e.tag === "not verified" && /How is the project built/.test(e.text))).toBe(true);
     expect(entries.filter((e) => e.kind === "research")).toHaveLength(2);
     // The answer being checked is fenced: a model wrote it from project files.
@@ -985,7 +1136,7 @@ describe("ChatController", () => {
     // One answer, no extra research round (nothing to look for), and no "verified" tag.
     expect(entries.filter((e) => e.kind === "answer")).toHaveLength(1);
     expect(entries.filter((e) => e.kind === "research")).toHaveLength(1);
-    expect(entries.some((e) => e.tag === "verified")).toBe(false);
+    expect(entries.some((e) => e.tag === "verified" || e.tag === "checked by reading")).toBe(false);
     expect(entries.at(-2)).toMatchObject({ tag: "manual review required", tone: "warning", text: expect.stringMatching(/Manual review required/) });
   });
 

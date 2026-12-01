@@ -7,6 +7,7 @@ import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { CommandSink } from "../checks/commandTerminal";
 import { untrustedSection } from "../context/untrusted";
 import { draftsForReview, ReviewSkip, ReviewVerdict } from "./review";
+import { acceptanceNote, ACCEPTANCE_TIMEOUT_MS, checkOutput, checksForTask, passes, unmetNote } from "./acceptance";
 import { CheckConfig, CheckResult, runAllChecks } from "../checks/runner";
 import { asksToFixFailures, failedBefore, missingNames, pinsOldValue, splitFailures, withAssertNotes } from "../checks/failures";
 import { escapeRegExp } from "../context/outline";
@@ -251,7 +252,11 @@ export class Orchestrator {
       const fresh = (await this.current(task.id)) ?? task;
       // A sub-agent cut off by a restart or Stop continues its own conversation instead of starting over.
       const checkpoint = fresh.attempts > 0 ? await this.o.store.loadCheckpoint(this.o.runId, task.id) : undefined;
-      const note = checkpoint ? undefined : [await this.briefingFor(fresh), this.previousAttemptNote(fresh)].filter(Boolean).join("\n\n") || undefined;
+      // The run's acceptance checks that are this task's: its exit condition, in its own conversation.
+      const planned = await this.o.store.load(this.o.runId);
+      const accept = planned.acceptance ?? [];
+      const mine = checksForTask(accept, fresh, planned.tasks.filter((t) => t.id === task.id || !["done", "failed", "cancelled"].includes(t.status)), planned.tasks.length);
+      const note = checkpoint ? undefined : [await this.briefingFor(fresh), this.previousAttemptNote(fresh), acceptanceNote(mine)].filter(Boolean).join("\n\n") || undefined;
       await this.setStatus(task, "running");
       // The project as on disk, plus what earlier tasks of this run proposed.
       const run = await this.o.store.load(this.o.runId);
@@ -264,7 +269,31 @@ export class Orchestrator {
         for (const c of run.changes ?? []) if (c.taskId === task.id && c.status === "pending") published.set(c.path, c.proposed);
         await this.log("resumed", `Continuing after ${checkpoint.turns} step(s)`, task.id, { turns: checkpoint.turns, drafts: checkpoint.drafts.length });
       }
-      const checkDir = () => scratch.sync(overlay.allChanges());
+      // The checks' scripts are in the copy where commands run, and only there. Written last, so no draft replaces one.
+      const scripts = accept.flatMap((c) => (c.script ? [[c.script.file, c.script.code] as const] : []));
+      const checkDir = () => scratch.sync(new Map([...overlay.allChanges(), ...scripts]));
+      let sentBack = 0;
+      const doneWhen = async (): Promise<string | undefined> => {
+        const approve = this.o.approveCommand && ((c: CheckConfig) => this.o.approveCommand!(task, c));
+        let folder: string | undefined;
+        const results = await runAllChecks(mine.map((c) => ({ name: `done-when ${c.id}`, command: c.command, timeoutMs: ACCEPTANCE_TIMEOUT_MS })), async () => (folder = await checkDir()), signal, approve, this.o.terminal);
+        signal.throwIfAborted();
+        const ran = mine.flatMap((check, i) => (results[i] && !results[i]!.skipped ? [{ check, result: results[i]!, ok: passes(check, results[i]!) }] : []));
+        for (const { check, result, ok } of ran) {
+          const data = commandEventData(check.command, result);
+          await this.log("command", check.command, task.id, { ...data, passed: ok, output: ok || !result.passed || !check.prints ? data.output : `${String(data.output ?? "")}\n[The output does not contain ${JSON.stringify(check.prints)}]`, check: `done-when ${check.id}` });
+        }
+        const unmet = ran.filter((r) => !r.ok);
+        await this.log("acceptance", !ran.length ? "not run" : unmet.length ? "unmet" : "met", task.id, { checks: ran.map((r) => ({ id: r.check.id, passed: r.ok })), sentBack });
+        if (!unmet.length) return undefined;
+        // A check can be wrong. After the fix rounds the draft is kept as it is, and verification says what still fails.
+        if (sentBack >= this.o.maxFixRounds) {
+          await this.log("acceptance_unmet", `Still failing after ${sentBack} fix round(s): ${unmet.map((r) => `check ${r.check.id}`).join(", ")}; the drafts are kept and left to verification`, task.id, { checks: unmet.map((r) => r.check.id) });
+          return undefined;
+        }
+        sentBack++;
+        return unmetNote(unmet.map((r) => ({ check: r.check, output: `${checkOutput(r.result.output, 900, folder)}${r.result.passed && r.check.prints ? `\n[The output does not contain ${JSON.stringify(r.check.prints)}]` : ""}` })), this.o.maxFixRounds - sentBack);
+      };
 
       worker = new Worker({
         provider: this.o.wrapProvider ? this.o.wrapProvider(task, this.o.provider) : this.o.provider,
@@ -286,6 +315,7 @@ export class Orchestrator {
         askUser: this.o.askUser && ((q) => this.o.askUser!(task, q)),
         askCoordinator: this.o.askCoordinator && ((q) => this.o.askCoordinator!(task, q, signal)),
         reviewResult: this.o.reviewResult && (async (summary, skip) => this.o.reviewResult!(task, summary, draftsForReview(overlay.pending(task.id), undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(overlay.pending(task.id), (p) => overlay.readFile(p))), signal, skip, overlay.pending(task.id))),
+        doneWhen: mine.length ? doneWhen : undefined,
         draftsNow: () => overlay.pending(task.id),
         // A question is usually about the drafts ("is this what you wanted?"), so show them first.
         beforeAsk: async () => void (await this.publishDrafts(task, overlay, published)),

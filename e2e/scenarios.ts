@@ -72,7 +72,8 @@ export const SCENARIOS: Scenario[] = [
       const run = await r.sh("node", ["test.js"]);
       if (run.code !== 0) failures.push(`node test.js still fails after the run:\n${run.output.slice(-600)}`);
       if (!r.entries.some((e) => e.kind === "command" && /check tests/.test(e.tag ?? ""))) failures.push("the coordinator never ran the checks on the drafts to verify the request");
-      if (r.state.done && !/verified/i.test(r.state.done.text)) failures.push(`the Finished bar does not say whether it was verified: ${r.state.done.text}`);
+      // Verified by running a check written from the request, or checked by reading: the bar says which.
+      if (r.state.done && !/verified|by reading/i.test(r.state.done.text)) failures.push(`the Finished bar does not say how the work was checked: ${r.state.done.text}`);
       // A test fix is what the built-in fix-failing-test skill is for.
       if (!r.entries.some((e) => /^skill /.test(e.tag ?? ""))) failures.push("no sub-agent was given or loaded a skill for fixing a failing test");
       return failures;

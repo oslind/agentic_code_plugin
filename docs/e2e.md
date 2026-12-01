@@ -37,6 +37,7 @@ With Ollama, the model is unloaded at the end (`keep_alive: 0`) so it does not h
 | `AGENTIC_E2E_ONLY` | all | Comma-separated scenario names. |
 | `AGENTIC_E2E_REPEAT` | `1` | Runs every chosen scenario this many times, round by round. Each attempt gets its own folder, `<scenario>.<n>`. |
 | `AGENTIC_E2E_COMMIT` | `git rev-parse --short HEAD` | The commit written into summary.json, when the suite does not run in a clone. |
+| `AGENTIC_E2E_ACCEPTANCE` | on | `0` runs without the checks written from the request ("Done when"), to compare a run with and without them. summary.json then says `"acceptance": false`. |
 | `AGENTIC_E2E_PARALLEL` | `1` | Sub-agents at once. One GPU serves one request at a time anyway. |
 | `AGENTIC_E2E_STALL_MIN` | `3` | Fail as stalled when no model call runs and the chat has not changed for this many minutes. |
 | `AGENTIC_E2E_SILENCE_MIN` | `10` | Fail when one model request sends nothing back (not even thinking) for this many minutes. The first live run had a request hang for 27 minutes; raised from 5 after run 16, where a slow request on the 8 GB GPU could go quiet for up to 6. |
@@ -66,6 +67,8 @@ AGENTIC_E2E_MODEL=qwen3-8b-16k npm run e2e
 | wrong, said so | The result is wrong, and the bar said it was not verified or not complete. |
 | stopped by the harness | Stalled, a silent model request, or the time limit. Nothing was claimed and nothing checked. |
 | did not end cleanly | An error in the chat, a card left open, no bar, no final answer, or the harness itself failed. |
+
+A finished bar also says how the work was checked: "verified by running a check written from your request" (a check that failed on the project before the work passes on the drafts), or "checked by reading". The report counts both, with the false claims each let through. Each attempt's run log has an `acceptance_planned` event with the checks that were kept and the ones dropped with why, an `acceptance` event for every time a sub-agent's finish ran its checks (`met`, `unmet`, `not run`), and `acceptance_unmet` when a sub-agent was let go with a check still failing. `AGENTIC_E2E_MARK=acceptance_planned` in a before-and-after comparison shows that the checks ran in the attempts after.
 
 The verdict comes from the same failure lines as before (`e2e/verdict.ts`), so `passed` means what it always did. Scenarios with `noteOnly` are listed and left out of the counts. The run's last line and its row in the offload log give the three numbers: false claims, right results, and how many of those said not verified.
 

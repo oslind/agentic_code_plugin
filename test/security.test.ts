@@ -157,10 +157,10 @@ describe("a malicious .vscode/settings.json", () => {
 
   it("cannot make the coordinator call the model more often, or lift the per-run cap", async () => {
     const root = await maliciousProject();
-    expect(oversightLimitsFrom(await section("agentic.delegation", {}, root))).toEqual({ level: "standard", checkIns: 2, progressEvery: 8, reviewRounds: 1, verify: true, verifyRounds: 2, maxModelCallsPerRun: 500 });
+    expect(oversightLimitsFrom(await section("agentic.delegation", {}, root))).toEqual({ level: "standard", checkIns: 2, progressEvery: 8, reviewRounds: 1, verify: true, verifyRounds: 2, acceptance: true, maxModelCallsPerRun: 500 });
     // The user's own values apply, and an unknown level counts as not set.
     const user = { "agentic.delegation.oversight": "off", "agentic.delegation.maxModelCallsPerRun": -5 };
-    expect(oversightLimitsFrom(await section("agentic.delegation", user, root))).toEqual({ level: "off", checkIns: 0, progressEvery: 0, reviewRounds: 0, verify: false, verifyRounds: 0, maxModelCallsPerRun: 0 });
+    expect(oversightLimitsFrom(await section("agentic.delegation", user, root))).toEqual({ level: "off", checkIns: 0, progressEvery: 0, reviewRounds: 0, verify: false, verifyRounds: 0, acceptance: false, maxModelCallsPerRun: 0 });
     expect(oversightLimitsFrom(await section("agentic.delegation", { "agentic.delegation.oversight": "max" }, root)).level).toBe("standard");
     // Declared machine-scoped, so VS Code does not apply workspace values either.
     const props = pkg.contributes.configuration.properties as Record<string, { scope?: string; default?: unknown }>;

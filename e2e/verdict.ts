@@ -140,6 +140,29 @@ export interface Attempt {
   verdict: Verdict;
   /** A note-only scenario (a request in Swedish): listed, and left out of every count. */
   noteOnly?: boolean;
+  /**
+   * For an attempt whose bar ended as finished: "ran" when it said the work was verified by running a check written
+   * from the request, "read" when only a model read it (every finished run before acceptance checks existed).
+   */
+  checked?: "ran" | "read";
+}
+
+/** How a finished bar says the work was checked. */
+export function checkedHow(bar: { status: string; text?: string } | undefined): Attempt["checked"] {
+  if (bar?.status !== "finished") return undefined;
+  return /verified by running/i.test(bar.text ?? "") ? "ran" : "read";
+}
+
+/**
+ * How the finished attempts were checked, and how many false claims each way of checking let through: the number
+ * that says whether a check that was run is worth more than a model's reading. Undefined when no attempt says.
+ */
+export function checkedLine(attempts: Attempt[]): string | undefined {
+  const of = (how: Attempt["checked"]) => attempts.filter((a) => a.checked === how);
+  const [ran, read] = [of("ran"), of("read")];
+  if (!ran.length && !read.length) return undefined;
+  const falseIn = (list: Attempt[]) => list.filter((a) => a.verdict.kind === "false_claim").length;
+  return `Of ${ran.length + read.length} attempts that ended as finished, ${ran.length} were verified by running a check written from the request (${falseIn(ran)} of them a false claim) and ${read.length} were checked by reading only (${falseIn(read)} of them a false claim).`;
 }
 
 export interface RunInfo {
@@ -215,6 +238,9 @@ export function report(runs: RunInfo[]): string {
     ...(runs.length > 1 ? [row("**Together**", "", tally(all.map((a) => a.verdict)))] : []),
     "",
   ];
+
+  const checked = checkedLine(all);
+  if (checked) out.push(checked, "");
 
   const bar = releaseBar(runs);
   out.push("## The release bar", "", ...bar.lines.map((l) => `- ${l.met ? "met" : "NOT MET"}: ${l.rule} (${l.detail})`), "", bar.met ? "**The bar is met.**" : "**The bar is not met.**", "");

@@ -115,7 +115,16 @@ const SECRET_EXCEPTIONS = ["**/.env.example", "**/.env.sample", "**/.env.templat
  * the extension's own state, and files that make VS Code change settings or
  * run commands on its own.
  */
-const PROTECTED_EXTRA = [".agentic", ".agentic/**", "**/.vscode/settings.json", "**/.vscode/tasks.json", "**/*.code-workspace"];
+const PROTECTED_EXTRA = [
+  ".agentic",
+  ".agentic/**",
+  // The scripts of a run's acceptance checks (coordinator/acceptance.ts) are written into copies of the project
+  // under this name. A sub-agent that could draft one could pass a check by rewriting it.
+  "**/.agentic-check-*",
+  "**/.vscode/settings.json",
+  "**/.vscode/tasks.json",
+  "**/*.code-workspace",
+];
 
 /**
  * Writable only with the user's approval (or the "sensitive files" switch):

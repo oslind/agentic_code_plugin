@@ -6,7 +6,7 @@ import { promises as fs } from "fs";
 import * as path from "path";
 import type { DoneBar } from "../src/chat/viewState";
 import type { Scenario } from "./harness";
-import { Attempt, RunInfo, Verdict, verdictOf } from "./verdict";
+import { Attempt, checkedHow, RunInfo, Verdict, verdictOf } from "./verdict";
 
 /** What a run saves as summary.json. Everything optional was added later, so an older file still reads. */
 export interface RunSummary {
@@ -17,7 +17,7 @@ export interface RunSummary {
   commit?: string;
   /** How many times each scenario ran (AGENTIC_E2E_REPEAT), when more than once. */
   repeat?: number;
-  settings?: { parallel: number; timeoutMin: number; context?: number };
+  settings?: { parallel: number; timeoutMin: number; context?: number; acceptance?: boolean };
   scenarios: {
     name: string;
     /** Which attempt of the scenario this is, when it ran more than once. */
@@ -48,7 +48,8 @@ export function attemptsOf(run: string, summary: RunSummary, scenarios: Pick<Sce
     const noteOnly = s.noteOnly ?? known?.noteOnly ?? false;
     // A note-only scenario's failures were saved as notes.
     const verdict = s.verdict ?? verdictOf([...s.failures, ...(noteOnly ? (s.notes ?? []) : [])], { allowed: known?.endStatus, bar: s.bar });
-    return { run, scenario: s.name, verdict, ...(noteOnly ? { noteOnly } : {}), ...(dir ? { dir: path.join(dir, s.repeat ? `${s.name}.${s.repeat}` : s.name) } : {}) };
+    const checked = checkedHow(s.bar);
+    return { run, scenario: s.name, verdict, ...(checked ? { checked } : {}), ...(noteOnly ? { noteOnly } : {}), ...(dir ? { dir: path.join(dir, s.repeat ? `${s.name}.${s.repeat}` : s.name) } : {}) };
   });
 }
 

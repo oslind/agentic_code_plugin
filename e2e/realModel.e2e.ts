@@ -29,6 +29,8 @@ const timeoutMs = minutes("AGENTIC_E2E_TIMEOUT_MIN", replay ? 2 : 60);
 /** AGENTIC_E2E_REPEAT: every chosen scenario this many times, round by round. One attempt says little; see docs/e2e.md. */
 const repeat = replay ? 1 : Math.max(1, Math.floor(Number(env.AGENTIC_E2E_REPEAT)) || 1);
 const maxParallel = Number(env.AGENTIC_E2E_PARALLEL) || 1;
+/** AGENTIC_E2E_ACCEPTANCE=0: no acceptance checks, for a run to compare with. */
+const acceptance = env.AGENTIC_E2E_ACCEPTANCE?.trim() === "0" ? false : undefined;
 
 const E2E_DIR = __dirname;
 const RECORDINGS = path.join(E2E_DIR, "recordings");
@@ -80,7 +82,7 @@ describe.skipIf(!live && !replay)(`end-to-end with ${live ? live.model : "record
       model: live?.model ?? "replay",
       commit: await commitOf(),
       ...(repeat > 1 ? { repeat } : {}),
-      settings: { parallel: maxParallel, timeoutMin: timeoutMs / 60000, ...(live ? { context: live.contextWindow } : {}) },
+      settings: { parallel: maxParallel, timeoutMin: timeoutMs / 60000, ...(live ? { context: live.contextWindow } : {}), ...(acceptance === false ? { acceptance } : {}) },
       scenarios: results.map((r) => ({
         name: r.name,
         ...(r.repeat ? { repeat: r.repeat } : {}),
@@ -140,7 +142,7 @@ describe.skipIf(!live && !replay)(`end-to-end with ${live ? live.model : "record
       // AGENTIC_E2E_VERIFIER: a second model on the same server gives the verdicts, like agentic.verification.model.
       const verifierName = live ? env.AGENTIC_E2E_VERIFIER?.trim() : undefined;
       const verifier = live && verifierName ? liveProvider({ ...live, model: verifierName }, log) : undefined;
-      const result = await runScenario(scenario, provider, { stallMs, silenceMs, timeoutMs, maxParallel, outDir, verifier, log: (m) => log(`${scenario.name}: ${m}`) });
+      const result = await runScenario(scenario, provider, { stallMs, silenceMs, timeoutMs, maxParallel, outDir, verifier, acceptance, log: (m) => log(`${scenario.name}: ${m}`) });
       results.push({ ...result, ...(n ? { repeat: n } : {}), ...(scenario.noteOnly ? { noteOnly: true } : {}) });
       await saveRecording(path.join(outDir, "model-calls.jsonl"), result.calls);
       if (provider instanceof ReplayProvider && provider.drift.length) log(`${scenario.name}: ${provider.drift.length} prompt(s) changed since the recording (replies still played in order)`);

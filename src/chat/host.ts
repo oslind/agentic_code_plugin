@@ -66,6 +66,11 @@ export interface ChatHost {
     verify?: boolean;
     /** Most fix-up rounds when verification finds work left (from agentic.delegation.oversight). */
     verifyRounds?: number;
+    /**
+     * Whether the coordinator writes acceptance checks from the request before the work starts and runs them
+     * ("Done when", coordinator/acceptance.ts). One more model call per request. Unset: off.
+     */
+    acceptance?: boolean;
   };
   /** Folders linked, not copied, into a scratch copy of the project, such as node_modules. */
   scratchLinkDirs?(workspaceRoot: string): string[];

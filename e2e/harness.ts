@@ -127,6 +127,8 @@ export interface HarnessOptions {
   outDir?: string;
   /** A separate verification model (AGENTIC_E2E_VERIFIER), as agentic.verification.model sets one. */
   verifier?: ModelProvider;
+  /** False runs without acceptance checks (AGENTIC_E2E_ACCEPTANCE=0), to compare a run with and without them. Unset: as the extension's default. */
+  acceptance?: boolean;
   log?: (message: string) => void;
   /** Looks at the project once the drafts are accepted, even when the run was stopped or timed out (the benchmark scores it there). */
   inspect?: (run: ScenarioRun) => Promise<void>;
@@ -341,6 +343,7 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
       maxResearchRounds: 3,
       ...oversightLimitsFrom(NO_USER_SETTINGS),
       ...(scenario.verify !== undefined ? { verify: scenario.verify } : {}),
+      ...(opts.acceptance !== undefined ? { acceptance: opts.acceptance } : {}),
     }),
     coordinatorHistoryTokens: () => scenario.historyTokens ?? 12000,
     autoCompact: () => autoCompactFrom(NO_USER_SETTINGS),

@@ -85,8 +85,11 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
         ? `Timed out${secs}.`
         : data.passed
           ? `Finished${secs} (exit code 0).`
-          : code !== undefined
-            ? `Failed${secs} (exit code ${code}).`
+          : code === 0
+            ? // It ran to the end, and a check that must print something did not find it.
+              `Ran${secs}, but did not print what the check needs.`
+            : code !== undefined
+              ? `Failed${secs} (exit code ${code}).`
             : `Did not run to the end${secs}.`;
       const check = typeof data.check === "string" ? data.check : undefined;
       return agent({

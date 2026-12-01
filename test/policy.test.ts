@@ -62,3 +62,11 @@ describe("reopened sub-agents", () => {
     expect(checkToolCall({ ...write, path: "src/.env" }, { ...ctx, followUp: true }).verdict).toBe("deny");
   });
 });
+
+describe("the scripts of a run's acceptance checks", () => {
+  it("can never be drafted by a sub-agent, whatever its files are", () => {
+    for (const f of [".agentic-check-1.cjs", ".agentic-check-2.mjs", ".agentic-check-3.py", "sub/.agentic-check-1.cjs"]) expect(isProtectedPath(f), f).toBe(true);
+    expect(isProtectedPath("agentic-check.js")).toBe(false);
+    expect(checkToolCall({ tool: "write_file", path: ".agentic-check-1.cjs", content: "process.exit(0)" }, { fileScope: ["**"], allowedChecks: [] }).verdict).toBe("deny");
+  });
+});

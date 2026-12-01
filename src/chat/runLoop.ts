@@ -13,7 +13,7 @@ import { compactConversation, compactionNote, planCompaction } from "./compactio
 import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchQuestions, researchRoundLimit } from "./coordinatorChat";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { Worker } from "../worker/worker";
-import { AnswerCheck, Verification, verifyRoundLimit } from "../coordinator/verify";
+import { AnswerCheck, finishedText, Verification, verifiedByRunning, verifyRoundLimit } from "../coordinator/verify";
 import { changedFilesOf, describeOutcome } from "./outcome";
 import { Conversation } from "./types";
 import { resumableTasks, resumeState } from "../state/resume";
@@ -737,7 +737,8 @@ export class RunLoop {
     if (check) {
       await this.s.append(c.id, {
         author: "coordinator",
-        tag: check.answered ? "verified" : check.missing.length ? "not verified" : "manual review required",
+        // An answer is read against the question, never run: "verified" is kept for what a program showed.
+        tag: check.answered ? "checked by reading" : check.missing.length ? "not verified" : "manual review required",
         tone: check.answered ? "success" : "warning",
         text: check.answered
           ? "I checked the answer below against your question: it covers every part."
@@ -821,7 +822,7 @@ export class RunLoop {
         })),
         drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected") },
         failedCommands: failedCommandsOf(runScope(c.entries, run.id)),
-        verification: verification && { verified: verification.verified, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
+        verification: verification && { verified: verification.verified, byRunning: verifiedByRunning(verification).length, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
       },
       { signal, onError: (m) => this.host.log("warn", m) },
     );
@@ -938,6 +939,22 @@ export class RunLoop {
         await this.s.append(conversationId, { author: "system", text: "The run was not started.", tone: "warning" });
         return;
       }
+      // "Done when": checks written from the user's words and run on the project, before any work starts. Stop ends it.
+      const doneWhen = async (): Promise<boolean> => {
+        const preparing = new AbortController();
+        this.s.abort = preparing;
+        try {
+          await this.verifier.prepareAcceptance(conversationId, workspaceRoot, runId, checks, preparing.signal);
+        } catch (err) {
+          if (!preparing.signal.aborted) throw err;
+        } finally {
+          if (this.s.abort === preparing) this.s.abort = undefined;
+        }
+        if (!this.s.stopping) return true;
+        ended = { status: "stopped", text: "Stopped before the sub-agents started." };
+        await this.s.append(conversationId, { author: "system", text: "Stopped before the sub-agents started.", tone: "warning" });
+        return false;
+      };
       if (resume) {
         // Checked again: the user may have answered the checks card after something else changed the run.
         const left = resumableTasks(await this.tasks.load(runId));
@@ -945,6 +962,7 @@ export class RunLoop {
           await this.s.append(conversationId, { author: "system", text: "There is nothing left to resume in that run.", tone: "warning" });
           return;
         }
+        if (!(await doneWhen())) return;
         const again = await this.tasks.prepareResume(runId);
         const current = await this.tasks.load(runId);
         const done = current.tasks.filter((t) => t.status === "done").length;
@@ -963,6 +981,7 @@ export class RunLoop {
           ].filter(Boolean).join(" "),
         });
       } else {
+        if (!(await doneWhen())) return;
         this.s.busy = `Sub-agents are working on ${run.tasks.length} task(s)…`;
         this.s.changed();
         await this.s.append(conversationId, {
@@ -992,7 +1011,7 @@ export class RunLoop {
         ? { status: "stopped", text: `Stopped.${review}` }
         : verification
           ? verification.verified
-            ? { status: "finished", text: `Finished and verified.${review}` }
+            ? { status: "finished", text: `${finishedText(verification)}${review}` }
             : { status: "partial", text: `Finished, but not verified${verification.missing.length ? `: ${verification.missing.length} thing(s) still left` : verification.manualReview ? ": manual review required" : ""}.${review}` }
           : ok
             ? { status: "finished", text: `Finished.${review}` }
@@ -1056,9 +1075,12 @@ export function withRejectedNotice(text: string, changes: { path: string; status
  * drafted program crashed, the fix-ups did not solve it, and the reply said "The work is complete for the requested
  * changes" before listing the failure.
  */
-export function withNotVerifiedNotice(text: string, verification: Pick<Verification, "verified" | "missing" | "manualReview"> | undefined): string {
+export function withNotVerifiedNotice(text: string, verification: Pick<Verification, "verified" | "missing" | "manualReview" | "acceptance"> | undefined): string {
   if (!verification || verification.verified) return text;
   const left = verification.missing.length;
   const why = left ? `${left} thing${left === 1 ? " is" : "s are"} still left (listed under "Not verified yet" above)` : "check the drafts against your request yourself";
-  return `This work is not verified as done: ${why}. Where the reply below says the work is complete, that is not confirmed.\n\n${text}`;
+  // A check that was run and fails is said by rule, whatever the reply makes of it.
+  const unmet = (verification.acceptance ?? []).filter((a) => !a.passed);
+  const checks = unmet.length ? ` ${unmet.map((a, i) => `${i ? "check" : "Check"} ${a.id}`).join(" and ")}, which I wrote from your request, still fail${unmet.length === 1 ? "s" : ""} on the drafts.` : "";
+  return `This work is not verified as done: ${why}.${checks} Where the reply below says the work is complete, that is not confirmed.\n\n${text}`;
 }

@@ -445,7 +445,7 @@
     return e.kind === "checkin" || e.kind === "consult" || (e.author === "agent" && e.kind === "command");
   }
 
-  const VERIFY_TAGS = ["verifying", "verified", "not verified", "manual review required"];
+  const VERIFY_TAGS = ["verifying", "verified", "checked by reading", "not verified", "manual review required"];
   function isVerify(e) {
     return e.author === "coordinator" && VERIFY_TAGS.includes(e.tag);
   }
@@ -507,7 +507,8 @@
   // ---- result card: one place for how the prompt ended ----
 
   const VERDICT = {
-    verified: ["success", "✓", "Verified"],
+    verified: ["success", "✓", "Verified by running"],
+    "checked by reading": ["success", "✓", "Checked by reading"],
     "manual review required": ["attention", "!", "Manual review"],
     "not verified": ["warning", "!", "Not verified"],
     stopped: ["warning", "■", "Stopped"],

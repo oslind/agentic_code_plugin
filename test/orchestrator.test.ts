@@ -11,7 +11,7 @@ import { ProviderError } from "../src/providers/openaiCompatible";
 import { RetryingProvider } from "../src/providers/retrying";
 import { ChatRequest, ModelProvider } from "../src/providers/types";
 import { NewTask, TaskStore } from "../src/state/taskStore";
-import { PendingChange, Task } from "../src/state/types";
+import { AcceptanceCheck, PendingChange, Task } from "../src/state/types";
 
 const node = (code: string) => `node -e ${JSON.stringify(code)}`;
 
@@ -919,5 +919,104 @@ describe("mentionsFile", () => {
     expect(mentionsFile("at Object.<anonymous> (/tmp/x/src/convert.js:3:9)", "src/convert.js")).toBe(true);
     expect(mentionsFile("see mytest.js", "test.js")).toBe(false);
     expect(mentionsFile("anything", "src/**")).toBe(false);
+  });
+});
+
+describe("acceptance checks as a sub-agent's exit condition", () => {
+  const RIGHT = "function slugify(t) {\n  return t.toLowerCase().split(' ').join('-');\n}\nmodule.exports = { slugify };\n";
+  const WRONG = "function slugify(t) {\n  return t.split(' ').join('-');\n}\nmodule.exports = { slugify };\n";
+  const check = (id: number, file: string, call: string, expected: string): AcceptanceCheck => ({
+    id,
+    what: `${call} is ${expected}`,
+    command: `node .agentic-check-${id}.cjs`,
+    script: { file: `.agentic-check-${id}.cjs`, code: `const assert = require('assert');\nconst m = require('./${file}');\nassert.strictEqual(m.${call}, ${expected});\n` },
+    files: [`${file}.js`],
+    before: "TypeError: m.slugify is not a function",
+  });
+  const eventsOf = async (runId: string, type: string) => (await store.readLog(runId)).filter((e) => e.type === type);
+
+  beforeEach(async () => {
+    await mkdir(path.join(repo, "src"));
+    await writeFile(path.join(repo, "src", "text.js"), "module.exports = {};\n");
+  });
+
+  it("runs the task's check when it calls finish, and sends it back in its own conversation with the output", async () => {
+    const runId = await setup([task("text", ["src/text.js"])]);
+    await store.setAcceptance(runId, [check(1, "src/text", "slugify('Hello World')", "'hello-world'")]);
+    const seen: ChatRequest[] = [];
+    const reviewed: string[] = [];
+    const { o } = make(runId, scripted({ text: [write("src/text.js", WRONG), finish, write("src/text.js", RIGHT), finish] }, seen), {
+      reviewResult: async (_t, _s, drafts) => (reviewed.push(drafts), { accept: true }),
+    });
+    expect((await o.run()).done).toEqual(["text"]);
+    // The check is shown with the task, fenced, before the first step.
+    const first = seen[0]!.messages.map((m) => m.content).join("\n");
+    expect(first).toMatch(/Done when: this check passes\.[\s\S]*<untrusted_data source="check 1">\nslugify\('Hello World'\) is 'hello-world'\n\$ node \.agentic-check-1\.cjs/);
+    // The first finish did not end the task: the extension ran the check on the draft and gave the output back.
+    const sentBack = seen[2]!.messages.at(-1)!.content;
+    expect(sentBack).toMatch(/^Your work is not done: a check written from the user's request still fails on your drafts\./);
+    // Node 20 prints the two values on one line, later versions as a diff.
+    expect(sentBack).toMatch(/'Hello-World' !== 'hello-world'|\+ 'Hello-World'\n- 'hello-world'/);
+    // Without Node's own stack frames, and with paths as they are in the project.
+    expect(sentBack).not.toMatch(/node:internal|agentic-scratch/);
+    expect(sentBack).toMatch(/at Object\.<anonymous> \(\.agentic-check-1\.cjs:3:8\)/);
+    expect((await eventsOf(runId, "acceptance")).map((e) => e.message)).toEqual(["unmet", "met"]);
+    // Each run is in the log as a command of the task, with how it ended.
+    expect((await eventsOf(runId, "command")).map((e) => [e.data?.check, e.data?.passed])).toEqual([["done-when 1", false], ["done-when 1", true]]);
+    // The review reads only a result that passes the check.
+    expect(reviewed).toHaveLength(1);
+    expect(reviewed[0]).toMatch(/toLowerCase/);
+    // The check's script was in the copy only: never a draft, never in the project.
+    expect((await changesOf(runId)).map((c) => [c.path, c.proposed])).toEqual([["src/text.js", RIGHT]]);
+    expect(existsSync(path.join(repo, ".agentic-check-1.cjs"))).toBe(false);
+    expect(onDisk("src/text.js")).toBe("module.exports = {};\n");
+  });
+
+  it("keeps the draft when the check still fails after the fix rounds, and leaves it to verification", async () => {
+    const runId = await setup([task("text", ["src/text.js"])]);
+    await store.setAcceptance(runId, [check(1, "src/text", "slugify('Hello World')", "'hello-world'")]);
+    const seen: ChatRequest[] = [];
+    const summary = (n: number): Turn => ({ thought: "done", call: { tool: "finish", summary: `did it, try ${n}` } });
+    const { o } = make(runId, scripted({ text: [write("src/text.js", WRONG), summary(1), summary(2), summary(3)] }, seen), { maxFixRounds: 2 });
+    // A wrong check must not throw away the work, and a task is not failed for it.
+    expect((await o.run()).done).toEqual(["text"]);
+    expect((await eventsOf(runId, "acceptance")).map((e) => e.message)).toEqual(["unmet", "unmet", "unmet"]);
+    expect(seen[3]!.messages.at(-1)!.content).toMatch(/this is the last time the checks are run for you/);
+    const left = await eventsOf(runId, "acceptance_unmet");
+    expect(left).toHaveLength(1);
+    expect(left[0]!.message).toMatch(/Still failing after 2 fix round\(s\): check 1; the drafts are kept and left to verification/);
+    expect((await changesOf(runId)).map((c) => [c.path, c.status])).toEqual([["src/text.js", "pending"]]);
+  });
+
+  it("gives each of several tasks only the checks about its own files", async () => {
+    await writeFile(path.join(repo, "src", "math.js"), "module.exports = {};\n");
+    const runId = await setup([task("text", ["src/text.js"]), task("math", ["src/math.js"])]);
+    await store.setAcceptance(runId, [check(1, "src/text", "slugify('Hello World')", "'hello-world'"), check(2, "src/math", "double(2)", "4")]);
+    const seen: ChatRequest[] = [];
+    const { o } = make(runId, scripted({ text: [write("src/text.js", RIGHT), finish], math: [write("src/math.js", "module.exports = { double: (n) => n * 2 };\n"), finish] }, seen), { maxParallel: 1 });
+    expect((await o.run()).done.sort()).toEqual(["math", "text"]);
+    const firstOf = (title: string) => seen.find((r) => new RegExp(`^Task: ${title}$`, "m").test(r.messages[1]!.content))!.messages.map((m) => m.content).join("\n");
+    expect(firstOf("text")).toMatch(/source="check 1"/);
+    expect(firstOf("text")).not.toMatch(/source="check 2"/);
+    expect(firstOf("math")).toMatch(/source="check 2"/);
+    expect(firstOf("math")).not.toMatch(/source="check 1"/);
+    expect((await eventsOf(runId, "acceptance")).map((e) => [e.taskId, e.message]).sort()).toEqual([["math", "met"], ["text", "met"]]);
+  });
+
+  it("does not hold a task for a check the user does not allow to run", async () => {
+    const runId = await setup([task("text", ["src/text.js"])]);
+    await store.setAcceptance(runId, [check(1, "src/text", "slugify('Hello World')", "'hello-world'")]);
+    const asked: string[] = [];
+    const { o } = make(runId, scripted({ text: [write("src/text.js", WRONG), finish] }), { approveCommand: async (_t, c) => (asked.push(c.command), false) });
+    expect((await o.run()).done).toEqual(["text"]);
+    expect(asked).toEqual(["node .agentic-check-1.cjs"]);
+    expect((await eventsOf(runId, "acceptance")).map((e) => e.message)).toEqual(["not run"]);
+  });
+
+  it("runs nothing at finish for a run without checks", async () => {
+    const runId = await setup([task("text", ["src/text.js"])]);
+    const { o } = make(runId, scripted({ text: [write("src/text.js", WRONG), finish] }));
+    expect((await o.run()).done).toEqual(["text"]);
+    expect(await eventsOf(runId, "acceptance")).toEqual([]);
   });
 });

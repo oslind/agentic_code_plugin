@@ -81,6 +81,13 @@ export interface WorkerOptions {
    */
   /** `skip` says why the sub-agent could not act on feedback now; the result is then recorded as unreviewed, not reviewed. */
   reviewResult?: (summary: string, skip?: ReviewSkip) => Promise<ReviewVerdict>;
+  /**
+   * The run's acceptance checks that are this task's (coordinator/acceptance.ts), run by the extension on its
+   * drafts when it calls finish. Resolves what to tell it while one still fails, or undefined when they pass, none
+   * could run, or it was sent back as often as allowed. An exit condition in its own conversation: before this, a
+   * failure went through verification, a diagnosis and a new sub-agent that had seen none of the work.
+   */
+  doneWhen?: () => Promise<string | undefined>;
   /** Its drafts so far, with the files as they were before the task: shown with a send-back so it can restore lines exactly. */
   draftsNow?: () => Promise<Pick<PendingChange, "path" | "original" | "proposed">[]> | Pick<PendingChange, "path" | "original" | "proposed">[];
   /** Asks the user a question in the chat and resolves with the answer. Without it, ask_user is refused. */
@@ -628,6 +635,16 @@ export class Worker {
             content: `Before you finish: this is a test task, and you have not run the tests ${this.changed.size ? "since your last change" : "yet"}. Run them once (${how}) and say in your summary how many passed and failed, from that output. If the command is declined or cannot run, say so in your summary instead. Then finish.`,
           });
           continue;
+        }
+        // What can be run is run before anyone reads: the request's own checks decide first, and a review then
+        // reads a result that passes them.
+        if (this.opts.doneWhen && !this.opts.readOnly && !this.opts.followUp) {
+          const unmet = await this.opts.doneWhen();
+          signal?.throwIfAborted();
+          if (unmet) {
+            this.messages.push({ role: "user", content: unmet });
+            continue;
+          }
         }
         // The coordinator reads the result first. When there are too few steps left to act on its
         // feedback, it still reads it, and a "revise" goes to the user instead of passing silently.
