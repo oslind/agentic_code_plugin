@@ -97,6 +97,12 @@ export interface Scenario {
   mayChangeTests?: boolean;
   /** Press Stop this long after sub-agents start working on the first prompt, then go on with the next prompt. */
   stopAfterMs?: number;
+  /**
+   * What stopAfterMs counts from. "working" (the default): the run's first sub-agent has started. "starting": the
+   * run has begun, which since the checks written from the request (run 47) is a step of the coordinator's own
+   * before any sub-agent starts.
+   */
+  stopAt?: "working" | "starting";
   /** agentic.chat.coordinatorHistoryTokens for this scenario. Default: the extension's 12000. */
   historyTokens?: number;
   /** Trust the project's own skill files, as a user pressing "Use project skills" would. Default: not trusted. */
@@ -424,6 +430,10 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
         pressStop = setInterval(() => {
           void controller.state().then((st) => {
             if (!st.runningRunId) return;
+            // Run 47, stop-then-continue: the clock ran from the start of the run, and with the checks now written
+            // before the sub-agents start, Stop landed in that step: no sub-agent had worked, and the scenario
+            // tested another situation than it names. A sub-agent has started when the plan's first task has.
+            if (scenario.stopAt !== "starting" && !st.plans[st.runningRunId]?.started) return;
             workingSince ??= Date.now();
             if (Date.now() - workingSince < scenario.stopAfterMs!) return;
             clearInterval(pressStop);

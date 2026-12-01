@@ -115,6 +115,69 @@ describe("end-to-end harness", () => {
     expect(result.durationMs).toBeLessThan(15000);
   });
 
+  /**
+   * A model for a change request whose steps take a while: the checks are written in `checksMs`, and a sub-agent's
+   * first step never ends by itself. `order` gets the kind of each call as it starts.
+   */
+  function slowChangeModel(checksMs: number, order: string[]): ModelProvider {
+    const wait = (ms: number, signal?: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, ms);
+        signal?.addEventListener("abort", () => (clearTimeout(t), reject(new Error("aborted"))));
+      });
+    let turns = 0;
+    return {
+      model: "fake",
+      contextWindow: 16384,
+      async chat(req: ChatRequest) {
+        order.push(req.jsonSchema?.name ?? "text");
+        switch (req.jsonSchema?.name) {
+          case "coordinator_turn":
+            return turns++ === 0
+              ? { content: JSON.stringify({ reply: "I'll have a sub-agent add it.", action: "plan", request: "Add median(readings) to src/stats.js and export it.", goal: "change", complete: false }) }
+              : { content: JSON.stringify({ reply: "It was stopped. Shall I start again?", action: "none", request: "", goal: "answer", complete: true }) };
+          case "plan":
+            return { content: JSON.stringify({ tasks: [{ id: "add-median", title: "Add median", instructions: "Add median(readings) to src/stats.js and export it.", dependsOn: [], fileScope: ["src/stats.js"] }] }) };
+          case "acceptance_checks":
+            await wait(checksMs, req.signal);
+            return { content: JSON.stringify({ checks: [] }) };
+          default:
+            await wait(60000, req.signal);
+            throw new Error(`not reached: ${req.jsonSchema?.name}`);
+        }
+      },
+    };
+  }
+  const stopScenario = (stopAt?: "working" | "starting") => ({
+    ...SCENARIOS.find((s) => s.name === "stop-then-continue")!,
+    stopAfterMs: 200,
+    ...(stopAt ? { stopAt } : {}),
+    expect: async () => [],
+    endStatus: ["finished" as const, "stopped" as const, "partial" as const],
+    endsWithAnswer: false,
+  });
+
+  it("presses Stop only once a sub-agent works, however long the run's own first step takes (run 47)", async () => {
+    // The checks take 2.5 s to write, far longer than the 200 ms the scenario waits before Stop.
+    const order: string[] = [];
+    await runScenario(stopScenario(), slowChangeModel(2500, order), { stallMs: 30000, timeoutMs: 40000, maxParallel: 1, outDir: out });
+    const transcript = await fs.readFile(path.join(out, "transcript.md"), "utf8");
+    expect(transcript).not.toMatch(/Stopped before the sub-agents started/);
+    // The sub-agent's first step had been asked for before Stop came.
+    expect(order).toContain("acceptance_checks");
+    expect(order.indexOf("worker_turn")).toBeGreaterThan(order.indexOf("acceptance_checks"));
+    expect(order.filter((k) => k === "coordinator_turn")).toHaveLength(2);
+  }, 60000);
+
+  it("can press Stop before any sub-agent starts, for the scenario that is about that", async () => {
+    const order: string[] = [];
+    await runScenario(stopScenario("starting"), slowChangeModel(8000, order), { stallMs: 30000, timeoutMs: 40000, maxParallel: 1, outDir: out });
+    const transcript = await fs.readFile(path.join(out, "transcript.md"), "utf8");
+    expect(transcript).toMatch(/Stopped before the sub-agents started/);
+    expect(order).not.toContain("worker_turn");
+    expect(SCENARIOS.find((s) => s.name === "stop-before-start")).toMatchObject({ stopAt: "starting", stopAfterMs: 3000 });
+  }, 60000);
+
   it("counts a model call in flight as activity, but nothing at all as a stall", async () => {
     const p = new RecordingProvider(fakeModel());
     const before = p.lastActivity;

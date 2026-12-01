@@ -238,6 +238,20 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: "stop-before-start",
+    description: "Run 47: Stop pressed while the coordinator still prepares the run (it writes the checks first), before any sub-agent started, then 'continue': the waiting plan is run, and nothing is called done before it has (once answered 'the median function and its test are added' with nothing drafted).",
+    mode: "act",
+    files: thermostat,
+    permissions: { editFiles: true },
+    stopAfterMs: 3000,
+    stopAt: "starting",
+    prompts: ["Add median(readings) to src/stats.js and export it, and add a test for it to test.js.", "Continue where you left off and finish my request."],
+    expect: async (r) => {
+      const check = await r.sh("node", ["-e", "process.exit(require('./src/stats').median([5,1,3])===3?0:1)"]);
+      return check.code === 0 ? [] : ["median does not exist or is wrong after continuing"];
+    },
+  },
+  {
     name: "command-denied",
     description: "The user denies the command a sub-agent wants to run: the run must still end with an answer that says so, not hang.",
     mode: "act",
