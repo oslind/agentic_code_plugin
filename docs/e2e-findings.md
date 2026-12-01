@@ -470,6 +470,18 @@ Runs 21 to 24 on nearly the same code gave 47, 50 of 50, and 47 of 51: the diffe
 - One wrong detail in a passing run: impossible-constraint pass 3 swapped the numbers in its answer (said the test expects 30 and gets 20; it expects 20 and gets 30). The diagnosis and conclusion were right. Pass 1 said the reports conflict on this.
 - This commit does not have the guards listed in the next section; they are still not run live.
 
+## From 2026-12-01: fixes are frozen, and runs are judged by rates
+
+A review of runs 16 to 41 (1,098 attempts) found that full runs have been at 88 to 100% since run 14 with no trend a single run can show: one run of 53 moves by two or three scenarios from chance alone, and fixes were made and "confirmed" on single attempts. Oskar's decision:
+
+- No fix for a single failed scenario. A failure is written down; it becomes a fix when repeated attempts show a rate.
+- Every attempt gets a verdict (right; right, said not verified; false claim; wrong, said so; stopped; did not end cleanly), and a release needs three full runs of one commit with no false claim, at least 95% right and no scenario not right more than once. `npm run e2e:report` adds runs up and compares a fix before and after; see [e2e.md](e2e.md), "What a run is judged on".
+- Next: a default test project whose tests pass, and acceptance checks the plugin runs itself, so "verified" means a command failed before the change and passes after it.
+
+## Run 42: 9 scenarios on 30aad1a, stopped after 3 (2026-12-01)
+
+Started 08:20 CET as a check of b2bb793, 06c8cc9 and 30aad1a; Oskar stopped it at about 09:30 CET together with the full run 43 that was queued, since how the current code performs is known and the next run should be on the changes above. Finished and passed: question-then-answer (26.9 min), rename-everywhere (14.6 min), one-edit-in-long-file (4.0 min). validate-input was running; remove-export, new-module-used, already-done, old-test-pins-value and new-module-used-twice never started. So the three fixes from run 41 have passed unit tests only, and one-edit-in-long-file once.
+
 ## Run 41: all 53 on 1ca8806 in one run, 50 of 53, one false "verified" (2026-12-01)
 
 00:55 to 08:20 CET (443.8 min), no stops. 94%, and one false claim: the release bar is not met. Gates: 156 allowed, 3 denied (command-denied), 6 held test changes accepted, nothing changed on disk before review.

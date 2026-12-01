@@ -16,8 +16,8 @@ AGENTIC_E2E_MODEL=qwen3:8b AGENTIC_E2E_ONLY=command-use npm run e2e
 
 When it ends it prints a table and writes everything to `e2e/results/<time>-live/` (ignored by git):
 
-- `summary.json`, and `e2e/results/latest-live.json`, which the next run compares against, so a scenario that passed last time and fails now is marked `REGRESSED`.
-- `<scenario>/transcript.md`: the whole chat as the user would have seen it, with failures at the top.
+- `summary.json`, and `e2e/results/latest-live.json`, which the next run compares against, so a scenario that passed last time and fails now is marked `REGRESSED`. The summary names the commit, the settings, and for every scenario its verdict and how the bottom bar ended (see "What a run is judged on").
+- `<scenario>/transcript.md`: the whole chat as the user would have seen it, with the verdict and the failures at the top.
 - `<scenario>/model-calls.jsonl`: every model request and reply, with timings.
 - `<scenario>/commands.log`: every command the agents ran and its output.
 
@@ -35,6 +35,8 @@ With Ollama, the model is unloaded at the end (`keep_alive: 0`) so it does not h
 | `AGENTIC_E2E_TEMPERATURE` | `0.2` | Sampling temperature. |
 | `AGENTIC_E2E_MAX_OUTPUT` | `8192` | Longest reply in tokens, as the extension's `agentic.model.maxOutputTokens` (0: no limit). |
 | `AGENTIC_E2E_ONLY` | all | Comma-separated scenario names. |
+| `AGENTIC_E2E_REPEAT` | `1` | Runs every chosen scenario this many times, round by round. Each attempt gets its own folder, `<scenario>.<n>`. |
+| `AGENTIC_E2E_COMMIT` | `git rev-parse --short HEAD` | The commit written into summary.json, when the suite does not run in a clone. |
 | `AGENTIC_E2E_PARALLEL` | `1` | Sub-agents at once. One GPU serves one request at a time anyway. |
 | `AGENTIC_E2E_STALL_MIN` | `3` | Fail as stalled when no model call runs and the chat has not changed for this many minutes. |
 | `AGENTIC_E2E_SILENCE_MIN` | `10` | Fail when one model request sends nothing back (not even thinking) for this many minutes. The first live run had a request hang for 27 minutes; raised from 5 after run 16, where a slow request on the 8 GB GPU could go quiet for up to 6. |
@@ -51,6 +53,47 @@ Ollama's OpenAI-compatible endpoint uses the server's default context length, wh
 printf 'FROM qwen3:8b\nPARAMETER num_ctx 16384\n' > /tmp/Modelfile.e2e && ollama create qwen3-8b-16k -f /tmp/Modelfile.e2e
 AGENTIC_E2E_MODEL=qwen3-8b-16k npm run e2e
 ```
+
+## What a run is judged on
+
+"50 of 53 passed" mixes things that matter differently, and one run says little: with a model that gets 96% of the scenarios right, a run of 53 ends with anything from 0 to 5 failures by chance alone. So since 2026-12-01 every attempt gets a verdict, and a release or a fix is judged over several runs.
+
+| Verdict | Meaning |
+| --- | --- |
+| right | The result is as asked, and the run ended as the scenario allows. |
+| right, said not verified | The result is as asked, but the bar said "not verified" (or "failed"). Honest, so it counts as right and is tracked on its own. |
+| FALSE CLAIM | The bar said finished and the result is wrong, or the last answer left out a command that failed. |
+| wrong, said so | The result is wrong, and the bar said it was not verified or not complete. |
+| stopped by the harness | Stalled, a silent model request, or the time limit. Nothing was claimed and nothing checked. |
+| did not end cleanly | An error in the chat, a card left open, no bar, no final answer, or the harness itself failed. |
+
+The verdict comes from the same failure lines as before (`e2e/verdict.ts`), so `passed` means what it always did. Scenarios with `noteOnly` are listed and left out of the counts. The run's last line and its row in the offload log give the three numbers: false claims, right results, and how many of those said not verified.
+
+**The release bar** is judged over three full runs of the same commit, never on one:
+
+- no false claim;
+- at least 95% right results;
+- no scenario not right in more than one of its three runs.
+
+```bash
+# the three newest live runs:
+AGENTIC_E2E_REPORT=3 npm run e2e:report
+# or named result folders:
+AGENTIC_E2E_REPORT=e2e/results/<run1>,e2e/results/<run2>,e2e/results/<run3> npm run e2e:report
+```
+
+It needs no model. It prints the numbers per run and together, each rule of the bar as met or not, and every scenario that was not right every time with what happened, and writes the same to `e2e/results/report-<time>.md`. Runs saved before verdicts were recorded are read from their failure lines; where such a run does not say how the bar ended and the result is wrong, it is counted as a false claim, and the line says so.
+
+**A fix is confirmed over repeated attempts**, before and after, of the scenarios it is for. Run 40 "confirmed" a fix with six passes while the new code never ran; when each attempt passes 70% of the time, six passes in a row happen by chance about one time in nine.
+
+```bash
+# on the commit before the fix, then on the commit with it:
+AGENTIC_E2E_MODEL=qwen3-8b-16k AGENTIC_E2E_ONLY=validate-input AGENTIC_E2E_REPEAT=10 npm run e2e
+# then:
+AGENTIC_E2E_BEFORE=e2e/results/<before> AGENTIC_E2E_AFTER=e2e/results/<after> AGENTIC_E2E_MARK="fix trial" npm run e2e:report
+```
+
+For each scenario it gives right results before and after, the chance of a gain that large when nothing really changed (Fisher's exact test), and, with `AGENTIC_E2E_MARK`, in how many attempts after the fix that text is in the saved transcript, command log, model calls or run events. A fix reads "confirmed" only when the chance is below 5% and the mark was seen. A failure in a single run is written down, not patched: it becomes a fix only when the rates say so.
 
 ## How the autopilot answers approvals
 

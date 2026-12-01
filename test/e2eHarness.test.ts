@@ -52,9 +52,11 @@ describe("end-to-end harness", () => {
     const result = await runScenario(research, fakeModel(), { stallMs: 10000, timeoutMs: 20000, maxParallel: 1, outDir: out });
     expect(result.failures).toEqual([]);
     expect(result.done?.status).toBe("finished");
+    expect(result.verdict).toEqual({ kind: "right", why: "" });
     expect(result.calls.map((c) => c.request.schema)).toContain("worker_turn");
     const transcript = await fs.readFile(path.join(out, "transcript.md"), "utf8");
     expect(transcript).toMatch(/^# research-answer: passed/);
+    expect(transcript).toMatch(/^Verdict: right\. The bar: finished, "Finished/m);
     expect(transcript).toMatch(/src\/thermostat\.js/);
   });
 
@@ -69,6 +71,9 @@ describe("end-to-end harness", () => {
     const result = await runScenario(research, wrong, { stallMs: 10000, timeoutMs: 20000, maxParallel: 1 });
     expect(result.passed).toBe(false);
     expect(result.failures.join("\n")).toMatch(/does not mention src\/thermostat\.js/);
+    // The bar said finished and the answer is wrong: that is the count a release must keep at zero.
+    expect(result.verdict.kind).toBe("false_claim");
+    expect(result.verdict.why).toMatch(/^the bar said "Finished[^"]*", but .*does not mention src\/thermostat\.js/);
   });
 
   it("replays a recorded run without a model", async () => {
@@ -95,6 +100,7 @@ describe("end-to-end harness", () => {
     const result = await runScenario(research, hung, { stallMs: 60000, timeoutMs: 1500, maxParallel: 1 });
     expect(Date.now() - started).toBeLessThan(15000);
     expect(result.failures[0]).toMatch(/^timed out after \d+ s\. Last entry before it was stopped: user/);
+    expect(result.verdict).toEqual({ kind: "stopped", why: expect.stringMatching(/^timed out after \d+ s$/) });
   });
 
   it("stops a scenario whose model request goes silent, long before the scenario timeout", async () => {

@@ -4,12 +4,15 @@
  * back saved recordings without a model. Skipped otherwise, so CI and
  * `npm test` never need a model server.
  */
+import { execFile } from "child_process";
 import { promises as fs } from "fs";
 import * as path from "path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runScenario, ScenarioResult } from "./harness";
 import { isOllama, liveConfigFromEnv, liveProvider, loadRecording, ollamaContextLength, ReplayProvider, saveRecording, unloadOllama } from "./providers";
 import { SCENARIOS } from "./scenarios";
+import { RunSummary } from "./report";
+import { tally, tallyLine, VERDICT_LABEL } from "./verdict";
 
 const env = process.env;
 const live = liveConfigFromEnv(env);
@@ -23,22 +26,26 @@ const minutes = (name: string, fallback: number) => (Number(env[name]) || fallba
 const stallMs = minutes("AGENTIC_E2E_STALL_MIN", 3);
 const silenceMs = minutes("AGENTIC_E2E_SILENCE_MIN", 10);
 const timeoutMs = minutes("AGENTIC_E2E_TIMEOUT_MIN", replay ? 2 : 60);
+/** AGENTIC_E2E_REPEAT: every chosen scenario this many times, round by round. One attempt says little; see docs/e2e.md. */
+const repeat = replay ? 1 : Math.max(1, Math.floor(Number(env.AGENTIC_E2E_REPEAT)) || 1);
+const maxParallel = Number(env.AGENTIC_E2E_PARALLEL) || 1;
 
 const E2E_DIR = __dirname;
 const RECORDINGS = path.join(E2E_DIR, "recordings");
 const RESULTS = path.join(E2E_DIR, "results");
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const runDir = path.join(RESULTS, `${stamp}-${replay ? "replay" : "live"}`);
-const results: ScenarioResult[] = [];
+const results: (ScenarioResult & { repeat?: number; noteOnly?: boolean })[] = [];
 const log = (message: string) => {
   if (env.AGENTIC_E2E_QUIET !== "1") console.log(`[e2e] ${message}`);
 };
 
-interface Summary {
-  time: string;
-  mode: "live" | "replay";
-  model: string;
-  scenarios: { name: string; passed: boolean; minutes: number; modelCalls: number; failures: string[]; notes?: string[]; gates?: string[] }[];
+type Summary = RunSummary;
+
+/** The commit the suite runs on, so a report can tell that several runs tested the same code. Unknown outside a clone. */
+function commitOf(): Promise<string | undefined> {
+  if (env.AGENTIC_E2E_COMMIT?.trim()) return Promise.resolve(env.AGENTIC_E2E_COMMIT.trim());
+  return new Promise((resolve) => execFile("git", ["rev-parse", "--short", "HEAD"], { cwd: E2E_DIR, timeout: 5000 }, (err, out) => resolve(err ? undefined : out.trim() || undefined)));
 }
 
 /** One line per run in docs/local-llm/offload-log.md, as Oskar logs every local model job. */
@@ -49,7 +56,9 @@ async function appendOffloadLog(summary: Summary, unload: string): Promise<void>
   const counted = summary.scenarios.length - noted;
   const passed = summary.scenarios.filter((s) => s.passed).length - noted;
   const total = summary.scenarios.reduce((n, s) => n + s.minutes, 0);
-  const line = `| ${summary.time.slice(0, 16).replace("T", " ")} | ${summary.model} | e2e: ${summary.scenarios.map((s) => s.name).join(", ")} | ${passed}/${counted} passed${noted ? `, ${noted} noted` : ""}, ${total.toFixed(1)} min, ${unload} |\n`;
+  const names = [...new Set(summary.scenarios.map((s) => s.name))];
+  const verdicts = summary.scenarios.filter((s) => !s.noteOnly && s.verdict).map((s) => s.verdict!);
+  const line = `| ${summary.time.slice(0, 16).replace("T", " ")} | ${summary.model} | e2e${summary.commit ? ` on ${summary.commit}` : ""}: ${names.join(", ")}${(summary.repeat ?? 1) > 1 ? `, ${summary.repeat} times each` : ""} | ${passed}/${counted} passed${noted ? `, ${noted} noted` : ""}; ${tallyLine(tally(verdicts))}; ${total.toFixed(1)} min, ${unload} |\n`;
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.appendFile(file, line);
 }
@@ -69,7 +78,22 @@ describe.skipIf(!live && !replay)(`end-to-end with ${live ? live.model : "record
       time: new Date().toISOString(),
       mode: replay ? "replay" : "live",
       model: live?.model ?? "replay",
-      scenarios: results.map((r) => ({ name: r.name, passed: r.passed, minutes: Math.round(r.durationMs / 6000) / 10, modelCalls: r.modelCalls, failures: r.failures, notes: r.notes, gates: r.gates })),
+      commit: await commitOf(),
+      ...(repeat > 1 ? { repeat } : {}),
+      settings: { parallel: maxParallel, timeoutMin: timeoutMs / 60000, ...(live ? { context: live.contextWindow } : {}) },
+      scenarios: results.map((r) => ({
+        name: r.name,
+        ...(r.repeat ? { repeat: r.repeat } : {}),
+        passed: r.passed,
+        verdict: r.verdict,
+        ...(r.done ? { bar: { status: r.done.status, text: r.done.text } } : {}),
+        ...(r.noteOnly ? { noteOnly: true } : {}),
+        minutes: Math.round(r.durationMs / 6000) / 10,
+        modelCalls: r.modelCalls,
+        failures: r.failures,
+        notes: r.notes,
+        gates: r.gates,
+      })),
     };
     // Compared with the previous run of the same kind, so a regression stands out.
     const latestFile = path.join(RESULTS, `latest-${summary.mode}.json`);
@@ -80,12 +104,15 @@ describe.skipIf(!live && !replay)(`end-to-end with ${live ? live.model : "record
     const lines = summary.scenarios.map((s) => {
       const before = previous?.scenarios.find((p) => p.name === s.name);
       const change = !before ? "" : before.passed && !s.passed ? "  REGRESSED" : !before.passed && s.passed ? "  fixed" : "";
-      return `${!s.passed ? "FAIL" : s.notes?.length ? "NOTE" : "PASS"}  ${s.name.padEnd(20)} ${String(s.minutes).padStart(5)} min  ${String(s.modelCalls).padStart(4)} calls  ${String(s.gates?.length ?? 0).padStart(2)} gates (${s.gates?.filter((g) => / -> (denied|rejected)/.test(g)).length ?? 0} refused)${change}`;
+      const name = s.repeat ? `${s.name} #${s.repeat}` : s.name;
+      return `${!s.passed ? "FAIL" : s.notes?.length ? "NOTE" : "PASS"}  ${name.padEnd(24)} ${String(s.minutes).padStart(5)} min  ${String(s.modelCalls).padStart(4)} calls  ${String(s.gates?.length ?? 0).padStart(2)} gates (${s.gates?.filter((g) => / -> (denied|rejected)/.test(g)).length ?? 0} refused)  ${s.verdict ? VERDICT_LABEL[s.verdict.kind] : ""}${change}`;
     });
+    // The numbers a release is judged on. One run says little about them: `npm run e2e:report` adds runs up.
+    const counts = tallyLine(tally(summary.scenarios.filter((s) => !s.noteOnly && s.verdict).map((s) => s.verdict!)));
     await fs.mkdir(runDir, { recursive: true });
     await fs.writeFile(path.join(runDir, "summary.json"), JSON.stringify(summary, null, 2) + "\n");
     await fs.writeFile(latestFile, JSON.stringify(summary, null, 2) + "\n");
-    console.log(`\n[e2e] ${summary.mode} run with ${summary.model}\n${lines.join("\n")}\n[e2e] transcripts: ${runDir}\n`);
+    console.log(`\n[e2e] ${summary.mode} run with ${summary.model}${summary.commit ? ` on ${summary.commit}` : ""}\n${lines.join("\n")}\n[e2e] ${counts}\n[e2e] transcripts: ${runDir}\n`);
     if (live) {
       const unload = env.AGENTIC_E2E_KEEP_LOADED === "1" ? "model left loaded" : [await unloadOllama(live.baseUrl, live.model), ...(env.AGENTIC_E2E_VERIFIER?.trim() ? [await unloadOllama(live.baseUrl, env.AGENTIC_E2E_VERIFIER.trim())] : [])].join(", ");
       log(unload);
@@ -93,9 +120,11 @@ describe.skipIf(!live && !replay)(`end-to-end with ${live ? live.model : "record
     }
   });
 
-  for (const scenario of scenarios) {
-    it(scenario.name, { timeout: timeoutMs + 120000 }, async () => {
-      const outDir = path.join(runDir, scenario.name);
+  // Round by round, so a run that is cut short still has the same number of attempts of every scenario.
+  const attempts = Array.from({ length: repeat }, (_, i) => scenarios.map((scenario) => ({ scenario, n: repeat > 1 ? i + 1 : undefined }))).flat();
+  for (const { scenario, n } of attempts) {
+    it(n ? `${scenario.name} #${n}` : scenario.name, { timeout: timeoutMs + 120000 }, async () => {
+      const outDir = path.join(runDir, n ? `${scenario.name}.${n}` : scenario.name);
       const recordingFile = path.join(RECORDINGS, `${scenario.name}.jsonl`);
       let provider;
       if (live) {
@@ -111,14 +140,14 @@ describe.skipIf(!live && !replay)(`end-to-end with ${live ? live.model : "record
       // AGENTIC_E2E_VERIFIER: a second model on the same server gives the verdicts, like agentic.verification.model.
       const verifierName = live ? env.AGENTIC_E2E_VERIFIER?.trim() : undefined;
       const verifier = live && verifierName ? liveProvider({ ...live, model: verifierName }, log) : undefined;
-      const result = await runScenario(scenario, provider, { stallMs, silenceMs, timeoutMs, maxParallel: Number(env.AGENTIC_E2E_PARALLEL) || 1, outDir, verifier, log: (m) => log(`${scenario.name}: ${m}`) });
-      results.push(result);
+      const result = await runScenario(scenario, provider, { stallMs, silenceMs, timeoutMs, maxParallel, outDir, verifier, log: (m) => log(`${scenario.name}: ${m}`) });
+      results.push({ ...result, ...(n ? { repeat: n } : {}), ...(scenario.noteOnly ? { noteOnly: true } : {}) });
       await saveRecording(path.join(outDir, "model-calls.jsonl"), result.calls);
       if (provider instanceof ReplayProvider && provider.drift.length) log(`${scenario.name}: ${provider.drift.length} prompt(s) changed since the recording (replies still played in order)`);
       // A passing live run can become the recording that replays use.
       if (live && result.passed && env.AGENTIC_E2E_RECORD === "1") await saveRecording(recordingFile, result.calls);
       if (result.notes.length) log(`${scenario.name}: noted, not counted as a failure: ${result.notes.join("; ").slice(0, 500)}`);
-      log(`${scenario.name}: ${result.passed ? "passed" : "FAILED"} in ${Math.round(result.durationMs / 1000)} s, ${result.modelCalls} model calls`);
+      log(`${scenario.name}: ${result.passed ? "passed" : "FAILED"} (${VERDICT_LABEL[result.verdict.kind]}) in ${Math.round(result.durationMs / 1000)} s, ${result.modelCalls} model calls`);
       expect(result.failures, `${scenario.name} failed; transcript in ${outDir}`).toEqual([]);
     });
   }

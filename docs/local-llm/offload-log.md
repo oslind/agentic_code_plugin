@@ -101,3 +101,4 @@ Every run of the end-to-end suite against a local model adds a line here (writte
 | 2026-11-30 19:02 | qwen3-8b-16k | e2e: all 53, on 60bebd4, one run with no breaks | 51/53 passed, 665.7 min, unloaded qwen3-8b-16k |
 | 2026-11-30 23:54 | qwen3-8b-16k | e2e: question-then-answer, rename-everywhere, validate-input, new-module-used, old-test-pins-value, new-module-used-twice, on 1ca8806 | 6/6 passed, 114.6 min, unloaded qwen3-8b-16k |
 | 2026-12-01 07:19 | qwen3-8b-16k | e2e: all 53, on 1ca8806, one run with no breaks | 50/53 passed, 443.8 min, unloaded qwen3-8b-16k |
+| 2026-12-01 08:30 | qwen3-8b-16k | e2e: question-then-answer, rename-everywhere, one-edit-in-long-file (3 of 9 planned), on 30aad1a | 3/3 passed, stopped by Oskar after about 70 min, the full run after it cancelled, unloaded qwen3-8b-16k |

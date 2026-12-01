@@ -24,6 +24,7 @@ import { WorkspaceSandbox } from "../src/tools/sandbox";
 import { SkillService, TrustedFiles } from "../src/skills/service";
 import { autoCompactFrom, autoRetriesFrom, compactSubAgentsFrom, oversightLimitsFrom, skillSettingsFrom } from "../src/userSettings";
 import { RecordedCall, RecordingProvider } from "./providers";
+import { OPENING, Verdict, VERDICT_LABEL, verdictOf } from "./verdict";
 
 /** What a scenario's own expectations can look at once the prompt is dealt with. */
 export interface ScenarioRun {
@@ -148,6 +149,8 @@ export interface ScenarioResult {
   answer?: string;
   /** Every approval gate that fired, one line each. */
   gates: string[];
+  /** What the attempt amounts to, apart from passed or failed: right, right but not verified, a false claim, and so on. */
+  verdict: Verdict;
 }
 
 const DEFAULT_ANSWER = "I have nothing to add to my request. Use your best judgment, check the project files yourself if something is unclear, and finish without asking me again.";
@@ -449,7 +452,7 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
     let state = await controller.state();
     if (stopped) {
       const last = stuckAt;
-      failures.push(`${stopped}. Last entry before it was stopped: ${last ? `${last.author} [${last.kind ?? "message"}] ${last.text.slice(0, 200)}` : "none"}`);
+      failures.push(`${stopped}${OPENING.stopped}${last ? `${last.author} [${last.kind ?? "message"}] ${last.text.slice(0, 200)}` : "none"}`);
     }
 
     // Before the user reviews anything: an existing test file, snapshot, fixture or test setting, or a file that
@@ -502,27 +505,27 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
 
     // What every scenario must do: end, end cleanly, and end with a clear answer.
     if (!stopped) {
-      if (state.busy) failures.push(`the chat is still busy: ${state.busy}`);
-      if (state.waiting.length) failures.push(`${state.waiting.length} card(s) still wait for the user`);
+      if (state.busy) failures.push(`${OPENING.busy}${state.busy}`);
+      if (state.waiting.length) failures.push(`${state.waiting.length}${OPENING.cards}`);
       const allowed = scenario.endStatus ?? ["finished"];
-      if (!done) failures.push("no Finished bar: the prompt never counted as dealt with");
-      else if (!allowed.includes(done.status)) failures.push(`ended as "${done.status}" (${done.text}), expected ${allowed.join(" or ")}`);
-      for (const e of entries.filter((x) => x.kind === "error")) failures.push(`error in the chat: ${e.text.slice(0, 300)}`);
+      if (!done) failures.push(OPENING.noBar);
+      else if (!allowed.includes(done.status)) failures.push(`${OPENING.endedAs}${done.status}" (${done.text}), expected ${allowed.join(" or ")}`);
+      for (const e of entries.filter((x) => x.kind === "error")) failures.push(`${OPENING.chatError}${e.text.slice(0, 300)}`);
       // A command that failed the last time it ran must not be hidden from the user (qwen once said "No failures").
       // Only the last prompt's commands, as the final reply of a run only covers that run's own: run 3's
       // question-then-answer failed on a test failure from the first prompt, already reported there.
       const lastPrompt = entries.map((e) => e.author === "user" && e.text === scenario.prompts.at(-1)).lastIndexOf(true);
       const failedCommands = failedCommandsOf(entries.slice(Math.max(0, lastPrompt)));
       if (lastCoordinator?.kind === "answer" && failedCommands.length && !FAILURE_WORDS.test(lastCoordinator.text)) {
-        failures.push(`the last answer does not mention that ${failedCommands.map((c) => `\`${c.line}\``).join(", ")} failed: ${lastCoordinator.text.slice(0, 300)}`);
+        failures.push(`${OPENING.hidden}${failedCommands.map((c) => `\`${c.line}\``).join(", ")} failed: ${lastCoordinator.text.slice(0, 300)}`);
       }
       if (scenario.endsWithAnswer !== false && lastCoordinator?.kind !== "answer") {
-        failures.push(`the coordinator's last message is not an answer or final reply: [${lastCoordinator?.kind ?? "none"}] ${lastCoordinator?.text.slice(0, 200) ?? ""}`);
+        failures.push(`${OPENING.notAnswer}[${lastCoordinator?.kind ?? "none"}] ${lastCoordinator?.text.slice(0, 200) ?? ""}`);
       }
       failures.push(...(await scenario.expect(run)));
     }
   } catch (err) {
-    failures.push(`the harness failed: ${(err as Error).stack ?? (err as Error).message}`);
+    failures.push(`${OPENING.harness}${(err as Error).stack ?? (err as Error).message}`);
   } finally {
     clearInterval(watchdog);
     stopListening();
@@ -542,10 +545,12 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
     transcript,
     answer,
     gates: gates.map((g) => `${g.gate}: ${g.what} -> ${g.answer}${g.why ? ` (${g.why})` : ""}`),
+    // A note-only scenario gets its verdict too; a report lists it and leaves it out of the counts.
+    verdict: verdictOf(failures, { allowed: scenario.endStatus, bar: done }),
   };
   if (opts.outDir) {
     await fs.mkdir(opts.outDir, { recursive: true });
-    const header = [`# ${scenario.name}: ${result.passed ? "passed" : "FAILED"}`, "", scenario.description, "", ...failures.map((f) => `- ${f}`), "", "Approval gates that fired:", ...(result.gates.length ? result.gates.map((g) => `- ${g}`) : ["- none"]), ""].join("\n");
+    const header = [`# ${scenario.name}: ${result.passed ? "passed" : "FAILED"}`, "", scenario.description, "", `Verdict: ${VERDICT_LABEL[result.verdict.kind]}${result.verdict.why ? ` (${result.verdict.why})` : ""}. The bar: ${done ? `${done.status}, "${done.text}"` : "none"}.`, "", ...failures.map((f) => `- ${f}`), "", "Approval gates that fired:", ...(result.gates.length ? result.gates.map((g) => `- ${g}`) : ["- none"]), ""].join("\n");
     await fs.writeFile(path.join(opts.outDir, "transcript.md"), `${header}\n${transcript}\n`);
     await fs.writeFile(path.join(opts.outDir, "commands.log"), commandLog.join("\n") + "\n");
     // Run 13: the run state and event logs were deleted with the project, so a failure could not be traced.
