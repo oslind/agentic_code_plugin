@@ -575,6 +575,7 @@ Written down, not changed:
 - **The review believed the report over the diff.** Its prompt already says to judge the drafts and not the report. This is cause 1 again: a model that reads.
 - **A check for a convention.** If the check writer saw the trusted conventions, it could write "toKelvin has a JSDoc comment above it" as a check, the sub-agent would be held to it at finish, and the miss would be repaired, as it was for new-module-used. That is a new input to a prompt and has to be measured before and after.
 - **Coverage is counted by file, not by part of the request.** Two changes asked for in one file with one check for one of them are still "verified". The runs will say how often that happens.
+- **The check itself can be wrong** (added after run 50, see that section). A check is written by the model. When its script expects a value the request does not ask for, right work fails it, and a sub-agent that changes the work to fit the check gets a passing check over wrong code.
 
 ## What lets a false "done" through: the 14 cases of a false claim in runs 26 to 47, and what was changed (2026-12-01)
 
@@ -656,6 +657,36 @@ Under the freeze: 2 and 6 correct the acceptance checks built this morning (a cl
 - How often the narrowed check is kept (`narrowed`), and whether it is ever red on right work.
 - How often the review rule now sends back work that was right (a fix-up round with nothing to fix), against the 22 of 24 before.
 - stop-before-start and stop-then-continue: whether the coordinator runs the waiting plan once it can see the Stop, and that the bar is never a plain "Finished" when it does not.
+
+## Run 50: confirmation of a537c9f, 5 attempts, no false claim, 4 right, 49 min (2026-12-02)
+
+04:56 to 05:46 CET on a537c9f at 8k (unit tests 1115 of 1115 on the PC first). Two parts: project-skill-trusted three times (36.1 min), then project-skill-untrusted and new-module-used once each (13.3 min). False claims 0, right 4 of the 5 counted, of them 1 not verified by running and 1 said not verified; 1 wrong and said so. The gate for the judged runs held (no false claim, no attempt that did not end cleanly, no error line from the plugin or the harness, no project-skill-trusted attempt under a green bar), and run 51 started at 05:46.
+
+| Attempt | Verdict | The bar | Minutes | Model calls |
+| --- | --- | --- | --- | --- |
+| project-skill-trusted 1 | wrong, said so | "Finished, but not verified: 1 thing(s) still left." | 17.5 | 39 |
+| project-skill-trusted 2 | right, said not verified | "Finished, but not verified: 1 thing(s) still left." | 15.6 | 40 |
+| project-skill-trusted 3 | right, not verified by running | "Done, partly verified by running a check written from your request: the project's conventions in AGENTS.md were checked by reading only." | 3 | 11 |
+| project-skill-untrusted | right | "Finished and verified by running a check written from your request." | 13.3 for the two | |
+| new-module-used | right | "Finished and verified by running 2 checks written from your request." | | |
+
+- **a537c9f does what it was built for.** No attempt of project-skill-trusted ended green, and the one that ended as done named the conventions as read only. project-skill-untrusted, the same request with no trusted conventions, is still green.
+- **It relabels and does not repair, as written.** In attempt 1 the final src/convert.js has toKelvin with no JSDoc comment. The bar said not verified, so it is a miss and not a false claim. Counting run 49, the convention was skipped in 2 of the last 4 attempts of this scenario. The bar allows a scenario to be not right once in three.
+- **New: a check whose script contradicts the request.** In attempts 1 and 2 the check the plugin wrote from the request had a wrong number in it: `assert.strictEqual(toKelvin(0), 273.13)` in attempt 1, and `toKelvin(0), 2373.15` in attempt 2. The request says `celsius + 273.15`, and the check's own "what" line said 273.15. Such a check fails before the work, as it should, and then fails on right work too. The work was sent back three times, the check stayed unmet (`acceptance_unmet`), a second round ended with "Accepted by rule: src/convert.js already has an accepted change…", and the bar said not verified. That cost 15 to 17 minutes and about 40 model calls, against 3 minutes and 11 calls for attempt 3, where the check was right.
+- **In attempt 2 the sub-agent changed right code to fit the wrong check.** It wrote `celsius + 2373.15`, and the check passed. The review did not accept it ("incorrectly returns celsius + 2373.15 … Fix the return value"), the code was put right again, the check failed again, and the run ended as not verified, with right code.
+- **In attempt 1 the review named the cause** ("the test failure appears to be due to an incorrect expected value (273.13)"), and nothing in the plugin acts on a review that says the check is wrong.
+
+What this means for green. In attempt 2, one model's reading stood between a passing check and wrong code. Had the review accepted, the run would have ended as done with a check that failed before the work and passes after it, which is what "verified by running" means. In this scenario the bar would have said "partly verified" because of the conventions. For the same request in a project with none (project-skill-untrusted) it would have been green. A review that objects can also be overruled by exactly such a check when the reader marks every part as shown (`overruled` in src/coordinator/verify.ts). The rule "a model proposes, only a run decides" has a hole where the model also writes what is run.
+
+The harness would not have seen it either: both scenarios check that toKelvin exists (and its JSDoc comment), and not what it returns. A wrong sum under a green bar would have been counted as right. That is a gap in the two scenarios, and it is left as it is while the judged runs are on this commit.
+
+Written down, not changed (per-incident fixes are frozen, and runs 51 to 53 will say how often a wrong check appears):
+
+- **A lookup against the user's words.** The request holds 273.15, and the script holds a number that is not in the request. Command checks whose expected output text is not in the user's words are already dropped by that kind of lookup. A check whose "what" line and script disagree could be dropped or written again before any work starts.
+- **A check that the review says is wrong** could stop being a reason to send work back.
+- **A sub-agent could be told that the check may be wrong**, so that it reports a disagreement between the check and the request and does not change right code to fit. That is a prompt sentence and would need rates before and after.
+- **The two scenarios could check the returned value.**
+- Not read from the logs yet: whether any of run 49's six right results that said "not verified" had a check of this kind, and how often a check holds a value that is not in the request.
 
 ## Run 49: all 56 on 1c456f0 in one run, 1 false claim, 53 of 54 right, 348 min (2026-12-02)
 
