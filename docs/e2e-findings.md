@@ -657,6 +657,32 @@ Under the freeze: 2 and 6 correct the acceptance checks built this morning (a cl
 - How often the review rule now sends back work that was right (a fix-up round with nothing to fix), against the 22 of 24 before.
 - stop-before-start and stop-then-continue: whether the coordinator runs the waiting plan once it can see the Stop, and that the bar is never a plain "Finished" when it does not.
 
+## Run 49: all 56 on 1c456f0 in one run, 1 false claim, 53 of 54 right, 348 min (2026-12-02)
+
+23:07 on 2026-12-01 to 04:55 CET, 347.8 min. Meant as the first of the three judged runs. Its sixth scenario was a false claim (project-skill-trusted, taken apart under "The first counter-example" above), so it was left to finish as a screening run for the fix, a537c9f, which behaves differently only where a project has trusted conventions.
+
+False claims 1, right 53 of the 54 counted (98.1%), of them 22 not verified by running and 6 said not verified. No attempt was stopped by the harness and none ended uncleanly. In the old pass count that is 49 of 56, because the six honest "not verified" endings and the false claim all count as failed there.
+
+How the 56 bars ended:
+
+| Ending | Attempts | Wrong |
+| --- | --- | --- |
+| Green: "Finished and verified by running" | 12 | 1 (project-skill-trusted) |
+| "Done, partly verified by running" | 6 | 0 |
+| "Done, not verified by running" (read) | 17 | 0 |
+| "Finished, but not verified" or "the answer is not verified" | 7 | 0 |
+| Plain "Finished" (answers, refusals, nothing to change) | 14 | 0 |
+
+- **One wrong result in 56, and it was under a green bar.** That is the one place a wrong result must not be, and a537c9f takes the green away from it. The other 11 green results were right.
+- **About one change in three ends green.** Of the 42 attempts that were not plain answers, 12 were green, 23 were "done, not verified by running" (6 of them partly verified), and 7 said not verified. All 30 that were not green were right.
+- **The honest "not verified" endings were all right too**: stop-before-start, esm-project, only-this-file and new-module-esm ("1 or 2 thing(s) still left"), and the answers of research-not-change and research-sed ("1 thing(s) still open"). The reader, or the answer's own check, held back work that was right. only-this-file took 44 minutes and 97 model calls on the way.
+- **new-module-used was right again**, this time partly verified (src/index.js had no check).
+- **It is slower.** 347.8 minutes for 56 scenarios against 265.0 for 55 in run 47, about 1.3 times as long: work is carried out after a Stop, drafts a check or a review does not accept are sent back, and stop-before-start, only-this-file and new-module-esm each ran for 19 to 44 minutes.
+
+What the six "partly verified" results had no check for: verify-fix (a part whose check could not be used), dependent-changes (src/thermostat.js), question-then-answer (test.js), new-module-used (src/index.js), rename-then-run-tests (src/index.js and test.js), fix-old-failing-test (src/stats.js). The three with "your project's checks pass, and the request itself was checked by reading only" were fix-and-add-test, python-project and old-test-pins-value.
+
+Written down, not changed: the reader holding back right work six times in one run is the old pattern from the other side (in runs 30 to 47 it let wrong work through), and it is now the largest group of attempts that do not end as done. A test file that a request asks for is often the file with no check (test.js three times).
+
 ## Run 48: confirmation of 68d4ce3 and 1c456f0, 13 attempts, 13 right, no false claim, 195 min (2026-12-01)
 
 19:50 to 23:06 CET on 1c456f0 at 8k. Three parts: the two Stop scenarios and new-module-used three times each (170.0 min), fix-and-add-test twice (15.6 min), readme-section and research-call-chain once each (9.5 min). False claims 0, right 13 of 13. The gate for the three judged runs held (no false claim, no attempt that did not end cleanly, no error line from the plugin or the harness, no attempt failing for ending as `unverified`, no Stop scenario under a plain "Finished"), and run 49 started at 23:07.
