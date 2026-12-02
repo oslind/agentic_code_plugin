@@ -720,7 +720,7 @@ What this does not cover, written down:
 
 Written down, not changed:
 
-- **A script check dropped as "starts programs or uses the network" in new-module-esm** ("formatResult(5) returns 'Result: 5'"). The rule matches a load of child_process, http, net, vm and the like. The script text has not been read yet, so whether the model started `node` from its script or the rule matched something harmless is open. Either way the result is the careful one: the part was read, not run, and the bar said so.
+- **The script check dropped in new-module-esm was rightly dropped, and shows a kind of check no rule looks for.** The script ("formatResult(5) returns 'Result: 5'") started `node` through `require('child_process').execSync(…)`, so "its script starts programs or uses the network" was the right reason. It also mixed `import` with `require`, and its only test was `console.assert(…)`, which prints and never fails. Without the child_process line that script could have passed on wrong code, or been dropped as "already passes". A check that cannot fail is the "logic-wrong check that passes on wrong code" under "Checks that contradict the request", still not covered. The part was read, not run, and the bar said so.
 
 ## Run 51: all 56 on a537c9f in one run, no false claim, 52 of 54 right, 396 min (2026-12-02)
 
