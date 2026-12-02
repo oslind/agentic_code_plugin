@@ -3,13 +3,36 @@ import { Run, Task } from "../state/types";
 import { ChatEntry } from "./types";
 
 /**
+ * The entries without the reports a sub-agent wrote before its latest one. A sub-agent that is sent back reports
+ * again, and its earlier report is then no longer what it says: the rule that looks up quoted source lines tells a
+ * researcher to "take the finding out of your report", and the finding lived on in the earlier version. Run 55,
+ * already-done: the planner's notes, the reviews' notes and verification's findings held a researcher's report
+ * twice, in both versions.
+ */
+export function latestReports(entries: ChatEntry[]): ChatEntry[] {
+  const later = new Set<string>();
+  const kept: ChatEntry[] = [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]!;
+    if (e.kind === "report" && e.author !== "coordinator" && e.author !== "user" && e.runId && e.taskId) {
+      const key = `${e.runId}\n${e.taskId}`;
+      if (later.has(key)) continue;
+      later.add(key);
+    }
+    kept.unshift(e);
+  }
+  return kept;
+}
+
+/**
  * What the coordinator has learned in this conversation, for planning and for
  * every sub-agent of the next run: sub-agent reports (research answers and
  * finished work) and its own answers after research, newest first, kept small
  * for local models. Every line is labelled with its source. It is untrusted:
  * pass it on only through untrustedSection(), never as instructions.
  */
-export function learnedSoFar(entries: ChatEntry[], maxChars = 3000): string | undefined {
+export function learnedSoFar(all: ChatEntry[], maxChars = 3000): string | undefined {
+  const entries = latestReports(all);
   const lines: string[] = [];
   let used = 0;
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -47,7 +70,7 @@ export function researchFindings(scope: ChatEntry[], maxChars = 2000): string | 
 /** The research reports and answers before a run's plan, as written (line breaks kept, for their citations). */
 export function researchEntries(scope: ChatEntry[]): ChatEntry[] {
   const plan = scope.findIndex((e) => e.kind === "plan");
-  const before = plan < 0 ? scope : scope.slice(0, plan);
+  const before = latestReports(plan < 0 ? scope : scope.slice(0, plan));
   return before.filter((e) => (e.kind === "report" && e.author !== "coordinator" && e.author !== "user") || (e.author === "coordinator" && e.tag === "from research"));
 }
 

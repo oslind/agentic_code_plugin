@@ -697,7 +697,7 @@ What this does not cover, written down:
 - **When a review accepts drafts while a check about them still fails, the two disagree.** In the six such cases read in runs 50 and 51, the check was the one that was wrong. Verification still sends a fix-up with "change the code, not the check", and two of the three passes on wrong code came from such a fix-up. Ending as "not verified" there, with no fix-up for that check, would be shorter and safer. Not built: it changes how verification decides, and it needs rates.
 - **The sentence that tells a sub-agent to use the values a check uses** is unchanged.
 
-## After run 53: what was changed (2026-12-02, not run live yet)
+## After run 53: what was changed (2026-12-02; points 1 to 3 ran in run 55, point 4 not yet)
 
 Two causes account for the three results of run 53 that were not right. Both are changed in general form, with no rule about a scenario and no new prompt text.
 
@@ -726,7 +726,16 @@ Not covered: the sub-agent's own two fix rounds still bend right code toward a w
 
 Not covered: the slip is still among "commands that failed" given to the final reply, as a fact from the run log; a fix-up is still planned when a forced item is there and the diagnosis names no cause.
 
-1,137 unit tests. Not run on the model yet.
+1,137 unit tests. Run on the model as run 55 (5d596dd): only-this-file and no-new-packages were right in 3 of 3 attempts each, already-done in 1 of 3. Point 4 is what already-done showed.
+
+**4. A researcher is told what the user asked (found in run 55, the confirmation run of points 1 to 3).** In all three attempts of already-done the run's recorded request was the user's own words, as point 1 intends, and the unasked work came in one step earlier. For "Make sure toCelsius(212) returns 100 in src/convert.js." the coordinator asked for research with the request "src/convert.js" and no question, so the researcher's whole task read "Task: src/convert.js" and "src/convert.js". It never saw the number 212. It reviewed the file and reported "Missing input validation ... Suggested fix: Add validation" and "Missing error handling" (attempt 3), or "Missing input validation" and "No test coverage found" (attempt 2). The rule that looks up quoted source lines sent the report back (0 of 2 sources found), the second version went on as accepted research, and both versions were in the planner's notes. The coordinator's request after research then said "add input validation ... then implement the correct Fahrenheit-to-Celsius formula" (attempt 3) or "Also add a test case for this in test.js" (attempt 2), and the planner made tasks of it although its prompt says to leave out what the user's words do not have. From there it went as in run 53: one review sent the validation back ("The task was to ensure toCelsius(212) returns 100, not to add input validation"), the next did not accept its removal ("Your task required adding validation"), verification said "done" with nothing missing, the rejected review was forced in as missing work by rule, and a fix-up added the validation. Attempt 2 counted as right only because the scenario looks at src/convert.js alone: test.js got a test nobody asked for.
+
+- Every researcher is now given the user's own message, word for word, after its task ("What this research is for ..."), unless its question already holds those words (a question the extension made from them by rule). The user's words are the one text here that no model wrote, and the researcher was the only reader in the chain that never got them.
+- A report a sub-agent replaced is no longer passed on. A sub-agent that is sent back reports again, and until now both reports went to the planner, to the reviews and to verification's findings. The rule that looks up source lines tells a researcher to "take the finding out of your report"; the finding lived on in the earlier version.
+
+Not covered, and seen in these attempts: the coordinator's request after research can still add work, and the planner follows it against its instructions (the lever would be the user's own words as the planner's request after research too, with the findings only as notes; not done, because it changes every plan made after research and a small model plans better from the coordinator's digest than from raw reports); a report whose every source line was not found is still accepted as research when it cannot be sent back again; a review can still hold a sub-agent to a task the planner invented; a rejected review is still forced in as missing work when verification says done (that rule exists because a reading overruled a review in two false claims, runs 31 and 47).
+
+1,143 unit tests. Points 1 to 3 ran on the model in run 55; point 4 has not yet.
 
 ## Run 54: judged run 2 of 359bc52, stopped after 24 of 56 on Oskar's choice, no false claim, 24 of 24 right (2026-12-02)
 

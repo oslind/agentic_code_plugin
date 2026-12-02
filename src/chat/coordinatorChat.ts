@@ -471,6 +471,21 @@ export function researchQuestions(turn: CoordinatorTurn, max?: number): string[]
   return (qs.length ? qs : [turn.request.trim()]).slice(0, researcherLimit(max));
 }
 
+/**
+ * What a researcher is told its research is for: the user's own message, word for word. Run 55, already-done: the
+ * coordinator's research request for "Make sure toCelsius(212) returns 100 in src/convert.js." was "src/convert.js",
+ * so the researcher's whole task was a file name and it never saw what was asked. It reviewed the file, reported
+ * "Missing input validation ... Suggested fix", and that became a task of the plan. Empty when there are no words
+ * of the user's to give, or when the question already holds them (a question made from them by rule).
+ */
+export function researchPurpose(question: string, asked: string | undefined): string {
+  const words = asked?.trim();
+  if (!words) return "";
+  const flat = (t: string) => t.replace(/\s+/g, " ").trim();
+  if (flat(question).includes(flat(words).slice(0, 600))) return "";
+  return `What this research is for. The user's own message, word for word:\n${words.slice(0, 1500)}\n\nYour task above is your part of it. Report what the files show about what the user asks. You only read: any change is made afterwards, by someone else.`;
+}
+
 export function enforceMode(turn: CoordinatorTurn, mode: ChatMode, hasPendingPlan: boolean): CoordinatorResult {
   if (turn.action !== "run") return turn;
   if (mode === "plan") {

@@ -10,7 +10,7 @@ import { ConversationStore } from "./conversationStore";
 import { untrustedSection } from "../context/untrusted";
 import { CutOff, describeCutOff, failedCommandsOf, ResearchReport, summarizeRun, synthesizeFindings, withDeniedNotice, withoutModelWarnings } from "./synthesis";
 import { compactConversation, compactionNote, planCompaction } from "./compaction";
-import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchQuestions, researchRoundLimit } from "./coordinatorChat";
+import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchPurpose, researchQuestions, researchRoundLimit } from "./coordinatorChat";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { Worker } from "../worker/worker";
 import { AnswerCheck, claimOf, Verification, verifyRoundLimit } from "../coordinator/verify";
@@ -252,7 +252,7 @@ export class RunLoop {
           await this.s.append(c.id, { author: "coordinator", text: `Your question is about ${codeFiles(tooMany, askedCut)} of the project, too many to read one by one. The researchers will search instead, and the answer will say that not every file was read. Name a folder to have every file in it read.` });
           if (!t.questions?.length) t = { ...t, questions: [userRequest ?? text] };
         }
-        researchRuns.push(await this.research(c, t, abort.signal, round > 1 ? learnedSoFar(c.entries) : undefined));
+        researchRuns.push(await this.research(c, t, abort.signal, round > 1 ? learnedSoFar(c.entries) : undefined, userRequest));
         c = await this.conversations.load(c.id);
         // Files still unopened get another round before the coordinator answers, while rounds are left.
         if (files && round < maxRounds && coverageOf(files, await this.checkedIn(researchRuns, files)).unread.length) {
@@ -449,7 +449,7 @@ export class RunLoop {
             text: `I checked my answer against your question, and it does not cover everything yet. Sending researchers after what is still open:\n${open.map((q) => `- ${q}`).join("\n")}`,
           });
           round++;
-          researchRuns.push(await this.research(c, { ...turn, action: "research", request: "", questions: open }, abort.signal, learnedSoFar(c.entries)));
+          researchRuns.push(await this.research(c, { ...turn, action: "research", request: "", questions: open }, abort.signal, learnedSoFar(c.entries), userRequest));
           c = await this.conversations.load(c.id);
         }
       }
@@ -558,8 +558,11 @@ export class RunLoop {
    * project. They read the open folder directly and their file scope is
    * empty, so the policy refuses every write.
    */
-  /** One research round. `learned` is what earlier rounds found, so follow-up researchers build on it. */
-  async research(c: Conversation, turn: CoordinatorResult, signal: AbortSignal, learned?: string): Promise<string> {
+  /**
+   * One research round. `learned` is what earlier rounds found, so follow-up researchers build on it. `asked` is the
+   * user's own message the research is for, never a model's rewrite of it.
+   */
+  async research(c: Conversation, turn: CoordinatorResult, signal: AbortSignal, learned?: string, asked?: string): Promise<string> {
     const root = await this.host.openFolder(c.workspaceRoot);
     if (!root) throw new Error(`${c.workspaceRoot} is not open in VS Code, so the sub-agents cannot read it.`);
     const questions = researchQuestions(turn, this.host.delegationLimits().maxResearchers);
@@ -613,7 +616,7 @@ export class RunLoop {
             skills,
             terminal,
             checkDir: () => scratch.sync(new Map()),
-            context: learned ? untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) : undefined,
+            context: [researchPurpose(task.instructions, asked), learned ? untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) : ""].filter(Boolean).join("\n\n") || undefined,
             // Only commands reach this: a researcher's empty file scope refuses every write.
             approve: async (_reason, call) => call.tool === "run_command" && (await this.approvals.approveAgentCommand(c.id, run.id, task!, call)),
             inbox: () => this.s.drainInbox(run.id, task!.id),
