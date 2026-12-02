@@ -194,6 +194,69 @@ export function withLineBreaks(code: string): string {
   return code.replace(/\\(r\\n|[nrt"'\\])/g, (_, c: string) => (c === "n" || c === "r\\n" ? "\n" : c === "r" ? "" : c === "t" ? "\t" : c));
 }
 
+/**
+ * A JavaScript check script with the built-in assert loaded, when it uses assert and never loads it, or loads it by
+ * a name the module does not have. Runs 49 and 51, esm-project and new-module-esm: three scripts for ES module
+ * projects came as `import { assert } from 'assert'` or with no line for assert at all. Such a script fails before
+ * the work for the request's own reason (the function is not there yet), so it was kept, and after the work it could
+ * never pass: right work was sent back up to six times and ended as "not verified". assert is the one thing a check
+ * script is told to use, so the extension supplies it. Any other script is returned as it is.
+ */
+export function withAssert(code: string): string {
+  const out = code.replace(/^([ \t]*)import\s*\{\s*assert\s*\}\s*from\s*(['"])(?:node:)?assert(?:\/strict)?\2[ \t]*;?/m, "$1import assert from 'node:assert';");
+  const uses = /(?<![\w$.])assert\s*[.(]/.test(out);
+  const loads = /\b(?:const|let|var)\s+assert\b|\b(?:const|let|var)\s*\{[^}]*\bassert\b[^}]*\}|\bimport\s+assert\b|\bimport\s*\*\s*as\s+assert\b|\bimport\s*\{[^}]*\bassert\b[^}]*\}|\bfunction\s+assert\b/.test(out);
+  if (!uses || loads) return out;
+  // By what the code itself uses, as scriptFile() decides its ending.
+  const esm = /^\s*(?:import\s[^(]|export\s)/m.test(out);
+  return `${esm ? "import assert from 'node:assert';" : "const assert = require('node:assert');"}\n${out}`;
+}
+
+/** The numbers a text writes out ("273.15", "21"), as written. Digits inside a name (f23, utf8) or a version (1.2.3) are not numbers. */
+export function numbersIn(text: string): string[] {
+  return [...text.matchAll(/(?<![\w.])\d+(?:\.\d+)?(?![\w]|\.\d)/g)].map((m) => m[0]);
+}
+
+/** One typing slip apart: one character more, less or different, or two neighbours swapped. */
+function oneSlipApart(a: string, b: string): boolean {
+  if (a === b || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  if (a.length === b.length) return a.slice(i + 1) === b.slice(i + 1) || (a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2));
+  const [long, short] = a.length > b.length ? [a, b] : [b, a];
+  return long.slice(i + 1) === short.slice(i);
+}
+
+/**
+ * A number in a check's script that is a miscopy of a number in the user's words: the same digits with the point
+ * somewhere else (21 written as 2.1), or a number of four digits or more that is one typing slip away (273.15
+ * written as 273.13, or as 2373.15). A number the user's words hold, however it is written (21 and 21.0), is the
+ * user's own, and a number that is not close to any of theirs is the model's own choice of input or of result. So
+ * is a close one that the check's own description names (`what`: "toKelvin(100) returns 373.15" is a result the
+ * model worked out, not a miscopy of 273.15). In every miscopy seen, the description had the user's number and the
+ * script had another.
+ *
+ * Runs 49 to 51: five of some 55 checks held such a number. Right work fails a check like that, and four times a
+ * sub-agent wrote the check's number into right code (`return celsius + 2373.15`). Three of those times the check
+ * then passed, and only a review's reading stood between wrong code and "verified by running". A check is the
+ * request as a program, so a value in it that contradicts the user's words is not the user's request.
+ */
+export function miscopiedNumber(script: string, words: string, what = ""): { got: string; meant: string } | undefined {
+  const said = [...new Set(numbersIn(words))];
+  const own = new Set([...said, ...numbersIn(what)].map(Number));
+  const digits = (n: string) => n.replace(".", "").replace(/^0+(?=\d)/, "");
+  for (const got of new Set(numbersIn(script))) {
+    if (own.has(Number(got))) continue;
+    const g = digits(got);
+    const meant = said.find((u) => {
+      const m = digits(u);
+      return (g === m && m.length >= 2) || (Math.min(g.length, m.length) >= 4 && oneSlipApart(got, u));
+    });
+    if (meant) return { got, meant };
+  }
+  return undefined;
+}
+
 /** The file a check's script is written to, in copies of the project only. A dot-file, so test runners and linters do not pick it up. */
 export function scriptFile(id: number, language: "javascript" | "python", code: string): string {
   if (language === "python") return `.agentic-check-${id}.py`;
@@ -204,10 +267,10 @@ export function scriptFile(id: number, language: "javascript" | "python", code: 
 /**
  * The proposals that are worth running, as checks without their result on the project yet, and why each other one
  * was left out. Nothing here is taken on trust: a script may only load the project's own files and assert, a
- * command must be one the project defines or `node`/`python` on a file of the project, and "prints" must be in the
- * user's words.
+ * command must be one the project defines or `node`/`python` on a file of the project, "prints" must be in the
+ * user's words, and a script may not hold a miscopy of a number the user's words give.
  */
-export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): { checks: Omit<AcceptanceCheck, "before">[]; dropped: { what: string; why: string }[]; restored: string[]; narrowed: string[] } {
+export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): { checks: Omit<AcceptanceCheck, "before">[]; dropped: { what: string; why: string }[]; restored: string[]; narrowed: string[]; assertAdded: string[] } {
   const known = new Set([...ctx.files, ...ctx.planned].map((f) => f.replace(/^\.\//, "")));
   const said = squeeze(ctx.words);
   const python = ctx.platform === "win32" ? "python" : "python3";
@@ -217,6 +280,8 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
   const restored: string[] = [];
   // Command checks whose expected output was cut down to what the user's words quote, named for the log.
   const narrowed: string[] = [];
+  // JavaScript scripts that used assert without loading it and were given the line for it (withAssert), named for the log.
+  const assertAdded: string[] = [];
   for (const p of proposals) {
     const what = p.what.replace(/\s+/g, " ").trim();
     const drop = (why: string) => void dropped.push({ what, why });
@@ -227,16 +292,23 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
     const id = checks.length + 1;
     if (p.kind === "script") {
       const given = (p.code ?? "").replace(/\r\n/g, "\n").trim();
-      const code = withLineBreaks(given).trim();
-      if (code !== given) restored.push(what);
-      const language = p.language === "python" || (!p.language && /^\s*(?:def |from \w+ import |import \w+\s*$)/m.test(code) && !/\brequire\s*\(|;\s*$/m.test(code)) ? "python" : "javascript";
-      if (!code) {
+      const lined = withLineBreaks(given).trim();
+      if (lined !== given) restored.push(what);
+      const language = p.language === "python" || (!p.language && /^\s*(?:def |from \w+ import |import \w+\s*$)/m.test(lined) && !/\brequire\s*\(|;\s*$/m.test(lined)) ? "python" : "javascript";
+      if (!lined) {
         drop("a script check with no code");
         continue;
       }
+      const code = language === "javascript" ? withAssert(lined) : lined;
+      if (code !== lined) assertAdded.push(what);
       const broken = SCRIPT_RULES[language].find(([re]) => re.test(code));
       if (broken) {
         drop(`its script ${broken[1]}`);
+        continue;
+      }
+      const slip = miscopiedNumber(code, ctx.words, what);
+      if (slip) {
+        drop(`its script holds ${slip.got} where your words say ${slip.meant}`);
         continue;
       }
       let files: string[];
@@ -309,7 +381,7 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
     const runs = program?.[2]?.replace(/^\.\//, "");
     checks.push({ id, what, command, ...(prints ? { prints } : {}), files: runs && known.has(runs) ? [runs] : [] });
   }
-  return { checks, dropped, restored, narrowed };
+  return { checks, dropped, restored, narrowed, assertAdded };
 }
 
 /**

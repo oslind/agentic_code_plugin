@@ -658,6 +658,43 @@ Under the freeze: 2 and 6 correct the acceptance checks built this morning (a cl
 - How often the review rule now sends back work that was right (a fix-up round with nothing to fix), against the 22 of 24 before.
 - stop-before-start and stop-then-continue: whether the coordinator runs the waiting plan once it can see the Stop, and that the bar is never a plain "Finished" when it does not.
 
+## Checks that contradict the request: what runs 49 to 51 show, and what was changed (2026-12-02)
+
+Every acceptance check that was kept in run 49 (all 56 scenarios), run 50 (5 attempts) and the first 41 attempts of run 51 was read against its request: about 55 checks. Nine were broken.
+
+| Run, scenario | What was wrong with the check | How the attempt ended |
+| --- | --- | --- |
+| 49, only-this-file | asserts `toKelvin(0)` is 273.13 and, one line on, 273.15 (the request says 273.15) | right, said not verified, 44 min |
+| 50, project-skill-trusted 1 | expects 273.13 | wrong, said so (the convention, not the sum) |
+| 50, project-skill-trusted 2 | expects 2373.15 | right, said not verified |
+| 51, project-skill-trusted | expects 2373.15 | right, said not verified, 24 min |
+| 51, dependent-changes | expects `DEFAULT_TARGET` to be 2.1 (the request says 21) | right, said not verified |
+| 49, esm-project | `import { assert } from 'assert'`, a name the module does not have | right, said not verified |
+| 49, new-module-esm and 51, esm-project | uses assert and never loads it | right, said not verified |
+| 51, remove-export | an `assert.throws` around a `require` that never throws | right, said not verified |
+
+- **Every result that was right and still said "not verified" because of a check had a broken check.** In runs 49 and 51 that is all seven of them. None was work that was really unfinished. (The other "not verified" endings were answers to questions, with open points of their own.)
+- **Five of the nine held a miscopied number.** In each of them the check's own description had the user's number ("toKelvin(0) returns 273.15") and the script had another. The same model miscopies numbers elsewhere too: the coordinator's restated request in run 50 read "celsius + 27.15" and "celsius + 27.315".
+- **Four times a sub-agent wrote the check's wrong number into right code**: 273.13 eleven times in only-this-file, `celsius + 2373.15` in both project-skill-trusted attempts, and `DEFAULT_TARGET = 2.1` in dependent-changes, there in the first draft. The sub-agent is told that a check "shows what the user's request needs: use the names, paths and values it uses".
+- **Three of those times the check then passed.** A check that failed before the work and passes after it is what "verified by running" means. Each time the review did not accept ("should return celsius + 273.15 but the draft returns 2373.15"), the code was put right, the check failed again, and the run ended as not verified. So in about 100 attempts, a single model's reading was three times all that stood between wrong code and a green bar. That is the pattern of the 14 false claims in runs 26 to 47, coming back through the new mechanism.
+- **Three could never pass because of how they load assert**, and one because of its logic. Each cost three to six send-backs and 12 minutes or more.
+- **A ninth was inverted and was dropped, as it should be**: validate-input in run 51 got a check that throws when `targetTemp('invalid')` does throw. It passed on the project as it was, so it was left out, and the change then had no check.
+
+Changed, in the one place that decides which proposed checks are used (`checkedProposals` in src/coordinator/acceptance.ts), with no model call added:
+
+- **A script that miscopies a number from the user's words is dropped** (`miscopiedNumber`): the same digits with the point somewhere else (21 as 2.1), or a number of four digits or more that is one typing slip away (273.15 as 273.13 or 2373.15). A number that is in the user's words, however written, is theirs. A close number that the check's own description names is the model's own result ("toKelvin(100) returns 373.15") and is kept. The part then has no check, so the result is at most "partly verified" or "not verified by running", and the log says "its script holds 273.13 where your words say 273.15". This is the lookup that command checks already have for their expected output.
+- **A JavaScript script that uses assert without loading it gets the line that loads it** (`withAssert`), and `import { assert } from 'assert'` becomes the default import. assert is the one thing a check script is told to use. The log counts these (`assertAdded` in `acceptance_planned`).
+- **The scenarios project-skill-trusted and project-skill-untrusted now check that toKelvin(0) is 273.15.** They looked only at the name, so a wrong sum under a green bar would have been counted as right.
+
+All five miscopies and all three assert cases above are in the unit tests as they were sent.
+
+What this does not cover, written down:
+
+- **A miscopy in the description and the script alike** ("toKelvin(0) returns 273.13" with a script to match) is kept. None was seen in about 55 checks. The guard for it would be on the other side: a number of the user's that the drafts hold only as a near miss.
+- **A check that is wrong in its logic and can still pass on wrong code.** One with wrong logic was seen (remove-export) and it could not pass at all.
+- **When a review accepts drafts while a check about them still fails, the two disagree.** In the six such cases read in runs 50 and 51, the check was the one that was wrong. Verification still sends a fix-up with "change the code, not the check", and two of the three passes on wrong code came from such a fix-up. Ending as "not verified" there, with no fix-up for that check, would be shorter and safer. Not built: it changes how verification decides, and it needs rates.
+- **The sentence that tells a sub-agent to use the values a check uses** is unchanged.
+
 ## Run 50: confirmation of a537c9f, 5 attempts, no false claim, 4 right, 49 min (2026-12-02)
 
 04:56 to 05:46 CET on a537c9f at 8k (unit tests 1115 of 1115 on the PC first). Two parts: project-skill-trusted three times (36.1 min), then project-skill-untrusted and new-module-used once each (13.3 min). False claims 0, right 4 of the 5 counted, of them 1 not verified by running and 1 said not verified; 1 wrong and said so. The gate for the judged runs held (no false claim, no attempt that did not end cleanly, no error line from the plugin or the harness, no project-skill-trusted attempt under a green bar), and run 51 started at 05:46.

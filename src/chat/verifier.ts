@@ -461,9 +461,11 @@ export class Verifier {
     let restored: string[] = [];
     // Checks whose expected output was cut down to what the user's words quote (runs 45 to 47).
     let narrowed: string[] = [];
+    // Checks whose script used assert without loading it and was given the line for it (runs 49 and 51).
+    let assertAdded: string[] = [];
     const none = async (why: string, dropped: { what: string; why: string }[] = []) => {
       await this.tasks.setAcceptance(runId, [], partsLeftOut(dropped));
-      await this.tasks.log({ runId, type: "acceptance_planned", message: `no checks: ${why}`, data: { kept: [], dropped, ...(restored.length ? { restored } : {}), ...(narrowed.length ? { narrowed } : {}) } });
+      await this.tasks.log({ runId, type: "acceptance_planned", message: `no checks: ${why}`, data: { kept: [], dropped, ...(restored.length ? { restored } : {}), ...(narrowed.length ? { narrowed } : {}), ...(assertAdded.length ? { assertAdded } : {}) } });
       this.host.log("info", `Done when: no checks (${why}).${dropped.length ? ` Left out: ${dropped.map((d) => `${d.what} (${d.why})`).join("; ")}.` : ""}`);
       await this.s.append(conversationId, { author: "coordinator", runId, tag: "done when", text: `I have no check to run that shows when this request is done (${why}), so the result will be checked by reading the drafts against your request.` });
     };
@@ -481,8 +483,10 @@ export class Verifier {
     const dropped = [...checked.dropped];
     restored = checked.restored;
     narrowed = checked.narrowed;
+    assertAdded = checked.assertAdded;
     if (restored.length) this.host.log("info", `Done when: restored the line breaks of ${restored.length} check script(s) that arrived on one line with "\\n" written out.`);
     if (narrowed.length) this.host.log("info", `Done when: ${narrowed.length} command check(s) expected an output line that is not in your words; kept with the part of it your words quote.`);
+    if (assertAdded.length) this.host.log("info", `Done when: ${assertAdded.length} check script(s) used assert without loading it; the line that loads it was added.`);
     // The same rule as for any command a sub-agent asks for: nothing that points out of the project.
     const proposed = checked.checks.filter((k) => {
       const leaves = commandLeavesProject(k.command);
@@ -536,7 +540,7 @@ export class Verifier {
     }
     const leftOut = partsLeftOut(dropped);
     await this.tasks.setAcceptance(runId, kept, leftOut);
-    await this.tasks.log({ runId, type: "acceptance_planned", message: `${kept.length} check(s)`, data: { kept: kept.map((k) => ({ id: k.id, what: k.what, command: k.command, prints: k.prints, script: k.script?.code })), dropped, ...(restored.length ? { restored } : {}), ...(narrowed.length ? { narrowed } : {}) } });
+    await this.tasks.log({ runId, type: "acceptance_planned", message: `${kept.length} check(s)`, data: { kept: kept.map((k) => ({ id: k.id, what: k.what, command: k.command, prints: k.prints, script: k.script?.code })), dropped, ...(restored.length ? { restored } : {}), ...(narrowed.length ? { narrowed } : {}), ...(assertAdded.length ? { assertAdded } : {}) } });
     this.host.log("info", `Done when: ${kept.map((k) => `check ${k.id} \`${k.command}\` (${k.what})`).join("; ")}.${dropped.length ? ` Left out: ${dropped.map((d) => `${d.what} (${d.why})`).join("; ")}.` : ""}`);
     const scriptsShown = kept.filter((k) => k.script).map((k) => `${k.script!.file}:\n${fenced(k.script!.code)}`);
     const conventionFiles = conventionFilesOf(await this.host.skills?.(workspaceRoot).catch(() => undefined));
