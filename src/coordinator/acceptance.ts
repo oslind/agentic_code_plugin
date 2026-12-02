@@ -1,3 +1,4 @@
+import * as nodeAssert from "node:assert";
 import picomatch from "picomatch";
 import { z } from "zod";
 import { CheckResult } from "../checks/runner";
@@ -212,6 +213,20 @@ export function withAssert(code: string): string {
   return `${esm ? "import assert from 'node:assert';" : "const assert = require('node:assert');"}\n${out}`;
 }
 
+/**
+ * The first function a JavaScript script calls on the built-in assert that assert does not have. Run 51,
+ * rename-with-old-failure: `assert.property(module.exports, 'fahrenheitToCelsius')`, from another test library, is
+ * "TypeError: assert.property is not a function" whatever the work does. The sub-agents were sent back until the
+ * scenario's 60 minutes were over. Undefined when every call is a real one, or when the script's assert is not the
+ * built-in (it never loads it).
+ */
+export function unknownAssertCall(code: string): string | undefined {
+  if (!/(?:require\s*\(\s*|from\s*)['"](?:node:)?assert(?:\/strict)?['"]/.test(code)) return undefined;
+  const has = nodeAssert as unknown as Record<string, unknown>;
+  for (const m of code.matchAll(/(?<![\w$.])assert\.(\w+)\s*\(/g)) if (typeof has[m[1]!] !== "function") return m[1];
+  return undefined;
+}
+
 /** The numbers a text writes out ("273.15", "21"), as written. Digits inside a name (f23, utf8) or a version (1.2.3) are not numbers. */
 export function numbersIn(text: string): string[] {
   return [...text.matchAll(/(?<![\w.])\d+(?:\.\d+)?(?![\w]|\.\d)/g)].map((m) => m[0]);
@@ -268,7 +283,8 @@ export function scriptFile(id: number, language: "javascript" | "python", code: 
  * The proposals that are worth running, as checks without their result on the project yet, and why each other one
  * was left out. Nothing here is taken on trust: a script may only load the project's own files and assert, a
  * command must be one the project defines or `node`/`python` on a file of the project, "prints" must be in the
- * user's words, and a script may not hold a miscopy of a number the user's words give.
+ * user's words, and a script may not hold a miscopy of a number the user's words give or call a function assert
+ * does not have.
  */
 export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): { checks: Omit<AcceptanceCheck, "before">[]; dropped: { what: string; why: string }[]; restored: string[]; narrowed: string[]; assertAdded: string[] } {
   const known = new Set([...ctx.files, ...ctx.planned].map((f) => f.replace(/^\.\//, "")));
@@ -309,6 +325,11 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
       const slip = miscopiedNumber(code, ctx.words, what);
       if (slip) {
         drop(`its script holds ${slip.got} where your words say ${slip.meant}`);
+        continue;
+      }
+      const unknown = language === "javascript" ? unknownAssertCall(code) : undefined;
+      if (unknown) {
+        drop(`its script calls assert.${unknown}, which assert does not have`);
         continue;
       }
       let files: string[];
@@ -431,6 +452,8 @@ export function uselessBefore(check: Pick<AcceptanceCheck, "script" | "prints">,
   const missingExport = /does not provide an export named|Named export .* not found/.test(out);
   if (mine && /\b(?:SyntaxError|IndentationError|TabError)\b/.test(out) && !missingExport) return "its own code does not parse";
   if (mine && /\b(?:ReferenceError|NameError)\b/.test(out)) return "it uses a name it never defines";
+  // The same for a call on assert that this Node does not have (seen from the run, whatever the extension's own Node has).
+  if (mine && /\bTypeError: assert\.\w+ is not a function\b/.test(out)) return "it calls a function assert does not have";
   return undefined;
 }
 

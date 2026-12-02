@@ -21,6 +21,7 @@ import {
   quotedPieces,
   raisedIn,
   scriptFile,
+  unknownAssertCall,
   unmetNote,
   unmetWhy,
   uselessBefore,
@@ -142,6 +143,23 @@ describe("which proposed checks are worth running", () => {
       "function assert(ok) { if (!ok) throw new Error('no'); }\nassert(require('./src/text').n === 1);",
       "const { n } = require('./src/text');\nif (n !== 1) throw new Error('n');\nconsole.assert(n === 1);",
     ]) expect(withAssert(own), own).toBe(own);
+  });
+
+  it("drops a script that calls a function assert does not have (run 51, rename-with-old-failure)", () => {
+    // As sent: a call from another test library, which is a TypeError whatever the work does.
+    const sent = "const assert = require('assert');\nconst convert = require('./src/text');\nassert.property(convert, 'slugify');";
+    expect(checkedProposals([script(sent)], ctx)).toMatchObject({ checks: [], dropped: [{ what: "slugify works", why: "its script calls assert.property, which assert does not have" }] });
+    expect(unknownAssertCall("import assert from 'node:assert/strict';\nimport { slug } from './src/slug.js';\nassert.isTrue(slug('a') === 'a');")).toBe("isTrue");
+    // Every real one stays, and so does a script whose assert is its own.
+    const real = "const assert = require('node:assert');\nconst t = require('./src/text');\nassert(t);\nassert.ok(t);\nassert.strictEqual(t.n, 1);\nassert.deepStrictEqual(t.list, [1]);\nassert.throws(() => t.fail());\nassert.match(t.s, /a/);\nassert.notStrictEqual(t.n, 2);";
+    expect(unknownAssertCall(real)).toBeUndefined();
+    expect(checkedProposals([script(real)], ctx).dropped).toEqual([]);
+    expect(unknownAssertCall("const assert = { property: (o, k) => { if (!(k in o)) throw new Error(k); } };\nassert.property(require('./src/text'), 'slugify');")).toBeUndefined();
+    // Seen from a run on the project as it is, too.
+    const out = "/p/.agentic-check-1.cjs:3\nassert.property(convert, 'slugify');\n       ^\n\nTypeError: assert.property is not a function\n    at Object.<anonymous> (/p/.agentic-check-1.cjs:3:8)";
+    expect(uselessBefore({ script: { file: ".agentic-check-1.cjs", code: "" } }, { passed: false, output: out })).toBe("it calls a function assert does not have");
+    // A function of the project's that is not there yet is what the work adds.
+    expect(uselessBefore({ script: { file: ".agentic-check-1.cjs", code: "" } }, { passed: false, output: "/p/.agentic-check-1.cjs:3\nassert.strictEqual(slugify('A'), 'a');\n\nTypeError: slugify is not a function\n    at Object.<anonymous> (/p/.agentic-check-1.cjs:3:8)" })).toBeUndefined();
   });
 
   it("writes a Python script for python3, or python on Windows", () => {

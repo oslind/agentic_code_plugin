@@ -660,7 +660,7 @@ Under the freeze: 2 and 6 correct the acceptance checks built this morning (a cl
 
 ## Checks that contradict the request: what runs 49 to 51 show, and what was changed (2026-12-02)
 
-Every acceptance check that was kept in run 49 (all 56 scenarios), run 50 (5 attempts) and the first 41 attempts of run 51 was read against its request: about 55 checks. Nine were broken.
+Every acceptance check that was kept in run 49 (all 56 scenarios), run 50 (5 attempts) and the first 41 attempts of run 51 was read against its request: about 55 checks. Nine were broken, and the rest of run 51 showed a tenth through its result.
 
 | Run, scenario | What was wrong with the check | How the attempt ended |
 | --- | --- | --- |
@@ -672,21 +672,23 @@ Every acceptance check that was kept in run 49 (all 56 scenarios), run 50 (5 att
 | 49, esm-project | `import { assert } from 'assert'`, a name the module does not have | right, said not verified |
 | 49, new-module-esm and 51, esm-project | uses assert and never loads it | right, said not verified |
 | 51, remove-export | an `assert.throws` around a `require` that never throws | right, said not verified |
+| 51, rename-with-old-failure | `assert.property(…)`, a function Node's assert does not have | stopped by the harness at 60 min, 121 model calls |
 
 - **Every result that was right and still said "not verified" because of a check had a broken check.** In runs 49 and 51 that is all seven of them. None was work that was really unfinished. (The other "not verified" endings were answers to questions, with open points of their own.)
-- **Five of the nine held a miscopied number.** In each of them the check's own description had the user's number ("toKelvin(0) returns 273.15") and the script had another. The same model miscopies numbers elsewhere too: the coordinator's restated request in run 50 read "celsius + 27.15" and "celsius + 27.315".
+- **Five of the ten held a miscopied number.** In each of them the check's own description had the user's number ("toKelvin(0) returns 273.15") and the script had another. The same model miscopies numbers elsewhere too: the coordinator's restated request in run 50 read "celsius + 27.15" and "celsius + 27.315".
 - **Four times a sub-agent wrote the check's wrong number into right code**: 273.13 eleven times in only-this-file, `celsius + 2373.15` in both project-skill-trusted attempts, and `DEFAULT_TARGET = 2.1` in dependent-changes, there in the first draft. The sub-agent is told that a check "shows what the user's request needs: use the names, paths and values it uses".
 - **Three of those times the check then passed.** A check that failed before the work and passes after it is what "verified by running" means. Each time the review did not accept ("should return celsius + 273.15 but the draft returns 2373.15"), the code was put right, the check failed again, and the run ended as not verified. So in about 100 attempts, a single model's reading was three times all that stood between wrong code and a green bar. That is the pattern of the 14 false claims in runs 26 to 47, coming back through the new mechanism.
-- **Three could never pass because of how they load assert**, and one because of its logic. Each cost three to six send-backs and 12 minutes or more.
+- **Three could never pass because of how they load assert**, one because it calls a function assert does not have, and one because of its logic. Each cost three to six send-backs and 12 minutes or more, and rename-with-old-failure went in circles on its check (and on an old failing test nobody asked about) until the scenario's hour was over.
 - **A ninth was inverted and was dropped, as it should be**: validate-input in run 51 got a check that throws when `targetTemp('invalid')` does throw. It passed on the project as it was, so it was left out, and the change then had no check.
 
 Changed, in the one place that decides which proposed checks are used (`checkedProposals` in src/coordinator/acceptance.ts), with no model call added:
 
 - **A script that miscopies a number from the user's words is dropped** (`miscopiedNumber`): the same digits with the point somewhere else (21 as 2.1), or a number of four digits or more that is one typing slip away (273.15 as 273.13 or 2373.15). A number that is in the user's words, however written, is theirs. A close number that the check's own description names is the model's own result ("toKelvin(100) returns 373.15") and is kept. The part then has no check, so the result is at most "partly verified" or "not verified by running", and the log says "its script holds 273.13 where your words say 273.15". This is the lookup that command checks already have for their expected output.
 - **A JavaScript script that uses assert without loading it gets the line that loads it** (`withAssert`), and `import { assert } from 'assert'` becomes the default import. assert is the one thing a check script is told to use. The log counts these (`assertAdded` in `acceptance_planned`).
+- **A JavaScript script that calls a function the built-in assert does not have is dropped** (`unknownAssertCall`, and `uselessBefore` for one seen only when the check runs): "its script calls assert.property, which assert does not have".
 - **The scenarios project-skill-trusted and project-skill-untrusted now check that toKelvin(0) is 273.15.** They looked only at the name, so a wrong sum under a green bar would have been counted as right.
 
-All five miscopies and all three assert cases above are in the unit tests as they were sent.
+All five miscopies and all four assert cases above are in the unit tests as they were sent.
 
 What this does not cover, written down:
 
