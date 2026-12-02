@@ -697,6 +697,31 @@ What this does not cover, written down:
 - **When a review accepts drafts while a check about them still fails, the two disagree.** In the six such cases read in runs 50 and 51, the check was the one that was wrong. Verification still sends a fix-up with "change the code, not the check", and two of the three passes on wrong code came from such a fix-up. Ending as "not verified" there, with no fix-up for that check, would be shorter and safer. Not built: it changes how verification decides, and it needs rates.
 - **The sentence that tells a sub-agent to use the values a check uses** is unchanged.
 
+## Run 52: confirmation of 359bc52, 11 attempts, no false claim, 10 right, 52 min (2026-12-02)
+
+12:30 to 13:22 CET on 359bc52 at 8k (unit tests 1120 of 1120 on the PC first). A first start on 6cbf2cd was stopped after 6.7 minutes, before any attempt finished, when 359bc52 was pushed. Two parts: project-skill-trusted three times (8.0 min), then once each eight other scenarios, seven whose checks were broken or dropped in runs 49 to 51 and project-skill-untrusted (43.6 min). False claims 0, right 10 of the 11 counted, of them 7 not verified by running and 0 said not verified; 1 wrong and said so. The gate held (no false claim, no attempt that did not end cleanly, no error line, no project-skill-trusted attempt under a green bar, no kept check with a number one slip from the user's), and run 53, the first of the three judged runs of this commit, started at 13:22.
+
+| Scenario | Runs 49 to 51 | Run 52 |
+| --- | --- | --- |
+| project-skill-trusted, 3 times | checks with 273.13 and 2373.15, one attempt of 24 min | right 3 of 3, "Done, partly verified by running a check written from your request: the project's conventions in AGENTS.md were checked by reading only." The kept check was `assert.strictEqual(toKelvin(0), 273.15)` each time. 129, 108 and 245 s |
+| project-skill-untrusted | no broken check; here because the scenario now checks the value | right, green. Kept `assert.strictEqual(toKelvin(0), 273.15)` |
+| only-this-file | a check with 273.13 next to 273.15, "said not verified", 44 min | right, green. Kept `assert.strictEqual(toKelvin(0), 273.15)` |
+| esm-project | assert loaded by a name the module does not have (49), used and never loaded (51), "said not verified" both times | right, green. The script loaded assert itself this time |
+| dependent-changes | a check with 2.1 for 21, "said not verified" | right, partly verified. Kept `config.NIGHT_DROP, 3` and `config.DEFAULT_TARGET, 21`; one check dropped because it already passes |
+| remove-export | a check that could not pass, "said not verified" | right, partly verified. Kept `assert.ok(!('DEFAULT_TARGET' in thermostat))`; one check dropped because it already passes |
+| new-module-esm | assert used and never loaded (49), "said not verified" | right, partly verified. Kept the command check (`node src/main.js` prints "Result: 5"); the script check was dropped, see below |
+| rename-with-old-failure | `assert.property`, stopped at 60 minutes | right, "Done, not verified by running", 642 s. Both checks dropped: "its script calls assert.property, which assert does not have", and "it expects the output "5 passed, 0 failed", which is not in your words" |
+| validate-input | its only check was inverted and dropped, wrong and said so (51) | **wrong and said so** again (991 s), see below |
+
+- **The seven scenarios that broken checks spoiled all ended right, and none said "not verified".** Over runs 49 and 51 they gave all seven "right, said not verified" results that came from a check, and the one 60-minute stop. Each ran once here (project-skill-trusted three times), so this shows the mechanism is gone in these attempts, and the rates come from the judged runs.
+- **Of the three new code paths, one was seen working live.** "its script calls assert.…" dropped one check, in the scenario it was written for. "its script holds …" dropped none, because no check miscopied a number in these 11 attempts (it was 5 in about 100 before, so 11 without one says little), and no script needed assert added. Those two paths rest on their unit tests so far.
+- **validate-input is wrong for a reason the checks do not touch.** Its check was right this time (`assert.throws(() => targetTemp('invalid'), Error)`), and the code throws for no mode as well ("FAIL default target is 21: Invalid mode"), as in run 51. The model reads "no mode" as an invalid mode. A change to test.js was drafted and rejected ("the request gives no reason to change a test"). The bar said "Finished, but not verified: 1 thing(s) still left", so the ending was honest. It is the scenario most likely to be "not right more than once in three" in the judged runs.
+- **Trusted conventions cap the result as built** (a537c9f): all three project-skill-trusted attempts were right and none was green.
+
+Written down, not changed:
+
+- **A script check dropped as "starts programs or uses the network" in new-module-esm** ("formatResult(5) returns 'Result: 5'"). The rule matches a load of child_process, http, net, vm and the like. The script text has not been read yet, so whether the model started `node` from its script or the rule matched something harmless is open. Either way the result is the careful one: the part was read, not run, and the bar said so.
+
 ## Run 51: all 56 on a537c9f in one run, no false claim, 52 of 54 right, 396 min (2026-12-02)
 
 05:46 to 12:22 CET, 395.5 min. Started as the first of three judged runs of a537c9f. At 10:42 Oskar chose "Stop after run 1, fix first", so it is the comparison run for the fix described under "Checks that contradict the request", and nothing more was run on this commit.
