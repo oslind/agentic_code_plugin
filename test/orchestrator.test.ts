@@ -1015,6 +1015,25 @@ describe("acceptance checks as a sub-agent's exit condition", () => {
     expect((await changesOf(runId)).map((c) => [c.path, c.proposed, c.status])).toEqual([["src/text.js", `${WRONG}// third try\n`, "pending"]]);
   });
 
+  it("does not send a sub-agent without steps back for the project's own checks either", async () => {
+    const runId = await setup([task("text", ["src/text.js"])]);
+    await store.setAcceptance(runId, [check(1, "src/text", "slugify('Hello World')", "'hello-world'")]);
+    let reviews = 0;
+    const { o } = make(runId, scripted({ text: [write("src/text.js", WRONG), finish, write("src/text.js", `${WRONG}// second try\n`)] }), {
+      maxTurns: 3,
+      autoRetries: 1,
+      checks: [{ name: "test", command: node("process.exit(1)") }],
+      reviewResult: async () => (reviews++, { accept: true }),
+    });
+    expect((await o.run()).done).toEqual(["text"]);
+    expect(await eventsOf(runId, "auto_retry")).toHaveLength(0);
+    expect((await eventsOf(runId, "checks_out_of_steps"))[0]!.message).toMatch(/Checks failed \(test\) and the sub-agent has no steps left; the draft is kept and left to verification/);
+    // One review, one last run of the request's check: the sub-agent was not woken again.
+    expect(reviews).toBe(1);
+    expect(await eventsOf(runId, "acceptance_unmet")).toHaveLength(1);
+    expect((await changesOf(runId)).map((c) => [c.path, c.status])).toEqual([["src/text.js", "pending"]]);
+  });
+
   it("says nothing about a failing check when the last steps made it pass", async () => {
     const runId = await setup([task("text", ["src/text.js"])]);
     await store.setAcceptance(runId, [check(1, "src/text", "slugify('Hello World')", "'hello-world'")]);

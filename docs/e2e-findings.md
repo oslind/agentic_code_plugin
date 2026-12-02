@@ -697,6 +697,30 @@ What this does not cover, written down:
 - **When a review accepts drafts while a check about them still fails, the two disagree.** In the six such cases read in runs 50 and 51, the check was the one that was wrong. Verification still sends a fix-up with "change the code, not the check", and two of the three passes on wrong code came from such a fix-up. Ending as "not verified" there, with no fix-up for that check, would be shorter and safer. Not built: it changes how verification decides, and it needs rates.
 - **The sentence that tells a sub-agent to use the values a check uses** is unchanged.
 
+## After run 53: what was changed (2026-12-02, not run live yet)
+
+Two causes account for the three results of run 53 that were not right. Both are changed in general form, with no rule about a scenario and no new prompt text.
+
+**1. A conversation's first message is the request itself.** The coordinator hands the planner its own rewrite of the user's message, and the run recorded that rewrite as "the work planned", which every review, check-in, question to the coordinator, verification and final reply was then shown. In only-this-file the rewrite was "returns celsius + 27.315 and exports it as default": the planner made "Update default export" a task of its own, and the review that sent right code back had the user's words above it and the rewrite and the task below. In already-done the rewrite took "Add input validation" from a research report, and verification itself listed it as a part that was not met and sent a fix-up for it. The instructions against this were all there (the coordinator, the planner, the review and verification are each told that the user's words decide), so this is not a matter of more text. What changed is which text is passed on:
+
+- When the user has written one message in the conversation, nothing earlier needs resolving, and the run records the user's own words as its request. No review or verification is shown the rewrite.
+- A plan made straight from that message is made from those words too.
+- After research the rewrite still goes to the planner, beside the user's words, because it carries what the research found. A later message of a conversation keeps the rewrite, which can lean on earlier turns ("do that", "the second one").
+
+Not covered: a later message, where the rewrite is still used with the guards it had; a planner or a review that adds work on its own, from the user's words or from a research report.
+
+**2. A check that stays unmet does not start the work over, and is not chased when a review accepted the drafts.** In no-new-packages no review ever ran: the sub-agent was sent back for the check twice, reached its 30 steps, failed, and was started again from nothing against the same check. In run 51 (rename-with-old-failure) reviews accepted four times while a check was unmet, and a fix-up task for the check was running when the hour ended.
+
+- A sub-agent with drafts that a check sent back does not fail when its steps run out. The check is run once more, the drafts are kept, the review reads them and is told it cannot send them back, and the report carries the extension's own note. It is not started again, and it is not sent back for the project's checks either.
+- At verification, when the only thing against "done" is a check a sub-agent already spent its fix rounds on (or its last steps), and a review accepted the result of every task that drafted a file, no sub-agent is sent back for it again. The chat says so and why ("Either the work does not do what the check asks, or the check asks for something your request did not"). The result is not verified: the bar says one thing is left, and it is the check.
+- With reviews off, a review that did not accept, a failed project check, an unfinished task or a second unmet check that is not spent, the fix-up round runs as before.
+
+The evidence for the second point is from runs 49 to 51: whenever a review accepted drafts while a check was unmet, the check was the wrong one (6 of 6, and four more accepts in rename-with-old-failure). What it costs when the check is right and the review is wrong: the fix-up round that might have repaired the work is not run, and the result ends as not verified with the check named. It can never end green, because a check that fails means not verified by rule.
+
+Not covered: the sub-agent's own two fix rounds still bend right code toward a wrong check before any review reads it; a wrong check that bent code then passes (only a review's reading stands against that, as before).
+
+1,131 unit tests. Not run on the model yet.
+
 ## Run 53: all 56 on 359bc52, judged run 1 of 3, no false claim, 51 of 54 right, 386 min (2026-12-02)
 
 13:22 to 19:48 CET, 385.9 min. False claims 0, right 51 of the 54 counted (94.4%), of them 22 not verified by running and 5 said not verified; 1 wrong and not verified by running, 1 wrong and said so, 1 stopped by the harness. In the old pass count that is 48 of 56. On its own this run is just under the 95% line of the bar, which is counted over the three runs.

@@ -303,6 +303,8 @@ export class Worker {
   private heldByChecks?: string;
   /** True once the steps ran out while such a check still failed. */
   private outOfSteps = false;
+  /** True when its last run ended because the steps ran out and its drafts were kept: it cannot be sent back. */
+  endedOutOfSteps = false;
   /** Skills this sub-agent may use, and those already in its conversation. */
   private readonly skills: Skill[];
   private readonly loadedSkills = new Set<string>();
@@ -770,6 +772,7 @@ export class Worker {
     // until the scenario's hour was gone. A sub-agent with drafts that a check sent back does not fail here: its
     // drafts are kept as they are, the review reads them, and verification says what still fails.
     if (this.heldByChecks !== undefined && this.changed.size > 0 && this.opts.doneWhen && !this.opts.readOnly && !this.opts.followUp) {
+      this.endedOutOfSteps = true;
       // Run once more on the drafts as they are now: the last steps may have made the check pass.
       this.outOfSteps = !!(await this.opts.doneWhen(true));
       signal?.throwIfAborted();

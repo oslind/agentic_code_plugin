@@ -431,6 +431,12 @@ export class Orchestrator {
           await this.log("checks_preexisting", `Checks still fail (${failed.map((c) => c.name).join(", ")}) after ${round} fix round(s), only the way they failed without this sub-agent's changes; the draft is kept and left to verification`, task.id, { checks: failed.map((c) => c.name), afterFixRounds: round });
           break;
         }
+        // A sub-agent whose steps ran out while a check written from the request held it kept its drafts (see the
+        // worker). It cannot act on a send-back, and failing it here would start it again from nothing.
+        if (w.endedOutOfSteps) {
+          await this.log("checks_out_of_steps", `Checks failed (${failed.map((c) => c.name).join(", ")}) and the sub-agent has no steps left; the draft is kept and left to verification on all drafts together`, task.id, { checks: failed.map((c) => c.name) });
+          break;
+        }
         if (round >= this.o.maxFixRounds) {
           throw new OrchestratorError(`Checks failed: ${failed.map((c) => c.name).join(", ")}`);
         }
