@@ -299,8 +299,10 @@ export class Worker {
   private questions = 0;
   /** Times the coordinator sent the result back in this task. */
   private reviews = 0;
-  /** The report of the last finish that a check written from the request sent back. */
-  private heldByChecks?: string;
+  /** True once a check written from the request sent a finish back in this task. */
+  private heldByChecks = false;
+  /** The report of its latest finish, whatever came of it. */
+  private lastFinish?: string;
   /** True once the steps ran out while such a check still failed. */
   private outOfSteps = false;
   /** True when its last run ended because the steps ran out and its drafts were kept: it cannot be sent back. */
@@ -646,10 +648,11 @@ export class Worker {
         // What can be run is run before anyone reads: the request's own checks decide first, and a review then
         // reads a result that passes them.
         if (this.opts.doneWhen && !this.opts.readOnly && !this.opts.followUp) {
+          this.lastFinish = turn.call.summary;
           const unmet = await this.opts.doneWhen();
           signal?.throwIfAborted();
           if (unmet) {
-            this.heldByChecks = turn.call.summary;
+            this.heldByChecks = true;
             this.messages.push({ role: "user", content: unmet });
             continue;
           }
@@ -770,13 +773,14 @@ export class Worker {
     // Run 53, no-new-packages: a check written from the request could not pass (its pattern matched no UUID). The
     // sub-agent was sent back for it, ran out of steps, and was started again from nothing, to meet the same check
     // until the scenario's hour was gone. A sub-agent with drafts that a check sent back does not fail here: its
-    // drafts are kept as they are, the review reads them, and verification says what still fails.
-    if (this.heldByChecks !== undefined && this.changed.size > 0 && this.opts.doneWhen && !this.opts.readOnly && !this.opts.followUp) {
+    // drafts are kept as they are, the review reads them, and verification says what still fails. That holds when
+    // the check passes by now too: a fresh attempt would throw away drafts that pass it.
+    if (this.heldByChecks && this.lastFinish !== undefined && this.changed.size > 0 && this.opts.doneWhen && !this.opts.readOnly && !this.opts.followUp) {
       this.endedOutOfSteps = true;
       // Run once more on the drafts as they are now: the last steps may have made the check pass.
       this.outOfSteps = !!(await this.opts.doneWhen(true));
       signal?.throwIfAborted();
-      const summary = this.withUnmetNotes(this.heldByChecks);
+      const summary = this.withUnmetNotes(this.lastFinish);
       if (this.opts.reviewResult) await this.opts.reviewResult(summary, "out_of_turns");
       signal?.throwIfAborted();
       return { summary, changedFiles: [...this.changed], turns: this.turns };
