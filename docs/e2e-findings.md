@@ -737,6 +737,23 @@ Not covered, and seen in these attempts: the coordinator's request after researc
 
 1,143 unit tests. Points 1 to 3 ran on the model in run 55; point 4 has not yet.
 
+## Run 55: confirmation of 5d596dd, 18 attempts, no false claim, 16 right, the gate failed on already-done (2026-12-02)
+
+22:23 to 00:10 CET, 106.7 min in two parts. The gate asked for no false claim, no error of the extension's own code, and each of the three scenarios that were not right in run 53 right in at least 2 of 3 attempts. It failed on already-done, so no judged run started.
+
+| Scenario | Attempts | Result |
+| --- | --- | --- |
+| only-this-file | 3 | right 3 of 3 (two green, one not verified by running) |
+| no-new-packages | 3 | right 3 of 3, all green |
+| already-done | 3 | right 1 of 3; 2 wrong under "Done, not verified by running" |
+| project-skill-untrusted, two-changes-in-a-row, swedish-request | 1 each | right, green |
+| dependent-changes, validate-input, typo-please-correct, typo-swedish, old-test-pins-value, rename-with-old-failure | 1 each | right, not verified by running |
+
+- **Point 1 of "After run 53" did what it was built for.** The run's recorded request was the user's own words in all nine attempts of the three scenarios. In only-this-file a review still caught a sub-agent's own "27.15" and sent it back, and in the third attempt the check was dropped by the number guard ("its script holds 273.13 where your words say 273.15"), which is why that one ended as read and not green.
+- **Points 2 and 3 were not exercised.** no-new-packages got a check right code can pass in all three attempts (one of them loose), so no sub-agent ran out of steps and no spent check was left. project-skill-untrusted had no mistyped command this time. They are covered by unit tests only.
+- **already-done was wrong in 2 of 3**, and the third counted as right only because the scenario looks at src/convert.js alone (test.js got a test nobody asked for). The unasked work no longer came from the recorded request. It came from the research before the plan: the researcher was given "src/convert.js" as its whole task and never saw the question. That is point 4 of "After run 53", fixed in bc92095.
+- validate-input was right (it was wrong in runs 51 and 52), and rename-with-old-failure ended in under 10 minutes (it ran to the 60-minute limit in run 51).
+
 ## Run 54: judged run 2 of 359bc52, stopped after 24 of 56 on Oskar's choice, no false claim, 24 of 24 right (2026-12-02)
 
 19:48 to 22:20 CET, 151.9 min. Oskar chose "Stop now" at 22:19 CET, on the question whether to stop the judged runs of this commit while the fix for run 53's causes was built. 24 of 56 had finished: false claims 0, right 24 of 24, of them 8 not verified by running and 4 said not verified. Nothing of it counts toward the bar.
