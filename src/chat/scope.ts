@@ -95,6 +95,19 @@ export function userRequestOf(run: Pick<Run, "id" | "userRequest">, entries: Cha
   return run.userRequest?.trim() || undefined;
 }
 
+/**
+ * The user's own words when they are the whole request: the only message the
+ * user has written in the conversation. Then nothing earlier needs resolving
+ * ("do that", "the second one"), and a model's rewrite can only change or add
+ * to what was asked. Undefined for a later message, where the rewrite carries
+ * what the earlier turns settled.
+ */
+export function ownRequest(userMessages: string[], userRequest: string | undefined): string | undefined {
+  const said = userMessages.map((m) => m.trim()).filter(Boolean);
+  const own = userRequest?.trim();
+  return own && said.length === 1 && said[0] === own ? own.slice(0, 3000) : undefined;
+}
+
 /** The user's own messages to the coordinator, oldest first. Direct messages to sub-agents are left out. */
 export function userMessagesOf(entries: ChatEntry[]): string[] {
   return entries.filter(isPrompt).map((e) => e.text);

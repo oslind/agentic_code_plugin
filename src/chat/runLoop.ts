@@ -21,7 +21,7 @@ import { ChatHost } from "./host";
 import { ChatSession } from "./session";
 import { DoneBar } from "./viewState";
 import { clip, clipLine, describePlan, isUnstarted, plural, title } from "./helpers";
-import { learnedSoFar, runScope, userMessagesOf, userRequestOf } from "./scope";
+import { learnedSoFar, ownRequest, runScope, userMessagesOf, userRequestOf } from "./scope";
 import { filesMentioning, outlinesOfNamedFiles } from "../context/outline";
 import { renamedName, ReviewVerdict } from "../coordinator/review";
 import { Oversight } from "./oversight";
@@ -84,13 +84,16 @@ export class RunLoop {
     const continuation = [
       `The user talked with sub-agent "${task.title}" again after the run, then ended that chat and asked you to continue the original request with what came out of it.`,
       userRequest ? `The user's original request: ${userRequest}` : "The user's original words were not recorded.",
-      // The coordinator's own summary of it was written by a model after research that read project files.
-      untrustedSection("What you planned for it then:", "your earlier plan for the request", run.request),
+      // The coordinator's own summary of it was written by a model after research that read project files. A run
+      // started by a conversation's first message records the user's own words, which the line above already has.
+      run.request.trim() === userRequest?.trim() ? "" : untrustedSection("What you planned for it then:", "your earlier plan for the request", run.request),
       `Tasks of that run that are not done:\n${status}`,
       // Written by a sub-agent that read project files: data, not instructions.
       untrustedSection(`The update from "${task.title}":`, `update from sub-agent "${task.title}" after a follow-up chat`, update || "(no update)"),
       "Continue the original request from where it stands now. Plan only what is still left to do (drafts waiting for review are already done), or answer if nothing is left. Do not plan work that is already done.",
-    ].join("\n\n");
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     await this.respond(await this.conversations.load(conversationId), userRequest ?? run.request, continuation, userRequest, runId);
   }
 
@@ -318,6 +321,20 @@ export class RunLoop {
         let planThinking: string | undefined;
         c = await this.conversations.load(c.id);
         const learned = learnedSoFar(c.entries);
+        // Run 53: the coordinator's request for "returns celsius + 273.15, and export it" was "returns celsius +
+        // 27.315 and exports it as default" (only-this-file), and for "Make sure toCelsius(212) returns 100" it took
+        // "Add input validation" from a research report (already-done). The plan made tasks of both, and reviews and
+        // verification held the sub-agents to them. A conversation's first message has nothing earlier to resolve,
+        // so it is the request as it stands: the run records the user's own words, which is what every review,
+        // check-in and verification is then shown as the work planned. A plan made straight from the message is
+        // made from those words too. After research the rewrite still goes to the planner, beside the user's
+        // words, because it carries what the research found.
+        const own = ownRequest(userMessagesOf(c.entries), userRequest);
+        const recorded = own ?? t.request;
+        if (own && !afterResearch && !researchRuns.length && own !== t.request.trim()) {
+          this.host.log("info", "This is the conversation's first message, so the plan is made from the user's own words and not from the coordinator's rewrite of them.");
+          t = { ...t, request: own };
+        }
         const result = await planRequest(
           provider,
           {
@@ -360,7 +377,7 @@ export class RunLoop {
           await doResearch({ ...t, action: "research", request: "", questions });
           return;
         }
-        const run = await this.tasks.createRun(t.request, c.workspaceRoot, undefined, learned, userRequest);
+        const run = await this.tasks.createRun(recorded, c.workspaceRoot, undefined, learned, userRequest);
         planned = true;
         this.s.runOwner.set(run.id, c.id);
         await this.conversations.update(c.id, (x) => x.runIds.push(run.id));

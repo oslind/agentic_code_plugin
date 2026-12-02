@@ -1101,7 +1101,7 @@ export class Verifier {
     try {
       result = await planRequest(
         this.s.coordinatorProvider(workspaceRoot, runId),
-        { request: fixUpRequest(userRequest, round, v.missing.length, !!diagnosis), planned: run.request, fileTree, learned: [diagnosis, fixUpNotes(v, v.checks ?? [], reports)].filter(Boolean).join("\n\n"), maxTasks: Math.min(4, Math.max(1, v.missing.length), this.host.delegationLimits().maxTasks), skills: await this.host.skills?.(workspaceRoot).catch(() => undefined) },
+        { request: fixUpRequest(userRequest, round, v.missing.length, !!diagnosis), planned: run.request.trim() === userRequest?.trim() ? undefined : run.request, fileTree, learned: [diagnosis, fixUpNotes(v, v.checks ?? [], reports)].filter(Boolean).join("\n\n"), maxTasks: Math.min(4, Math.max(1, v.missing.length), this.host.delegationLimits().maxTasks), skills: await this.host.skills?.(workspaceRoot).catch(() => undefined) },
         { signal, onAttempt: (n, err) => n > 0 && this.host.log("warn", `Fix-up plan retry ${n}: ${err}`) },
       );
     } catch (err) {

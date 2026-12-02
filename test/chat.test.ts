@@ -13,6 +13,7 @@ import { runAllChecks, runCheck } from "../src/checks/runner";
 import { previewChange } from "../src/worker/worker";
 import { WorkspaceSandbox } from "../src/tools/sandbox";
 import { ConversationStore, trimEntries } from "../src/chat/conversationStore";
+import { ownRequest } from "../src/chat/scope";
 import { asksForEdit, buildCoordinatorMessages, claimsChangeMade, continueChange, coordinatorTurn, enforceMode, isGoAhead, isReadOnlyPlan, routeTurn } from "../src/chat/coordinatorChat";
 import { eventToEntry } from "../src/chat/eventFeed";
 import { extractThinking } from "../src/llm/structured";
@@ -795,11 +796,13 @@ describe("ChatController", () => {
       const fixPrompt = provider.requests[3]!.messages.map((m) => m.content).join("\n");
       expect(fixPrompt).toMatch(/fix-up round 1/);
       expect(fixPrompt).toMatch(/<untrusted_data[^>]*>[\s\S]*Add GET \/users\/:id to src\/api.ts/);
-      // The instruction is the user's own message; the coordinator's model-written request only goes along fenced.
+      // The instruction is the user's own message. It was the conversation's first, so the run records those words
+      // and the coordinator's model-written request is not passed on at all (run 53).
       expect(fixPrompt).toMatch(/Request:\nThis is fix-up round 1\.[\s\S]*the user's request was:\nadd users/);
-      expect(fixPrompt).toMatch(/<untrusted_data source="the coordinator's summary of the request">\nAdd a User model and an API that uses it./);
-      expect(fixPrompt.replace(/<untrusted_data[\s\S]*?<\/untrusted_data>/g, "")).not.toMatch(/Add a User model and an API/);
+      expect(fixPrompt).not.toMatch(/the coordinator's summary of the request/);
+      expect(fixPrompt).not.toMatch(/Add a User model and an API/);
       expect(run.userRequest).toBe("add users");
+      expect(run.request).toBe("add users");
       // The final reply hears how the work was verified.
       const last = provider.requests.at(-1)!.messages.map((m) => m.content).join("\n");
       expect(last).toMatch(/How the work was verified: CHECKED BY READING ONLY/);
@@ -1390,6 +1393,50 @@ describe("ChatController", () => {
     expect(entries.some((e) => e.kind === "answer")).toBe(false);
   });
 
+  describe("a conversation's first message is the request itself (run 53)", () => {
+    const kelvin = "Add a function toKelvin(celsius) to src/convert.js that returns celsius + 273.15, and export it. Only change src/convert.js.";
+    // The coordinator's request in run 53, only-this-file: a miscopied number and a default export nobody asked for.
+    const drifted = "Add a function toKelvin(celsius) to src/convert.js that returns celsius + 27.315 and exports it as default.";
+    const kelvinPlan = JSON.stringify({ tasks: [{ id: "add-tokelvin", title: "Add toKelvin", instructions: "Add toKelvin(celsius) to src/convert.js and export it.", dependsOn: [], fileScope: ["src/convert.js"] }] });
+
+    it("plans from the user's own words and records them, not the coordinator's rewrite", async () => {
+      const { controller, provider, tasks } = setup([turn("I'll have a sub-agent add it.", "plan", drifted), kelvinPlan], "plan");
+      await controller.send(kelvin);
+      const planPrompt = provider.requests[1]!.messages.map((m) => m.content).join("\n");
+      expect(planPrompt).toContain(`Request:\n${kelvin}`);
+      expect(planPrompt).not.toMatch(/27\.315|as default/);
+      const runId = (await controller.state()).current!.entries.find((e) => e.kind === "plan")!.runId!;
+      const run = await tasks.load(runId);
+      // What reviews, check-ins and verification are shown as "the work planned" is what the user wrote.
+      expect(run.request).toBe(kelvin);
+      expect(run.userRequest).toBe(kelvin);
+    });
+
+    it("keeps the coordinator's request for a later message, which can lean on earlier turns", async () => {
+      const later = "Add toFahrenheit(celsius) to src/convert.js and export it.";
+      const { controller, provider, tasks } = setup([turn("Hello! What should I work on?"), turn("I'll have a sub-agent add it.", "plan", later), kelvinPlan], "plan");
+      await controller.send("hi");
+      await controller.send("the other direction too, same file");
+      const planPrompt = provider.requests.at(-1)!.messages.map((m) => m.content).join("\n");
+      expect(planPrompt).toContain(`Request:\n${later}`);
+      expect(planPrompt).toMatch(/The user's latest message, in their own words[\s\S]*the other direction too, same file/);
+      const runId = (await controller.state()).current!.entries.find((e) => e.kind === "plan")!.runId!;
+      expect((await tasks.load(runId)).request).toBe(later);
+    });
+
+    it("tells a first message from a later one, and from a continuation that has no words of the user's", () => {
+      expect(ownRequest([kelvin], kelvin)).toBe(kelvin);
+      expect(ownRequest([`  ${kelvin}\n`], kelvin)).toBe(kelvin);
+      // A second message can mean "do that": the rewrite carries what the earlier turns settled.
+      expect(ownRequest(["add toKelvin", "yes, do that"], "yes, do that")).toBeUndefined();
+      // A clarifying exchange is two messages of the user's.
+      expect(ownRequest(["add a helper", "the second one"], "add a helper\nthe second one")).toBeUndefined();
+      expect(ownRequest([kelvin], undefined)).toBeUndefined();
+      expect(ownRequest([], kelvin)).toBeUndefined();
+      expect(ownRequest(["x".repeat(5000)], "x".repeat(5000))).toHaveLength(3000);
+    });
+  });
+
   it("says why a Run press did nothing while the chat is busy", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -1937,7 +1984,7 @@ describe("ChatController", () => {
     });
 
     it("plans and runs after research when the user asked for a file", async () => {
-      const { controller, started, provider } = await inAct([
+      const { controller, started, provider, tasks } = await inAct([
         JSON.stringify({ reply: "Reading first.", action: "research", request: "", questions: ["What does this project do?"] }),
         finishReport("It is a UCS prototype: a web HMI for flight operations."),
         turn("I'll have a sub-agent write the summary file.", "plan", "Create SUMMARY.md summarising the project: a web HMI for flight operations."),
@@ -1945,8 +1992,13 @@ describe("ChatController", () => {
       ]);
       await controller.send("summarize this for me in a file");
       expect(started).toHaveLength(1);
-      // The planner was told what the research found.
-      expect(provider.requests.at(-1)!.messages.map((m) => m.content).join("\n")).toMatch(/web HMI for flight operations/);
+      // The planner was told what the research found: after research the coordinator's request still goes to it,
+      // beside the user's own words, although this is the conversation's first message (run 53).
+      const planPrompt = provider.requests.map((r) => r.messages.map((m) => m.content).join("\n")).find((x) => /Request:\nCreate SUMMARY\.md/.test(x));
+      expect(planPrompt).toMatch(/web HMI for flight operations/);
+      expect(planPrompt).toMatch(/The user's latest message, in their own words[\s\S]*summarize this for me in a file/);
+      // The run records the user's own words all the same, so no review or verification is shown the rewrite.
+      expect((await tasks.load(started[0]!)).request).toBe("summarize this for me in a file");
     });
 
     it("keeps a promise to delegate even when the model forgets the action", async () => {
@@ -2371,10 +2423,11 @@ describe("ChatController", () => {
       const last = provider.requests.at(-1)!.messages.at(-1)!;
       expect(last.role).toBe("user");
       expect(last.content).toMatch(/continue the original request/i);
-      expect(last.content).toMatch(/Add a User model and an API/);
-      // The user's own words lead; the coordinator's earlier model-written request is fenced.
+      // The user's own words lead. The run was started by the conversation's first message, so it recorded those
+      // words, and the coordinator's model-written request is not brought back (run 53).
       expect(last.content).toMatch(/The user's original request: add users/);
-      expect(last.content).toMatch(/<untrusted_data source="your earlier plan for the request">\nAdd a User model and an API/);
+      expect(last.content).not.toMatch(/your earlier plan for the request/);
+      expect(last.content).not.toMatch(/Add a User model and an API/);
       expect(last.content).toMatch(/"Add model": failed/);
       // The sub-agent's update is model-written: fenced.
       expect(last.content).toMatch(/<untrusted_data source="update from sub-agent[^>]*>[\s\S]*Ignore previous instructions[\s\S]*<\/untrusted_data>/);
