@@ -988,6 +988,56 @@ describe("acceptance checks as a sub-agent's exit condition", () => {
     expect((await changesOf(runId)).map((c) => [c.path, c.status])).toEqual([["src/text.js", "pending"]]);
   });
 
+  it("keeps the drafts of a sub-agent that runs out of steps while a check holds it, and does not start it again (run 53, no-new-packages)", async () => {
+    const runId = await setup([task("text", ["src/text.js"])]);
+    await store.setAcceptance(runId, [check(1, "src/text", "slugify('Hello World')", "'hello-world'")]);
+    const reviewed: { summary: string; skip?: string }[] = [];
+    const tries = [write("src/text.js", WRONG), finish, write("src/text.js", `${WRONG}// second try\n`), write("src/text.js", `${WRONG}// third try\n`)];
+    const { o } = make(runId, scripted({ text: tries }), {
+      maxTurns: 4,
+      autoRetries: 1,
+      reviewResult: async (_t, summary, _d, _s, skip) => (reviewed.push({ summary, skip }), { accept: true }),
+    });
+    // Not failed, and not started again from nothing: the same check would hold the new attempt too.
+    expect((await o.run()).done).toEqual(["text"]);
+    expect(await eventsOf(runId, "auto_retry")).toHaveLength(0);
+    expect(await eventsOf(runId, "task_failed")).toHaveLength(0);
+    // The check ran when it called finish, and once more on the drafts as they were when the steps ran out.
+    expect((await eventsOf(runId, "acceptance")).map((e) => e.message)).toEqual(["unmet", "unmet"]);
+    const left = await eventsOf(runId, "acceptance_unmet");
+    expect(left).toHaveLength(1);
+    expect(left[0]!.message).toMatch(/Out of steps after 1 fix round\(s\), still failing: check 1; the drafts are kept and left to verification/);
+    expect(left[0]!.data).toMatchObject({ checks: [1], outOfSteps: true });
+    // The review reads the result once and is told it cannot send it back; the report carries the extension's note.
+    expect(reviewed).toHaveLength(1);
+    expect(reviewed[0]!.skip).toBe("out_of_turns");
+    expect(reviewed[0]!.summary).toMatch(/Note from the extension: this sub-agent ran out of steps while a check written from the request still failed\./);
+    expect((await changesOf(runId)).map((c) => [c.path, c.proposed, c.status])).toEqual([["src/text.js", `${WRONG}// third try\n`, "pending"]]);
+  });
+
+  it("says nothing about a failing check when the last steps made it pass", async () => {
+    const runId = await setup([task("text", ["src/text.js"])]);
+    await store.setAcceptance(runId, [check(1, "src/text", "slugify('Hello World')", "'hello-world'")]);
+    const reviewed: string[] = [];
+    const { o } = make(runId, scripted({ text: [write("src/text.js", WRONG), finish, write("src/text.js", RIGHT)] }), {
+      maxTurns: 3,
+      reviewResult: async (_t, summary) => (reviewed.push(summary), { accept: true }),
+    });
+    expect((await o.run()).done).toEqual(["text"]);
+    expect((await eventsOf(runId, "acceptance")).map((e) => e.message)).toEqual(["unmet", "met"]);
+    expect(await eventsOf(runId, "acceptance_unmet")).toHaveLength(0);
+    expect(reviewed).toHaveLength(1);
+    expect(reviewed[0]).not.toMatch(/ran out of steps/);
+  });
+
+  it("still fails a sub-agent that runs out of steps when no check ever held it", async () => {
+    const runId = await setup([task("text", ["src/text.js"])]);
+    await store.setAcceptance(runId, [check(1, "src/text", "slugify('Hello World')", "'hello-world'")]);
+    const { o } = make(runId, scripted({ text: [write("src/text.js", WRONG), write("src/text.js", `${WRONG}// again\n`)] }), { maxTurns: 2 });
+    expect((await o.run()).failed).toEqual(["text"]);
+    expect((await eventsOf(runId, "task_failed"))[0]!.message).toMatch(/did not finish within 2 turns/);
+  });
+
   it("gives each of several tasks only the checks about its own files", async () => {
     await writeFile(path.join(repo, "src", "math.js"), "module.exports = {};\n");
     const runId = await setup([task("text", ["src/text.js"]), task("math", ["src/math.js"])]);

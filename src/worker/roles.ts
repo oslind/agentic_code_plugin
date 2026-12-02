@@ -95,6 +95,7 @@ export const UNMET_NOTE = {
   untested: (what: string) => `Note from the extension: this sub-agent did not run ${what} after its last change.`,
   testsRan: (code: number) => `Note from the extension: this test sub-agent's last test run after its last change exited with code ${code}${code === 0 ? "" : " (a failure, or the tests could not start)"}.`,
   testsNotRun: (changed: boolean) => `Note from the extension: this test sub-agent did not run the tests${changed ? " after its last change" : ""}, so any test results in its report are not confirmed.`,
+  outOfSteps: "Note from the extension: this sub-agent ran out of steps while a check written from the request still failed. Its drafts are kept as they were then, and the report above is from before its last changes.",
 } as const;
 
 /** A runner at the start of a command segment: the common test runners and package-manager test scripts. */

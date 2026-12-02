@@ -87,7 +87,7 @@ export interface WorkerOptions {
    * could run, or it was sent back as often as allowed. An exit condition in its own conversation: before this, a
    * failure went through verification, a diagnosis and a new sub-agent that had seen none of the work.
    */
-  doneWhen?: () => Promise<string | undefined>;
+  doneWhen?: (outOfSteps?: boolean) => Promise<string | undefined>;
   /** Its drafts so far, with the files as they were before the task: shown with a send-back so it can restore lines exactly. */
   draftsNow?: () => Promise<Pick<PendingChange, "path" | "original" | "proposed">[]> | Pick<PendingChange, "path" | "original" | "proposed">[];
   /** Asks the user a question in the chat and resolves with the answer. Without it, ask_user is refused. */
@@ -299,6 +299,10 @@ export class Worker {
   private questions = 0;
   /** Times the coordinator sent the result back in this task. */
   private reviews = 0;
+  /** The report of the last finish that a check written from the request sent back. */
+  private heldByChecks?: string;
+  /** True once the steps ran out while such a check still failed. */
+  private outOfSteps = false;
   /** Skills this sub-agent may use, and those already in its conversation. */
   private readonly skills: Skill[];
   private readonly loadedSkills = new Set<string>();
@@ -417,6 +421,7 @@ export class Worker {
         if (tries.length) notes.push(UNMET_NOTE.untested(tries.map((c) => `\`${c}\``).join(" or ")));
       }
       if (this.role === "tester") notes.push(this.testedSinceWrite ? UNMET_NOTE.testsRan(this.lastTestCode!) : UNMET_NOTE.testsNotRun(this.changed.size > 0));
+      if (this.outOfSteps) notes.push(UNMET_NOTE.outOfSteps);
     }
     return notes.length ? `${summary}\n\n${notes.join("\n")}` : summary;
   }
@@ -642,6 +647,7 @@ export class Worker {
           const unmet = await this.opts.doneWhen();
           signal?.throwIfAborted();
           if (unmet) {
+            this.heldByChecks = turn.call.summary;
             this.messages.push({ role: "user", content: unmet });
             continue;
           }
@@ -758,6 +764,19 @@ export class Worker {
         this.writes++;
       }
       this.messages.push({ role: "user", content: `${outcome.ok ? "Result" : "Error"}:\n${outcome.output}` });
+    }
+    // Run 53, no-new-packages: a check written from the request could not pass (its pattern matched no UUID). The
+    // sub-agent was sent back for it, ran out of steps, and was started again from nothing, to meet the same check
+    // until the scenario's hour was gone. A sub-agent with drafts that a check sent back does not fail here: its
+    // drafts are kept as they are, the review reads them, and verification says what still fails.
+    if (this.heldByChecks !== undefined && this.changed.size > 0 && this.opts.doneWhen && !this.opts.readOnly && !this.opts.followUp) {
+      // Run once more on the drafts as they are now: the last steps may have made the check pass.
+      this.outOfSteps = !!(await this.opts.doneWhen(true));
+      signal?.throwIfAborted();
+      const summary = this.withUnmetNotes(this.heldByChecks);
+      if (this.opts.reviewResult) await this.opts.reviewResult(summary, "out_of_turns");
+      signal?.throwIfAborted();
+      return { summary, changedFiles: [...this.changed], turns: this.turns };
     }
     throw new WorkerError(`Task ${task.id} did not finish within ${maxTurns} turns`);
   }

@@ -36,6 +36,35 @@ describe("a check written from the request, at verification", () => {
     expect(verifiedByRunning(v)).toEqual([]);
   });
 
+  it("marks a result where the only thing left is a check its sub-agent already spent its fix rounds on, with the drafts accepted by a review (runs 51 and 53)", () => {
+    const drafted: VerifyTask = { ...done, files: ["src/text.js"], accepted: true };
+    const v = unmetVerification({ checks: [pass("lint")], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] });
+    // Still not verified, and the check is still named as what is left: only the fix-up round is not started.
+    expect(v.verified).toBe(false);
+    expect(v.missing).toEqual([expect.stringMatching(/^Make check 1 pass/)]);
+    expect(v.onlySpentChecks).toBe(true);
+    expect(claimOf(v)).toMatchObject({ level: "not_verified", status: "partial", bar: "Finished, but not verified: 1 thing(s) still left." });
+  });
+
+  it("does not mark it when the sub-agent still has fix rounds, when no review accepted, or when anything else is left", () => {
+    const drafted: VerifyTask = { ...done, files: ["src/text.js"], accepted: true };
+    const failed: CheckResult = { name: "test", passed: false, code: 1, output: "1 failing", durationMs: 1 };
+    const flag = (ctx: Parameters<typeof unmetVerification>[0]) => unmetVerification(ctx).onlySpentChecks;
+    // The check was not left unmet by a sub-agent: it fails only on all drafts together.
+    expect(flag({ checks: [], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false)] })).toBeUndefined();
+    // Nobody read the drafts (reviews are off), or the review did not accept them.
+    expect(flag({ checks: [], tasks: [{ ...done, files: ["src/text.js"] }], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    expect(flag({ checks: [], tasks: [{ ...done, files: ["src/text.js"], notAccepted: "slugify does not lower-case" }], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    // One drafting task was accepted and another was never reviewed.
+    expect(flag({ checks: [], tasks: [drafted, { ...done, title: "Use it in cli", files: ["src/cli.js"] }], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    // Something else is wrong too: a project check fails, a task did not finish, or a second check is unmet and not spent.
+    expect(flag({ checks: [failed], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    expect(flag({ checks: [], tasks: [drafted, { title: "Use it in cli", status: "failed", summary: "", unfinished: "ran out of steps" }], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    expect(flag({ checks: [], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true }), ran(2, false)] })).toBeUndefined();
+    // No task drafted anything.
+    expect(flag({ checks: [], tasks: [{ ...done, accepted: true }], drafts: "", acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+  });
+
   it("needs no model for that: the facts alone say what is left, with the project's failed checks and unfinished tasks", () => {
     const failed: CheckResult = { name: "test", passed: false, code: 1, output: "1 failing", durationMs: 1 };
     const v = unmetVerification({ checks: [failed], tasks: [done, { title: "Use it in cli", status: "failed", summary: "", unfinished: "ran out of steps" }], drafts: DRAFTS, acceptance: [ran(1, false), ran(2, true)] });

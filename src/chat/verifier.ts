@@ -228,6 +228,24 @@ export class Verifier {
         if (verification.verified) return { outcome, verification };
         // Nothing specific to fix: no fix-up tasks are invented, the user reviews the work.
         if (verification.manualReview && verification.missing.length === 0) return { outcome, verification };
+        // Runs 51 and 53: a check that no right code could pass (assert.property, a pattern no UUID matches) took
+        // the sub-agent's fix rounds, then a fix-up task and its fix rounds, until the scenario's hour was gone, and
+        // the code was bent toward the check on the way. Over runs 49 to 51, whenever a review accepted the drafts
+        // while a check stayed unmet, the check was the wrong one. When the only thing against "done" is a check the
+        // sub-agents already spent their fix rounds on, and a review accepted the drafts, nobody is sent back for it
+        // again. Not verified, and it says so.
+        if (verification.onlySpentChecks) {
+          const unmet = (verification.acceptance ?? []).filter((a) => !a.passed);
+          const still = `${unmet.map((a) => `check ${a.id}`).join(" and ")} still fail${unmet.length === 1 ? "s" : ""}`;
+          await this.s.append(conversationId, {
+            author: "coordinator",
+            runId,
+            tone: "warning",
+            tag: "not verified",
+            text: `${still[0]!.toUpperCase()}${still.slice(1)} after the sub-agent's own fix rounds, and the review of the drafts accepted them, so I am not sending sub-agents back for ${unmet.length === 1 ? "it" : "them"}. Either the work does not do what the check asks, or the check asks for something your request did not: I wrote the checks from your request, and they can be wrong. The drafts are kept as they are. What each check runs is under "Done when" above.`,
+          });
+          return { outcome, verification };
+        }
         // A check is a model's reading of the request and can be wrong. When the checks fail exactly as they did
         // before the last fix-up round, no further round is started: the drafts stay, and the user judges the check.
         const unmetNow = unmetSignature(verification);
@@ -319,11 +337,15 @@ export class Verifier {
     const run = await this.tasks.load(runId);
     // The latest review of each task: one that ended "not accepted" (sent back as often as allowed) holds "done".
     const reviews = new Map<string, string>();
+    // And the tasks whose latest review accepted the result.
+    const accepted = new Set<string>();
     const events = await this.tasks.readLog(runId).catch(() => []);
     for (const e of events) {
       if (e.type !== "coordinator_review" || !e.taskId) continue;
       if (e.message === "not_accepted") reviews.set(e.taskId, typeof e.data?.feedback === "string" ? e.data.feedback : "");
       else reviews.delete(e.taskId);
+      if (e.message === "accept") accepted.add(e.taskId);
+      else accepted.delete(e.taskId);
     }
     const tasks: VerifyTask[] = run.tasks.map((t) => {
       const notStarted = t.status === "pending";
@@ -337,6 +359,7 @@ export class Verifier {
         // fix-ups are now dropped before they run. Run 10: the only task never wrote its file, its review said
         // so twice, and verification still called the request done. A task not accepted holds "done" either way.
         notAccepted: latest.has(t.id) ? reviews.get(t.id) : undefined,
+        ...(accepted.has(t.id) ? { accepted: true } : {}),
         files: [...new Set((run.changes ?? []).filter((ch) => (ch.taskId === t.id || (ch.combinedWith ?? []).includes(t.id)) && ch.status !== "rejected" && ch.status !== "reverted").map((ch) => ch.path))],
       };
     });
@@ -577,10 +600,12 @@ export class Verifier {
       const results = await runAllChecks(accept.map((a) => ({ name: `done-when ${a.id}`, command: a.command, timeoutMs: ACCEPTANCE_TIMEOUT_MS })), async () => (folder = await scratch.sync(files)), signal, (check) => this.approveVerifyCheck(conversationId, runId, check, new Set()), this.host.terminal?.(workspaceRoot));
       signal.throwIfAborted();
       const out: AcceptanceRun[] = [];
+      // The checks a sub-agent already had its fix rounds for (or its last steps), with the check still failing.
+      const spent = new Set((await this.tasks.readLog(runId)).filter((e) => e.type === "acceptance_unmet").flatMap((e) => (Array.isArray(e.data?.checks) ? (e.data.checks as unknown[]) : [])));
       for (const [i, a] of accept.entries()) {
         const r = results[i];
         if (!r || r.skipped) continue;
-        const ended = acceptanceRun(a, r, folder);
+        const ended: AcceptanceRun = { ...acceptanceRun(a, r, folder), ...(spent.has(a.id) ? { spent: true } : {}) };
         out.push(ended);
         await this.s.append(conversationId, {
           author: "coordinator",

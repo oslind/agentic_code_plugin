@@ -1047,6 +1047,46 @@ describe("ChatController", () => {
       expect((await controller.state()).done).toMatchObject({ status: "partial" });
     });
 
+    it("does not send sub-agents back for a check they already spent their fix rounds on when a review accepted the drafts (runs 51 and 53)", async () => {
+      // As the sub-agent phase leaves it: check 1 still failed after the fix rounds, and the review accepted the drafts.
+      const spent = async (hooks: RunHooks, runId: string, store: TaskStore) => {
+        const ran = (await store.load(runId)).tasks.filter((x) => x.status === "pending").map((x) => x.id);
+        await draft(WRONG)(hooks, runId, store);
+        for (const taskId of ran) {
+          await store.log({ runId, taskId, type: "acceptance_unmet", message: "Still failing after 2 fix round(s): check 1; the drafts are kept and left to verification", data: { checks: [1] } });
+          await store.log({ runId, taskId, type: "coordinator_review", message: "accept", data: { feedback: "slugify is added and exported." } });
+        }
+      };
+      const { controller, started, tasks, provider } = setup([...start(), proposal(), reply], "act", { ...on, workspace: ws, verifyRounds: 4, during: spent });
+      await controller.send(ASKED);
+      const state = await controller.state();
+      const entries = state.current!.entries;
+      // No diagnosis, no fix-up plan and no second run: plan, plan, the check, the final reply.
+      expect(started).toHaveLength(1);
+      expect(provider.requests).toHaveLength(4);
+      expect((await tasks.load(started[0]!)).tasks.map((t) => t.id)).toEqual(["add-slugify"]);
+      expect(entries.filter((e) => e.tag === "check done-when 1").map((e) => e.tone)).toEqual(["warning"]);
+      expect(entries.filter((e) => e.tag === "not verified").at(-1)!.text).toMatch(/^Check 1 still fails after the sub-agent's own fix rounds, and the review of the drafts accepted them, so I am not sending sub-agents back for it\.[\s\S]*they can be wrong\. The drafts are kept as they are\./);
+      // Never more than "not verified": the check is named as what is left, and the drafts wait for the user.
+      expect(state.done).toMatchObject({ status: "partial", text: expect.stringMatching(/^Finished, but not verified: 1 thing\(s\) still left\./) });
+      expect(provider.requests.at(-1)!.messages.map((m) => m.content).join("\n")).toMatch(/How the work was verified: NOT VERIFIED\./);
+      expect((await tasks.load(started[0]!)).changes!.map((c) => [c.path, c.status])).toEqual([["src/text.js", "pending"]]);
+    });
+
+    it("still sends sub-agents back for such a check when no review accepted the drafts", async () => {
+      const unread = async (hooks: RunHooks, runId: string, store: TaskStore) => {
+        const ran = (await store.load(runId)).tasks.filter((x) => x.status === "pending").map((x) => x.id);
+        await draft(WRONG)(hooks, runId, store);
+        for (const taskId of ran) await store.log({ runId, taskId, type: "acceptance_unmet", message: "Still failing after 2 fix round(s): check 1", data: { checks: [1] } });
+      };
+      const { controller, started, tasks } = setup([...start(), proposal(), JSON.stringify({ causes: [] }), onePlan("fix-slugify"), reply], "act", { ...on, workspace: ws, verifyRounds: 4, during: unread });
+      await controller.send(ASKED);
+      // One fix-up round as before, ended by the rule for a check that fails exactly as it did.
+      expect(started).toHaveLength(2);
+      expect((await tasks.load(started[0]!)).tasks.map((t) => t.id)).toEqual(["add-slugify", "fix1-fix-slugify"]);
+      expect((await controller.state()).current!.entries.filter((e) => e.tag === "not verified").at(-1)!.text).toMatch(/^After the last fix-up, check 1 still fails exactly as before/);
+    });
+
     it("keeps no check that passes already or that it may not run, and then says the result was only read", async () => {
       const passesNow = { what: "the module loads", kind: "script", language: "javascript", code: "const t = require('./src/text');\nrequire('assert').ok(t);", command: "", prints: "" };
       const outside = { what: "the server answers", kind: "command", language: "", code: "", command: "curl http://localhost:3000", prints: "" };

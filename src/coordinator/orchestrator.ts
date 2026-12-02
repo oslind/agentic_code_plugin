@@ -273,7 +273,7 @@ export class Orchestrator {
       const scripts = accept.flatMap((c) => (c.script ? [[c.script.file, c.script.code] as const] : []));
       const checkDir = () => scratch.sync(new Map([...overlay.allChanges(), ...scripts]));
       let sentBack = 0;
-      const doneWhen = async (): Promise<string | undefined> => {
+      const doneWhen = async (outOfSteps = false): Promise<string | undefined> => {
         const approve = this.o.approveCommand && ((c: CheckConfig) => this.o.approveCommand!(task, c));
         let folder: string | undefined;
         const results = await runAllChecks(mine.map((c) => ({ name: `done-when ${c.id}`, command: c.command, timeoutMs: ACCEPTANCE_TIMEOUT_MS })), async () => (folder = await checkDir()), signal, approve, this.o.terminal);
@@ -287,9 +287,11 @@ export class Orchestrator {
         await this.log("acceptance", !ran.length ? "not run" : unmet.length ? "unmet" : "met", task.id, { checks: ran.map((r) => ({ id: r.check.id, passed: r.ok })), sentBack });
         if (!unmet.length) return undefined;
         // A check can be wrong. After the fix rounds the draft is kept as it is, and verification says what still fails.
-        if (sentBack >= this.o.maxFixRounds) {
-          await this.log("acceptance_unmet", `Still failing after ${sentBack} fix round(s): ${unmet.map((r) => `check ${r.check.id}`).join(", ")}; the drafts are kept and left to verification`, task.id, { checks: unmet.map((r) => r.check.id) });
-          return undefined;
+        if (sentBack >= this.o.maxFixRounds || outOfSteps) {
+          const after = outOfSteps ? `Out of steps after ${sentBack} fix round(s), still failing` : `Still failing after ${sentBack} fix round(s)`;
+          await this.log("acceptance_unmet", `${after}: ${unmet.map((r) => `check ${r.check.id}`).join(", ")}; the drafts are kept and left to verification`, task.id, { checks: unmet.map((r) => r.check.id), ...(outOfSteps ? { outOfSteps: true } : {}) });
+          // With no steps left there is nobody to send back: the caller only hears that a check still fails.
+          return outOfSteps ? `Still failing: ${unmet.map((r) => `check ${r.check.id}`).join(", ")}` : undefined;
         }
         sentBack++;
         return unmetNote(unmet.map((r) => ({ check: r.check, output: `${checkOutput(r.result.output, 900, folder)}${r.result.passed && r.check.prints ? `\n[The output does not contain ${JSON.stringify(r.check.prints)}]` : ""}` })), this.o.maxFixRounds - sentBack);

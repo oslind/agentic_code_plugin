@@ -92,6 +92,8 @@ export interface VerifyTask {
   notAccepted?: string;
   /** The files it drafted, as paths in the project (drafts the user rejected left out). */
   files?: string[];
+  /** True when the latest review of its result accepted it. Unset when no review read it. */
+  accepted?: boolean;
 }
 
 export interface VerifyContext {
@@ -177,6 +179,12 @@ export interface Verification {
    * failed. The user has to review the work; no fix-up tasks are invented.
    */
   manualReview?: boolean;
+  /**
+   * Not verified, and the only thing against "done" is a check written from the request that its sub-agent already
+   * had its fix rounds for: a review accepted every task that drafted a file, and nothing else failed or was left.
+   * A check can be wrong, so no sub-agent is sent back for it again.
+   */
+  onlySpentChecks?: boolean;
   /** Commands and checks the drafts broke (failing with them, not without them), with both outputs: evidence for the diagnosis before a fix-up. */
   broken?: { line: string; output: string; before?: string }[];
   /** The run's acceptance checks as they ended on all drafts together, when it has any. */
@@ -780,8 +788,14 @@ function guardByRules(
   }
   if (forced.length) {
     const adjusted = d.verdict === "done" ? `It said done, but ${ctx.noDrafts && unmetKept.length && !failed.length ? "no file was changed and nothing in the project shows the request already met" : unmetChecks.length ? "a check written from your request still fails on the drafts" : d.verdict === "done" && unmetKept.length && !failed.length ? "it marked a part of your request as not met" : failed.length ? "a check failed" : caused.length ? "a command fails because of the drafts" : unfinished.length ? "a task did not finish" : rejected.length ? "a task's review did not accept its drafts" : "a draft cannot load"}, so it is not.` : undefined;
+    // Nothing else is forced (no review that did not accept, no unfinished task, no failed check or command, no
+    // part marked unmet), and a review read and accepted the result of every task that drafted a file: only checks
+    // whose fix rounds are spent stand against "done". Without a review nobody has read the drafts, and the
+    // fix-up round stays.
+    const drafters = ctx.tasks.filter((t) => !!t.files?.length);
+    const onlySpentChecks = d.verdict === "done" && unmetChecks.length > 0 && forced.length === unmetChecks.length && unmetChecks.every((a) => a.spent === true) && drafters.length > 0 && drafters.every((t) => t.accepted === true);
     missing = [...forced, ...missing.filter((m) => !forced.includes(m))].slice(0, 6);
-    return { verified: false, evidence, summary, missing, thought: d.thought, adjusted };
+    return { verified: false, evidence, summary, missing, thought: d.thought, adjusted, ...(onlySpentChecks ? { onlySpentChecks } : {}) };
   }
   // Everything it named is a failure the checks showed was there before the request: by rule that is not missing
   // work, so the request is done, and the old failure is named for the user.

@@ -538,6 +538,8 @@ export interface AcceptanceRun {
   output: string;
   /** The end of its output on the project before the run. */
   before: string;
+  /** True when a sub-agent was already sent back for it as often as allowed, or ran out of steps on it, and it still failed. */
+  spent?: boolean;
 }
 
 /** `root` is the folder of the copy it ran in. */
