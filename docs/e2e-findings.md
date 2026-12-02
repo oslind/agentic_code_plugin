@@ -719,7 +719,14 @@ The evidence for the second point is from runs 49 to 51: whenever a review accep
 
 Not covered: the sub-agent's own two fix rounds still bend right code toward a wrong check before any review reads it; a wrong check that bent code then passes (only a review's reading stands against that, as before).
 
-1,131 unit tests. Not run on the model yet.
+**3. The same failure in two copies of the project is the same failure (found in run 54, while it ran).** In project-skill-untrusted of run 54 the work was right, both checks passed, the review accepted, and the result still ended "not verified" after two fix-ups nobody asked for. The sub-agent had once typed `node .agentic-check-1.cjs && node .agentic,2.cjs` (a comma for "-check-"), and then ran both checks the right way. The rule that reruns a sub-agent's failed commands with and without the drafts ran the slip again in its two copies. The checks' scripts are in neither, so it failed in both on the missing script, but Node named the script by its whole path, and the two paths differ in the copy's own folder name ("…/baseline-2f92f3b9/…" and "…/rerun-2f92f3b9/…"). The comparison read that as a failure the drafts caused, and "Make `…` pass again: it fails with the drafts and not without them" was forced into every verification round. The diagnosis found no cause, a fix-up was planned anyway, and two tasks edited test.js.
+
+- What a command prints on a copy of the project now reads as it would in the project: the copy's folder is taken out of every path, at all four places where the extension runs commands on copies for verification (the saved checks with and without the drafts, the sub-agents' failed commands with and without the drafts, and the trial of a diagnosed fix). The same failure in two copies compares as the same, and no prompt or chat entry names a folder that is gone a moment later. This was a defect for any failure whose error line holds a whole path (a missing module, a file that cannot be opened), not only for this slip.
+- A sub-agent's command that runs a check's script is not rerun for the comparison at all. Until now only the check's exact command was left out. The checks are judged by the extension's own runs of them, and their scripts exist only in the copies made for that.
+
+Not covered: the slip is still among "commands that failed" given to the final reply, as a fact from the run log; a fix-up is still planned when a forced item is there and the diagnosis names no cause.
+
+1,137 unit tests. Not run on the model yet.
 
 ## Run 53: all 56 on 359bc52, judged run 1 of 3, no false claim, 51 of 54 right, 386 min (2026-12-02)
 

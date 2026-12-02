@@ -10,7 +10,8 @@ import { ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
 import { AcceptanceCheck, PendingChange, Task } from "../state/types";
 import { mentionsFile } from "./coverage";
-import { CheckConfig, CheckResult, checkStatus, runAllChecks } from "../checks/runner";
+import { ApproveCommand, CheckConfig, CheckResult, checkStatus, runAllChecks } from "../checks/runner";
+import { CommandSink } from "../checks/commandTerminal";
 import { detectChecks } from "../checks/detect";
 import { Expectation, expectedOutput, printingFiles, ProgramRun, programFile, quotesSomething, unmetExpectations } from "../coordinator/expectedOutput";
 import { BrokenCommand, Cause, causeLine, diagnose, Diagnosis, diagnosisNote, DraftFile, keptLine, namedPaths, patchedFile, RelatedFile } from "../coordinator/diagnose";
@@ -24,12 +25,12 @@ import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } f
 import { filesMentioning } from "../context/outline";
 import { conventionFilesOf, conventionsText } from "../skills/catalog";
 import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
-import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, partsLeftOut, Proposal, proposeAcceptance, uselessBefore } from "../coordinator/acceptance";
+import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, partsLeftOut, Proposal, proposeAcceptance, runsCheckScript, uselessBefore } from "../coordinator/acceptance";
 import { ChatHost, RunHooks } from "./host";
 import { ChatSession } from "./session";
 import { clip } from "./helpers";
 import { FailedCommand, failedCommandsOf } from "./synthesis";
-import { asksToFixFailures, failedBefore, failureLines, splitFailures, withAssertNotes } from "../checks/failures";
+import { asksToFixFailures, failedBefore, failureLines, splitFailures, withAssertNotes, withoutFolder } from "../checks/failures";
 import { researchEntries, researchFindings, runScope, userMessagesOf, userRequestOf } from "./scope";
 import { promises as fs } from "fs";
 import * as path from "path";
@@ -119,6 +120,17 @@ export function misusedCommand(output: string): boolean {
     /\bNo module named '[^']*[\\/][^']*'/.test(t) ||
     /\bcommand not found\b|\bis not recognized as an internal or external command\b|No module named (?:pytest|unittest)\b/.test(t)
   );
+}
+
+/**
+ * Runs commands on a copy of the project. What they print reads as it would in the project: the copy's own folder is
+ * taken out of every path (withoutFolder), so two copies print the same failure the same way and no prompt or chat
+ * entry names a folder that is gone a moment later.
+ */
+export async function runOnCopy(checks: CheckConfig[], copy: () => Promise<string>, signal?: AbortSignal, approve?: ApproveCommand, terminal?: CommandSink): Promise<CheckResult[]> {
+  let folder: string | undefined;
+  const results = await runAllChecks(checks, async () => (folder = await copy()), signal, approve, terminal);
+  return folder ? results.map((r) => ({ ...r, output: withoutFolder(r.output, folder) })) : results;
 }
 
 /** The sub-agents' failed commands, plus each program the drafts are part of that is not among them (run 16). */
@@ -380,8 +392,10 @@ export class Verifier {
       conventions: conventionsText(catalog),
       ...(await this.unchanged(workspaceRoot, newest, said)),
       // The acceptance checks are judged by their own runs above. Their script files exist only in those copies, so
-      // run anywhere else they would fail on a missing file.
-      ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)).filter((f) => !(run.acceptance ?? []).some((a) => sameLine(a.command, f.line))), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
+      // run anywhere else they would fail on a missing file. The same holds for any other command a sub-agent ran
+      // on a check's script (run 54, project-skill-untrusted: `node .agentic-check-1.cjs && node .agentic,2.cjs`,
+      // a slip of the keyboard, failed on the missing script in both copies and was counted against the drafts).
+      ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)).filter((f) => !runsCheckScript(f.line) && !(run.acceptance ?? []).some((a) => sameLine(a.command, f.line))), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
       ...(acceptance.length ? { acceptance } : {}),
       // What the checks that ran say nothing about: a drafted file none of the passing ones is about, and a check
       // that was written for the request and could not be used. A result with either is not verified as a whole.
@@ -637,7 +651,7 @@ export class Verifier {
     const trusted = new Set(checks.map((c) => c.command));
     try {
       // The copy is made only once a check is approved, so nothing is copied for a check the user rejects.
-      const results = await runAllChecks(checks, () => scratch.sync(pendingBase(run.changes)), signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted), this.host.terminal?.(workspaceRoot));
+      const results = await runOnCopy(checks, () => scratch.sync(pendingBase(run.changes)), signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted), this.host.terminal?.(workspaceRoot));
       for (const r of results) {
         const command = checks.find((k) => k.name === r.name)?.command;
         if ((r.skipped && !r.notFound) || !command) continue;
@@ -681,7 +695,7 @@ export class Verifier {
     const scratch = new ScratchCopy(root, [`verify-base-${runId.slice(0, 8)}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
     try {
       const again = checks.filter((k) => failed.some((r) => r.name === k.name));
-      const base = await runAllChecks(again, () => scratch.sync(beforeTheRun(run.changes ?? [])), signal, approve, this.host.terminal?.(workspaceRoot));
+      const base = await runOnCopy(again, () => scratch.sync(beforeTheRun(run.changes ?? [])), signal, approve, this.host.terminal?.(workspaceRoot));
       return results.map((r) => {
         const b = base.find((x) => x.name === r.name);
         if (!failed.includes(r) || !b || b.skipped || b.timedOut || b.notFound) return r;
@@ -858,12 +872,12 @@ export class Verifier {
       // not "without the drafts" at all, and a new failure looked old. The baseline puts back what every file of
       // the run held before its first change.
       const before = beforeTheRun((await this.tasks.load(runId)).changes ?? []);
-      const base = await runAllChecks(commands, () => scratch.sync(before), signal, approve, this.host.terminal?.(workspaceRoot));
+      const base = await runOnCopy(commands, () => scratch.sync(before), signal, approve, this.host.terminal?.(workspaceRoot));
       // Run 9: the failure a sub-agent saw came from its draft halfway through (a broken import), so it did not match
       // the failure without the drafts, and verification blamed a bug from before the request on the drafts.
       // The command runs again on the drafts as they are now, and that run is what is compared.
       const run = await this.tasks.load(runId);
-      const now = await runAllChecks(
+      const now = await runOnCopy(
         commands.map((c) => ({ ...c, name: c.name.replace("baseline", "with drafts") })),
         () => current.sync(pendingBase(run.changes)),
         signal,
@@ -1071,7 +1085,7 @@ export class Verifier {
       if (!patch) continue;
       const copy = new ScratchCopy(root, [`fixtry-${runId.slice(0, 8)}-${i}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
       try {
-        const results = await runAllChecks(
+        const results = await runOnCopy(
           commands.map((b, n) => ({ name: `fix trial ${n + 1}`, command: b.line })),
           () => copy.sync(new Map([...now, [patch.path, patch.text]])),
           signal,

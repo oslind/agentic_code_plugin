@@ -20,6 +20,7 @@ import {
   ProposalContext,
   quotedPieces,
   raisedIn,
+  runsCheckScript,
   scriptFile,
   unknownAssertCall,
   unmetNote,
@@ -51,6 +52,11 @@ describe("which proposed checks are worth running", () => {
     const { checks } = checkedProposals([script(code)], ctx);
     expect(checks[0]).toMatchObject({ command: "node .agentic-check-1.mjs", script: { file: ".agentic-check-1.mjs" }, files: ["src/slug.js"] });
     expect(scriptFile(2, "python", "import calc")).toBe(".agentic-check-2.py");
+  });
+
+  it("knows a command line that runs a check's script, whatever else is on it (run 54)", () => {
+    for (const line of ["node .agentic-check-1.cjs", "node .agentic-check-1.cjs && node .agentic,2.cjs", "python3 ./.agentic-check-2.py", 'node ".agentic-check-12.mjs"', "cd src && node ..\\.agentic-check-3.cjs"]) expect(runsCheckScript(line)).toBe(true);
+    for (const line of ["node test.js", "node .agentic,2.cjs", "node my.agentic-check-1.cjs", "node .agentic-check-1.cjs.bak", "npm test -- agentic-check"]) expect(runsCheckScript(line)).toBe(false);
   });
 
   it("reads a script whose line breaks arrived escaped twice as it was meant (run 45, python-project)", () => {

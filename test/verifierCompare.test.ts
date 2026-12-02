@@ -67,6 +67,32 @@ describe("comparing a failed command with the project without the drafts", () =>
   });
 });
 
+describe("a failure that names a file by its whole path (run 54, project-skill-untrusted)", () => {
+  // The command fails on a file that is in neither copy, so Node names it by its path inside each copy:
+  // ".../baseline-<run>/index.js" without the drafts and ".../rerun-<run>/index.js" with them.
+  const missing = [{ line: "node index.js", output: "Error: Cannot find module '/somewhere/else/index.js'" }];
+
+  it("is the same failure with and without the drafts, so it was there before and is not the drafts' doing", async () => {
+    const { verifier, root, runId, appended } = await setup("module.exports = { v: 1, w: 2 };\n");
+    const r = await verifier.compareWithProject("c", root, runId, missing, [], new AbortController().signal);
+    expect(r.failedCommands).toEqual([]);
+    expect(r.preexistingFailures?.map((f) => f.line)).toEqual(["node index.js"]);
+    // What is shown and handed on names the file as it is in the project, never a copy's folder.
+    expect(r.preexistingFailures![0]!.output).toMatch(/Error: Cannot find module 'index\.js'/);
+    expect(JSON.stringify([r, appended])).not.toMatch(/baseline-|rerun-|agentic-scratch/);
+    const v = guardVerification({ verdict: "done", verified: "Read the drafts.", missing: [] }, { checks: [], tasks: [], ...r });
+    expect(v.missing).toEqual([]);
+  });
+
+  it("is the same failure for a saved check too", async () => {
+    const { verifier, root, runId, appended } = await setup("module.exports = { v: 1, w: 2 };\n");
+    const [r] = await verifier.runVerifyChecks("c", root, runId, [{ name: "start", command: "node index.js" }], new AbortController().signal);
+    expect(r!.passed).toBe(false);
+    expect(r!.failedBefore).toBe("before");
+    expect(JSON.stringify([r, appended])).not.toMatch(/verify-|agentic-scratch/);
+  });
+});
+
 describe("a saved check that fails on all drafts together (run 16, old-test-pins-value)", () => {
   const check = [{ name: "tests", command: "node test.js" }];
   it("is marked as failing before when it fails only the way it did without the drafts", async () => {

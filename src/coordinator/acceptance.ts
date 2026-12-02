@@ -279,6 +279,11 @@ export function scriptFile(id: number, language: "javascript" | "python", code: 
   return `.agentic-check-${id}.${/^\s*(?:import\s[^(]|export\s)/m.test(code) ? "mjs" : "cjs"}`;
 }
 
+/** Whether a command line runs a check's script (scriptFile): such a file exists only in the copies made for the checks. */
+export function runsCheckScript(line: string): boolean {
+  return /(?:^|[\s/\\'"=])\.agentic-check-\d+\.(?:cjs|mjs|py)(?![\w.-])/.test(line);
+}
+
 /**
  * The proposals that are worth running, as checks without their result on the project yet, and why each other one
  * was left out. Nothing here is taken on trust: a script may only load the project's own files and assert, a

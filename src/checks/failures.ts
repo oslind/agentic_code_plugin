@@ -19,6 +19,30 @@ export function failureLines(output: string): string[] {
 }
 
 /**
+ * A command's output with the folder it ran in taken out of every path, so a file reads as it does in the project and
+ * the same failure reads the same in two copies of it. Run 54, project-skill-untrusted: a command failed on a file
+ * that was in neither copy, and the two error lines differed only in the copies' own folder names
+ * ("…/rerun-2f92f3b9/x.cjs" and "…/baseline-2f92f3b9/x.cjs"), so the failure was called new with the drafts and two
+ * fix-ups were sent after it.
+ */
+export function withoutFolder(output: string, ...folders: (string | undefined)[]): string {
+  const all = [...new Set(folders.flatMap((f) => (f ? [f.replace(/[\\/]+$/, "")] : [])))].filter((f) => f.length > 1).sort((a, b) => b.length - a.length);
+  let text = output;
+  for (const folder of all) {
+    // Either separator at every level (Node prints a Windows path with "\", a file: URL has "/"), and a doubled
+    // backslash where the path is printed as a quoted string.
+    const sep = "(?:\\\\\\\\|[\\\\/])";
+    const levels = folder
+      .split(/[\\/]+/)
+      .map((l) => l.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join(sep);
+    const flags = /^[a-z]:/i.test(folder) ? "gi" : "g";
+    text = text.replace(new RegExp(`${levels}${sep}`, flags), "").replace(new RegExp(`${levels}(?![\\w.-])`, flags), ".");
+  }
+  return text;
+}
+
+/**
  * Whether a command that failed with the drafts failed the same way without them. "before": every failure
  * line it printed with the drafts shows without them too, so the request did not cause it. "new": it passed
  * without the drafts, or printed failures there that it did not print before. "unknown": no failure lines

@@ -1005,6 +1005,24 @@ describe("ChatController", () => {
       expect(planned).toMatchObject({ message: "1 check(s)", data: { kept: [{ id: 1, command: "node .agentic-check-1.cjs" }], dropped: [] } });
     });
 
+    it("does not run a sub-agent's own command on a check's script again, so its slip is not counted against the drafts (run 54)", async () => {
+      // project-skill-untrusted: the sub-agent mistyped the second script's name, then ran both checks the right way.
+      // The scripts are in neither comparison copy, so the slip failed there with and without the drafts.
+      const slip = "node .agentic-check-1.cjs && node .agentic,2.cjs";
+      const during = async (hooks: RunHooks, runId: string, store: TaskStore) => {
+        await draft(RIGHT)(hooks, runId, store);
+        await store.log({ runId, taskId: "add-slugify", type: "command", message: slip, data: { command: slip, passed: false, code: 1, output: "Error: Cannot find module '/tmp/copy/.agentic,2.cjs'" } });
+      };
+      const { controller } = setup([...start(), proposal(), verdict("done", "The check passes."), reply], "act", { ...on, workspace: ws, verifyRounds: 2, during });
+      await controller.send(ASKED);
+      const state = await controller.state();
+      const entries = state.current!.entries;
+      expect(entries.find((e) => e.kind === "command" && e.command?.line === slip)).toMatchObject({ tone: "warning" });
+      expect(entries.filter((e) => e.tag === "rerun")).toEqual([]);
+      expect(entries.find((e) => e.tag === "verified")!.text).toMatch(/^Verified by running: the request is done\./);
+      expect(state.done).toMatchObject({ status: "finished", text: "Finished and verified by running a check written from your request. Drafts are waiting for your review." });
+    });
+
     it("keeps a check whose line breaks arrived escaped twice, and names it in the run's events (run 45)", async () => {
       // As qwen sent the Python checks of run 45: the whole script on one line, with "\\n" written out.
       const oneLine = JSON.stringify({ checks: [{ what: "slugify('Hello World') returns 'hello-world'", kind: "script", language: "javascript", code: SCRIPT.replace(/\n/g, "\\n"), command: "", prints: "" }] });
