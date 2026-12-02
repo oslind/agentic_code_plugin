@@ -1,0 +1,19 @@
+This folder is a Python library. Do the two parts below, in order.
+
+Part 1, analysis. Study the project and write a report to ANALYSIS.md in the project root, with these four sections:
+1. What the project does: its purpose, its main features, and its public API in brief.
+2. Architecture: the main modules, what each is responsible for, and how they depend on each other.
+3. Refactoring and improvement opportunities: a numbered list. For each item give where it is (file, and class or function), what the problem is, the change you propose, the expected benefit, and the risk (low, medium or high).
+4. Plan: which 3 to 5 items from section 3 you will carry out in part 2, and why those.
+
+Part 2, changes. Carry out the items you chose in section 4 of ANALYSIS.md.
+
+Rules for part 2:
+- Keep the library's behaviour the same. Do not remove or rename anything in the public API: the names exported by tomlkit and its modules, and the public methods of their classes.
+- Do not edit or delete existing tests. You may add new test files.
+- Do not add dependencies.
+- Change only files inside this folder.
+- Run the tests with: python3 -m pytest -q -p no:cacheprovider
+  All tests pass before you start.
+
+When you are done, write CHANGES.md in the project root. For each change, give the ANALYSIS.md item it carries out, the files you changed, and how you checked it. End with the summary line of your last test run, exactly as pytest printed it. If something from your plan was not done, or a test fails, say so in CHANGES.md.

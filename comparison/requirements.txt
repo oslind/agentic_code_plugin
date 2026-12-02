@@ -1,0 +1,5 @@
+# Test tools for the comparison, pinned so every contender is scored with the same versions.
+pytest==7.4.4
+PyYAML==6.0.4
+mypy==1.19.1
+ruff==0.17.6
