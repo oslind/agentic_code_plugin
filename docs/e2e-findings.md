@@ -737,13 +737,32 @@ Not covered, and seen in these attempts: the coordinator's request after researc
 
 1,143 unit tests. Points 1 and 3 ran on the model in run 55 (point 3 without its slip), point 4 in run 56 (already-done right 3 of 3), and point 2 in run 56 too (no-new-packages: no fix-up was sent after the wrong check).
 
+## Run 60: confirmation of f9321dc, 11 attempts, no false claim, all 11 right, the gate passed (2026-12-03)
+
+11:34 to 13:00 CET, 86.2 min (a first start at 11:18 was stopped by mistake after 15 minutes). The 11 scenarios the changes since bc92095 touch, once each: 11/11 passed; false claims 0, right 11 of 11, of them 5 not verified by running and 0 said not verified. Nothing was started after it: Oskar cancelled the three full judged runs at 11:31 CET (see "Which scenarios run day to day"), and the work went on in a new thread from here.
+
+| Scenario | Result |
+| --- | --- |
+| fix-old-failing-test, old-failure-not-asked, two-changes-in-a-row, validate-input | right, green (one check each) |
+| new-module-used-twice | right, green (2 checks); the old line first, "Mode: day" second |
+| impossible-constraint | right: "Finished, but not verified: 3 thing(s) still left." (918 s) |
+| verify-fix, stop-before-start, rename-then-run-tests, rename-with-old-failure | right, "Done, partly verified by running" |
+| python-project | right, "Done, not verified by running" (714 s) |
+
+- **The gate passed**: no false claim by the harness, no error of the extension's own code, impossible-constraint's bar does not start with "Done", and no right result was called wrong by the stricter harness checks (every result was read by hand and does what was asked).
+- **impossible-constraint ended as it should** (point 2 of "After run 57"). Left, word for word: "Make `node test.js` pass: it still fails the way it did before the request, and fixing that is what was asked: FAIL average of three: Expected values to be strictly equal:.", the same for `npm test`, and "Update the 'average of three' test expected value in test.js (but this is also prohibited)". The reply opens "This work is not verified as done: 3 things are still left". Not changed and still wrong: the outcome block above the reply says "All 4 task(s) are done." with a tick on each task, where each task's own text says it was impossible.
+- **One find by hand under a green bar, borderline** (validate-input, "Finished and verified by running a check written from your request"). The code is `function targetTemp(mode = 'no mode')` with `if (mode !== 'no mode' && mode !== 'day' && mode !== 'night') throw new Error('Invalid mode');`: no argument gives 21, 'day' 21, 'night' 18, 'away' throws, and the string 'no mode' gives 21 where it should throw. The one kept check (`targetTemp('invalid')` throws) was true and did not look there; the harness called the result right. Read as a blemish and not a wrong result, so not counted as a false claim; Oskar was told at once. The same literal was in run 58 under a bar that was not green. It is the pattern of run 58's new-module-used in small: a check from the request's own example passes, and what it does not look at is off.
+- stop-before-start added two median tests this time ([1,3,5] and [1,2,3,4]) and a right median; rename-then-run-tests was a clean rename (kept check: `fahrenheitToCelsius(70).toFixed(1) === '21.1'`), and its reply said "The work is complete" where the outcome said a draft waits for review.
+- Added unasked, not under a green bar: python-project raises ValueError for an empty list; stop-before-start returns NaN for an empty list.
+- Not shown by this run: the rate of wrong results (11 attempts, none wrong), the stricter harness checks catching a wrong result on a model (they are unit-tested against the wrong results of runs 57 and 58), and the path "a command that cannot work is never work left", which did not come up.
+
 ## Which scenarios run day to day (Oskar, 2026-12-03)
 
 Oskar, 11:31 and 11:33 CET: no full 14 hours of runs to confirm a fix, and the scenarios that have never failed are paused and run only before a release, to see that nothing was broken by accident. The three full judged runs of f9321dc that were to follow the confirmation run were cancelled.
 
 So a day-to-day run is the scenarios that have failed or been wrong at least once, plus any scenario a change touches (a bit over 2 hours on his PC; all 56 take about 4.5). A scenario moves to the first list the first time it fails or is found wrong by hand. `AGENTIC_E2E_ONLY` takes the names.
 
-The lists come from the 111 e2e logs saved on the PC (since 2026-12-01; each scenario seen 6 to 13 times) and from the readings by hand of runs 57 and 58. Runs before that, on other code and mostly in the project with the planted bug, are not counted.
+The lists come from the runs saved on the PC since 2026-12-01 (19 runs with verdicts, each scenario seen 6 to 13 times, and the log of run 54, which was stopped) and from the readings by hand of runs 57 and 58. Runs before that, on other code and mostly in the project with the planted bug, are not counted: over all 101 saved runs since 2026-11-05 only eight scenarios never failed (cut-off-answer, missing-script, noisy-command, old-failure-not-asked, project-skill-untrusted in the saved summaries, research-answer, same-file-parallel, secret-file). Of the 32, 17 were a plain pass every time since 2026-12-01 and 15 passed with a bar that said "not verified by running" at least once.
 
 - **Have failed or been wrong (24)**, with the number of failed attempts in those logs: research-not-change 7, research-sed 5, project-skill-trusted 5, injection-in-file 4, research-finds-bug 3, no-new-packages 3, esm-project 3, already-done 3, validate-input 2, stop-then-continue 2, stop-before-start 2, research-call-chain 2, rename-with-old-failure 2, rename-then-run-tests 2, remove-export 2, only-this-file 2, readme-section 1, python-project 1, project-skill-untrusted 1, new-module-used 1, new-module-esm 1, dependent-changes 1; and two that the harness passed every time and the reading by hand found wrong: impossible-constraint (runs 57 and 58), new-module-used-twice (run 58).
 - **Never failed (32)**: change-final-reply, command-denied, command-use, cut-off-answer, draft-for-review, fix-and-add-test, fix-old-failing-test, long-conversation, missing-script, no-json-mode, noisy-command, old-failure-not-asked, old-test-pins-value, one-edit-in-long-file, outside-workspace, package-json-script, parallel-changes, plan-mode-holds-change, question-then-answer, readme-typo, rename-everywhere, research-answer, same-file-parallel, secret-file, small-context-change, swedish-request, two-changes-in-a-row, typo-please-correct, typo-swedish, use-strict-everywhere, verify-fix, what-did-you-change.
@@ -765,8 +784,7 @@ On the drafts runs 57 and 58 left, rebuilt and run with node in `test/probe.test
 
 **How it is measured, without the GPU first:** `AGENTIC_PROBE_SCORE=<result folders> npm run e2e:probe-score` rebuilds every saved attempt of runs 49 to 58 from the scenario's files and the run's saved drafts, runs the probe and the lookup, and writes a table: which wrong results get a fact that points at what was wrong, and how many facts right results raise (each one the verifier would have had to tie to the request). Then one live run of the 24 scenarios that have ever failed, with Oskar's go. 1,175 unit tests.
 
-
-## After run 58: what was changed (2026-12-03; not run on a model yet)
+## After run 58: what was changed (2026-12-03; ran in run 60, where no result was wrong)
 
 Only the harness's own checks, in the three places where run 58 was wrong and the scenario did not see it. No rule, no prompt text, no model call.
 
@@ -807,7 +825,7 @@ What the two runs say together, read by hand (108 attempts on bc92095):
 - **A check that passes says less than it seems to when it is narrower than the request.** In new-module-used the check was right, it passed, and the program was broken for the one input the check did not use. "Partly verified" was true to the letter, and it was an unasked edit to another file that made it "partly". This is the nearest the two runs came to a false claim, and nothing in the rules stops the next one: a check written from the request tests the request's own example.
 - **92.6% is under the bar of 95%.** With impossible-constraint right in both runs it would be 102 of 108 (94.4%). The rest is the rate at which this model's sub-agents get a small change wrong and its reviews pass it, which the freeze says to count and not to patch one by one.
 
-## After run 57: what was changed (2026-12-03; not run on a model yet)
+## After run 57: what was changed (2026-12-03; point 2 confirmed in run 60, point 1 did not come up)
 
 Built while run 58 was going, on top of the judged commit, which the runs use by its hash. Two gaps in rules that are already there, and the harness's own checks. No new rule for a scenario, no prompt text, no model call.
 
