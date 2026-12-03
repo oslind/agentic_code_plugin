@@ -9,7 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { afterAll, describe, expect, it } from "vitest";
 import { thermostat } from "../e2e/projects";
-import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, declaredParams, diffLine, exportedNames, literalArgs, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, unaccountedDiffs } from "../src/coordinator/probe";
+import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, declaredParams, diffLine, exportedNames, literalArgs, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, sameChangeOnce, unaccountedDiffs } from "../src/coordinator/probe";
 import { addedLines, lookedUp, numbersIn, unaccountedNumbers, unsourcedNumbers } from "../src/coordinator/sourced";
 
 const run = (cwd: string, args: string[]) =>
@@ -147,6 +147,24 @@ describe("the probe on the thermostat project", () => {
     const r = await probe(thermostat, drafts, "Add src/mode.js with label(mode) and print label() as a second line in src/index.js; keep the line it prints now.");
     expect(r.programs[0]!.now).toBe("Mode: day\nTarget: 21 C (21.1 C is 70 F)");
     expect(r.programs[1]!.now).toBe("Mode: night\nTarget: 18 C (21.1 C is 70 F)");
+  });
+
+  it("run 61, new-module-used-twice done right: the same added line on both runs is one fact, tied by the file alone", async () => {
+    const drafts = {
+      "src/label.js": "function label(mode) {\n  return 'Mode: ' + (mode || 'day');\n}\n\nmodule.exports = { label };\n",
+      "src/index.js": `${thermostat["src/index.js"]!.replace("const { toCelsius }", "const { label } = require('./label');\nconst { toCelsius }")}console.log(label());\n`,
+    };
+    const r = await probe(thermostat, drafts, "Add src/label.js with label(mode) and print label() as a second line in src/index.js; keep the line it prints now.");
+    expect(r.diffs).toEqual([]);
+    expect(r.programs.map((d) => diffLine(d))).toEqual(["`node src/index.js` prints: without the drafts Target: 21 C (21.1 C is 70 F), with the drafts Target: 21 C (21.1 C is 70 F) ⏎ Mode: day (the same with night)"]);
+    // Run 61 held this back: the night run was its own line, and the verifier had tied only "src/index.js prints Mode: day".
+    expect(unaccountedDiffs(r.programs, [{ asked: "print label() as a second line in src/index.js", found: "src/index.js prints Mode: day as a second line" }], [])).toEqual([]);
+    // Run 58's wrong drafts stay two lines: the night run lost its target, which the plain run did not show.
+    const wrong = sameChangeOnce([
+      { what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 21.0 °C" },
+      { what: "`node src/index.js night` prints", before: "Target: 18 C", now: "Target: 21.0 °C" },
+    ]);
+    expect(wrong.map((d) => d.what)).toEqual(["`node src/index.js` prints", "`node src/index.js night` prints"]);
   });
 
   it("the planted bug fixed: average() of three readings changes, as the request asks", async () => {

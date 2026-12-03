@@ -44,6 +44,8 @@ export interface BehaviourDiff {
   what: string;
   before: string;
   now: string;
+  /** Arguments the same program was run with that showed the same change (the same lines gone and added): one fact. */
+  also?: string[];
 }
 
 const CODE_PATH = /\.(c|m)?js$/i;
@@ -352,6 +354,31 @@ export function programDiffs(runs: { line: string; before?: { passed: boolean; o
     if (was === undefined || is === undefined || was === is) continue;
     out.push({ what: `\`${r.line}\` prints`, before: was, now: is });
   }
+  return sameChangeOnce(out);
+}
+
+/** The lines `now` has that `before` lacks and the other way round, in order: what a change did, whatever else was printed. */
+function changeOf(d: BehaviourDiff): string {
+  const a = d.before.split("\n");
+  const b = d.now.split("\n");
+  return `${a.filter((l) => !b.includes(l)).join("\n")}\u0000${b.filter((l) => !a.includes(l)).join("\n")}`;
+}
+
+/**
+ * A program run with an argument that shows the same change as the plain run (the same lines gone and added) is
+ * the same fact, kept once on the plain run with the argument in `also`. Run 61, new-module-used-twice: "Mode: day"
+ * added to both `node src/index.js` and `node src/index.js night` was two lines, and the second, which the user's
+ * words say nothing about, was held against right work. A change that differs with the argument (run 58's night
+ * target gone) stays its own line.
+ */
+export function sameChangeOnce(diffs: BehaviourDiff[]): BehaviourDiff[] {
+  const out: BehaviourDiff[] = [];
+  for (const d of diffs) {
+    const m = /^`(node\s+\S+)(?:\s+(.+))?` prints$/.exec(d.what);
+    const base = m?.[2] ? out.find((o) => o.what === `\`${m[1]}\` prints`) : undefined;
+    if (base && m?.[2] && changeOf(base) === changeOf(d)) (base.also ??= []).push(m[2]);
+    else out.push({ ...d });
+  }
   return out;
 }
 
@@ -385,5 +412,5 @@ export function unaccountedDiffs(diffs: BehaviourDiff[], parts: { asked: string;
 export function diffLine(d: BehaviourDiff, max = 160): string {
   if (typeof max !== "number" || max < 20) max = 160;
   const cut = (s: string) => (s.length > max ? `${s.slice(0, max)}…` : s).replace(/\n/g, " ⏎ ");
-  return `${d.what}: without the drafts ${cut(d.before)}, with the drafts ${cut(d.now)}`;
+  return `${d.what}: without the drafts ${cut(d.before)}, with the drafts ${cut(d.now)}${d.also?.length ? ` (the same with ${d.also.join(", ")})` : ""}`;
 }
