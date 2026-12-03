@@ -8,7 +8,7 @@ import { TaskStore } from "../state/taskStore";
 import { Run, Task } from "../state/types";
 import { ConversationStore } from "./conversationStore";
 import { untrustedSection } from "../context/untrusted";
-import { CutOff, describeCutOff, failedCommandsOf, ResearchReport, summarizeRun, synthesizeFindings, withDeniedNotice, withoutModelWarnings } from "./synthesis";
+import { CutOff, describeCutOff, failedCommandsOf, ResearchReport, summarizeRun, synthesizeFindings, withDeniedNotice, withFailedCommandsNotice, withoutModelWarnings } from "./synthesis";
 import { compactConversation, compactionNote, planCompaction } from "./compaction";
 import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchPurpose, researchQuestions, researchRoundLimit } from "./coordinatorChat";
 import { WorkspaceSandbox } from "../tools/sandbox";
@@ -872,6 +872,8 @@ export class RunLoop {
     const question = [...runScope(c.entries, run.id)].reverse().find((e) => e.author === "user" && e.kind !== "direct")?.text ?? run.request;
     const changes = run.changes ?? [];
     const of = (status: string) => [...new Set(changes.filter((ch) => ch.status === status).map((ch) => ch.path))];
+    // The commands whose latest run in this request failed: given to the model, and named by rule if it leaves one out.
+    const failed = failedCommandsOf(runScope(c.entries, run.id));
     const result = await summarizeRun(
       this.s.coordinatorProvider(workspaceRoot),
       {
@@ -884,7 +886,7 @@ export class RunLoop {
           files: [...new Set(changes.filter((ch) => ch.taskId === t.id && ch.status !== "rejected").map((ch) => ch.path))],
         })),
         drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected") },
-        failedCommands: failedCommandsOf(runScope(c.entries, run.id)),
+        failedCommands: failed,
         verification: verification && { verified: verification.verified, verdict: claimOf(verification).verdict, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
       },
       { signal, onError: (m) => this.host.log("warn", m) },
@@ -905,7 +907,7 @@ export class RunLoop {
       tag: "final reply",
       ...(result.cutOff ? { tone: "warning" as const, cutOff: true } : {}),
       runId: run.id,
-      text: result.cutOff ? `${result.text}\n\n… (cut off here)` : withNotVerifiedNotice(withRejectedNotice(withNoChangeNotice(withDeniedNotice(withoutModelWarnings(result.text), [...this.s.deniedFor(run.id)].filter((d) => question.includes(d))), changes), changes), verification),
+      text: result.cutOff ? `${result.text}\n\n… (cut off here)` : withNotVerifiedNotice(withRejectedNotice(withNoChangeNotice(withFailedCommandsNotice(withDeniedNotice(withoutModelWarnings(result.text), [...this.s.deniedFor(run.id)].filter((d) => question.includes(d))), failed), changes), changes), verification),
       thinking: clip(result.thinking),
     });
     return result.cutOff;
