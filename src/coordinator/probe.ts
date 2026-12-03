@@ -64,8 +64,10 @@ export function exportedNames(text: string): string[] {
   for (const m of text.matchAll(/module\.exports\s*=\s*\{([^}]*)\}/g)) {
     for (const part of m[1]!.split(",")) {
       const [left, right] = part.split(":").map((s) => s.trim());
-      // `{ a }` exports a; `{ b: c }` exports b; `{ ...rest }` exports nothing we can name.
-      if (left && !left.startsWith("...")) add(right !== undefined ? left : left);
+      // `{ a }` exports a; `{ b: c }` exports b; `{ now() {…} }` exports now; `{ ...rest }` exports nothing we can name.
+      const method = /^(?:async\s+)?(?:get\s+|set\s+)?([A-Za-z_$][\w$]*)\s*\(/.exec(left ?? "");
+      if (method) add(method[1]);
+      else if (left && !left.startsWith("...")) add(right !== undefined ? left : left);
     }
   }
   for (const m of text.matchAll(/(?:^|\n)\s*(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=/g)) add(m[1]);
@@ -200,6 +202,75 @@ export function probeCalls(files: ProbeFile[], sources: string[], said?: string,
     }
   }
   return out;
+}
+
+/** What a function that exists only with the drafts gives for one input: a fact to read against the request, not a difference. */
+export interface NewResult {
+  /** The call, such as `newId()` or `median([1, 3, 5])`. */
+  what: string;
+  now: string;
+}
+
+/**
+ * The calls to make on the copy with the drafts only: every function a drafted module exports with the drafts and
+ * did not export before (not a rename's new name), with the literal argument lists the project, the drafts (a test
+ * the sub-agent wrote) or the user's words call it with, and once with no arguments when it declares none. Run 61,
+ * no-new-packages: newId() returned 24 hex characters with no dashes, the check written from the request asserted a
+ * string, and the verifier read "generates a UUID" from the sub-agent's report. Nothing had called the function.
+ */
+export function newCalls(files: ProbeFile[], sources: string[], said?: string, maxPerFile = 6): ProbeCall[] {
+  const out: ProbeCall[] = [];
+  let n = 0;
+  const renamedTo = said ? renamePair(said)?.to : undefined;
+  for (const f of files) {
+    if (!CODE_PATH.test(f.path) || /(^|\/)(test|tests|__tests__|spec)(\/|\.)|\.(test|spec)\.[cm]?js$/i.test(f.path)) continue;
+    const was = new Set(exportedNames(f.before ?? ""));
+    const names = exportedNames(f.now).filter((x) => x !== "*" && !was.has(x) && x !== renamedTo);
+    let count = 0;
+    for (const name of names) {
+      const params = declaredParams(f.now, name);
+      const fromWords = said ? literalArgs([said], name).filter((a) => a !== "" || !params) : [];
+      const argLists = [...new Set([...literalArgs(sources, name), ...fromWords])];
+      if (!argLists.length && params === 0) argLists.push("");
+      for (const args of argLists) {
+        if (count >= maxPerFile) break;
+        out.push({ id: `n${++n}`, file: f.path, name, args });
+        count++;
+      }
+    }
+  }
+  return out;
+}
+
+/** What each new function gave on the copy with the drafts, as facts; a call whose result is missing is left out. */
+export function newResults(calls: ProbeCall[], now: ProbeResult[]): NewResult[] {
+  const n = new Map(now.map((r) => [r.id, r]));
+  const out: NewResult[] = [];
+  for (const c of calls) {
+    const is = shown(n.get(c.id));
+    if (is !== undefined) out.push({ what: callLabel(c), now: is });
+  }
+  return out;
+}
+
+/** One line per new function's result, for the reader and the user. */
+export function giveLine(g: NewResult, max = 160): string {
+  if (typeof max !== "number" || max < 20) max = 160;
+  return `${g.what} gives ${(g.now.length > max ? `${g.now.slice(0, max)}…` : g.now).replace(/\n/g, " ⏎ ")}`;
+}
+
+/**
+ * The new functions' results the verifier did not account for: nothing it found and no missing item names the call,
+ * or its function with the value. What the request asked ("newId() returns a UUID") names the call too, and says
+ * nothing about the value, so it does not count.
+ */
+export function unaccountedGives(gives: NewResult[], parts: { found: string }[], missing: string[]): NewResult[] {
+  const texts = [...parts.map((p) => p.found), ...missing].map(squeeze);
+  return gives.filter((g) => {
+    const key = squeeze(g.what);
+    const fn = squeeze(g.what.replace(/\(.*$/, ""));
+    return !texts.some((t) => t.includes(key) || (fn.length >= 4 && t.includes(fn) && t.includes(squeeze(g.now))));
+  });
 }
 
 /**

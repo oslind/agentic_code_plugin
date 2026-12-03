@@ -37,7 +37,7 @@ Never failed (32), before a release: change-final-reply, command-denied, command
 
 ### Scoring finished runs without a model
 
-`AGENTIC_PROBE_SCORE=3 npm run e2e:probe-score` (the three newest live runs, or a comma-separated list of result folders) rebuilds every saved attempt from the scenario's files and the run's saved drafts, runs the behaviour diff and the number lookup on it (`src/coordinator/probe.ts`, `src/coordinator/sourced.ts`; see docs/e2e-findings.md, "Behaviour diff and numbers from nowhere"), and writes `e2e/results/probe-score-<time>.md`: per attempt, what the code does differently with the drafts and which numbers come from nowhere. No GPU; a run of 56 attempts takes a minute or two.
+`AGENTIC_PROBE_SCORE=3 npm run e2e:probe-score` (the three newest live runs, or a comma-separated list of result folders) rebuilds every saved attempt from the scenario's files and the run's saved drafts, runs the behaviour diff and the number lookup on it (`src/coordinator/probe.ts`, `src/coordinator/sourced.ts`; see docs/e2e-findings.md, "Behaviour diff and numbers from nowhere"), and writes `e2e/results/probe-score-<time>.md`: per attempt, what the code does differently with the drafts, what the new functions give for the project's own inputs, and which numbers come from nowhere. No GPU; a run of 56 attempts takes a minute or two.
 
 ### Settings
 

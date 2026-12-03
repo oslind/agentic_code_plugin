@@ -25,7 +25,7 @@ import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } f
 import { filesMentioning } from "../context/outline";
 import { conventionFilesOf, conventionsText } from "../skills/catalog";
 import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
-import { behaviourDiffs, PROBE_FILE, probeCalls, ProbeFile, probeScript, programDiffs, programVariants, parseProbeOutput, renamedCalls } from "../coordinator/probe";
+import { behaviourDiffs, newCalls, newResults, PROBE_FILE, probeCalls, ProbeFile, probeScript, programDiffs, programVariants, parseProbeOutput, renamedCalls } from "../coordinator/probe";
 import { unsourcedNumbers } from "../coordinator/sourced";
 import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, partsLeftOut, Proposal, proposeAcceptance, runsCheckScript, uselessBefore } from "../coordinator/acceptance";
 import { ChatHost, RunHooks } from "./host";
@@ -965,7 +965,7 @@ export class Verifier {
    * script is written into the copies only. With it, the numbers the drafts add that are in neither the user's
    * words nor the project (VerifyContext.unsourced). Nothing here calls a model.
    */
-  async behaviourOf(conversationId: string, workspaceRoot: string, runId: string, run: Run, newest: Map<string, PendingChange>, said: string, signal: AbortSignal): Promise<Pick<VerifyContext, "behaviour" | "unsourced">> {
+  async behaviourOf(conversationId: string, workspaceRoot: string, runId: string, run: Run, newest: Map<string, PendingChange>, said: string, signal: AbortSignal): Promise<Pick<VerifyContext, "behaviour" | "gives" | "unsourced">> {
     if (!newest.size || !this.host.delegationLimits().verify) return {};
     const root = await this.host.openFolder(workspaceRoot);
     if (!root) return {};
@@ -991,11 +991,14 @@ export class Verifier {
     const calls = probeCalls(probeFiles, sources, said);
     const renamed = renamedCalls(calls, said);
     const all = [...calls, ...renamed.flatMap((p) => [p.from, p.to]).filter((c) => !calls.includes(c))];
+    // The functions that exist only with the drafts: what they give is a fact for the reader, not a difference.
+    const fresh = newCalls(probeFiles, sources, said);
+    const probed = [...all, ...fresh];
     const programs = programVariants(await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), sources);
     const found = unsourced.length ? { unsourced } : {};
-    if (!all.length && !programs.length) return found;
-    const script = probeScript(all);
-    const commands: CheckConfig[] = [...(all.length ? [{ name: "behaviour probe", command: `node ${PROBE_FILE}`, timeoutMs: 60_000 }] : []), ...programs.map((line, i) => ({ name: `program ${i + 1}`, command: line, timeoutMs: 60_000 }))];
+    if (!probed.length && !programs.length) return found;
+    const script = probeScript(probed);
+    const commands: CheckConfig[] = [...(probed.length ? [{ name: "behaviour probe", command: `node ${PROBE_FILE}`, timeoutMs: 60_000 }] : []), ...programs.map((line, i) => ({ name: `program ${i + 1}`, command: line, timeoutMs: 60_000 }))];
     // The same rule as the checks written from the request: with "Run commands" on they run, since the probe is the
     // extension's own script and the programs are the project's; otherwise the user is asked once per command, and
     // the yes holds for both copies and the later rounds of the run.
@@ -1017,15 +1020,17 @@ export class Verifier {
       const b = await runOnCopy(commands, async () => { const dir = await base.sync(new Map([...before, [PROBE_FILE, script]])); await base.withoutFiles(added); return dir; }, signal, approve, this.host.terminal?.(workspaceRoot));
       const n = await runOnCopy(commands, () => withDrafts.sync(new Map([...pendingBase(run.changes), [PROBE_FILE, script]])), signal, approve, this.host.terminal?.(workspaceRoot));
       const at = (r: CheckResult | undefined) => (r && !r.skipped && !r.notFound ? { passed: r.passed && !r.timedOut, output: r.output } : undefined);
-      const offset = all.length ? 1 : 0;
+      const offset = probed.length ? 1 : 0;
       const diffs = [
         ...(all.length && at(b[0]) && at(n[0]) ? behaviourDiffs(all, parseProbeOutput(b[0]!.output), parseProbeOutput(n[0]!.output), renamed) : []),
         ...programDiffs(programs.map((line, i) => ({ line, before: at(b[i + offset]), now: at(n[i + offset]) }))),
       ];
+      const gives = fresh.length && at(n[0]) ? newResults(fresh, parseProbeOutput(n[0]!.output)) : [];
       if (diffs.length) this.host.log("info", `With the drafts the code does ${diffs.length} thing(s) differently: ${diffs.slice(0, 3).map((d) => d.what).join(", ")}.`);
+      if (gives.length) this.host.log("info", `The new functions give: ${gives.slice(0, 3).map((g) => `${g.what} → ${g.now.slice(0, 60)}`).join(", ")}.`);
       if (unsourced.length) this.host.log("info", `The drafts add numbers from nowhere: ${unsourced.map((u) => `${u.path}: ${u.numbers.join(", ")}`).join("; ")}.`);
-      await this.tasks.log({ runId, type: "behaviour_probe", message: `${diffs.length} difference(s), ${all.length} call(s), ${programs.length} program run(s)`, data: { diffs: diffs.slice(0, 12), calls: all.length, programs, unsourced } }).catch(() => undefined);
-      return { ...found, ...(diffs.length ? { behaviour: diffs.slice(0, 12) } : {}) };
+      await this.tasks.log({ runId, type: "behaviour_probe", message: `${diffs.length} difference(s), ${all.length} call(s), ${fresh.length} new, ${programs.length} program run(s)`, data: { diffs: diffs.slice(0, 12), gives: gives.slice(0, 8), calls: all.length, programs, unsourced } }).catch(() => undefined);
+      return { ...found, ...(diffs.length ? { behaviour: diffs.slice(0, 12) } : {}), ...(gives.length ? { gives: gives.slice(0, 8) } : {}) };
     } catch (err) {
       if (signal.aborted) throw err;
       this.host.log("warn", `Could not compare what the code does with and without the drafts: ${(err as Error).message}`);

@@ -9,7 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { afterAll, describe, expect, it } from "vitest";
 import { thermostat } from "../e2e/projects";
-import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, declaredParams, diffLine, exportedNames, literalArgs, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, sameChangeOnce, unaccountedDiffs } from "../src/coordinator/probe";
+import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, declaredParams, diffLine, exportedNames, giveLine, literalArgs, newCalls, NewResult, newResults, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, sameChangeOnce, unaccountedDiffs, unaccountedGives } from "../src/coordinator/probe";
 import { addedLines, lookedUp, numbersIn, unaccountedNumbers, unsourcedNumbers } from "../src/coordinator/sourced";
 
 const run = (cwd: string, args: string[]) =>
@@ -32,14 +32,15 @@ afterAll(async () => {
 });
 
 /** The whole probe, as the extension runs it: the project before and with the drafts, the calls, both runs, the differences. */
-async function probe(before: Record<string, string>, drafts: Record<string, string>, said: string): Promise<{ calls: ProbeCall[]; diffs: BehaviourDiff[]; programs: BehaviourDiff[] }> {
+async function probe(before: Record<string, string>, drafts: Record<string, string>, said: string): Promise<{ calls: ProbeCall[]; diffs: BehaviourDiff[]; programs: BehaviourDiff[]; gives: NewResult[] }> {
   const after = { ...before, ...drafts };
   const files = Object.keys(drafts).map((p) => ({ path: p, before: before[p] ?? null, now: drafts[p]! }));
   const sources = [...Object.values(before), ...Object.values(drafts)];
   const calls = probeCalls(files, sources, said);
   const renamed = renamedCalls(calls, said);
   const all = [...calls, ...renamed.flatMap((p) => [p.from, p.to]).filter((c) => !calls.includes(c))];
-  const script = probeScript(all);
+  const fresh = newCalls(files, sources, said);
+  const script = probeScript([...all, ...fresh]);
   const a = await project({ ...before, [PROBE_FILE]: script });
   const b = await project({ ...after, [PROBE_FILE]: script });
   const ra = parseProbeOutput((await run(a, [PROBE_FILE])).output);
@@ -47,7 +48,7 @@ async function probe(before: Record<string, string>, drafts: Record<string, stri
   const diffs = behaviourDiffs(all, ra, rb, renamed);
   const lines = programVariants(["node src/index.js"], sources);
   const programs = programDiffs(await Promise.all(lines.map(async (line) => ({ line, before: await run(a, line.split(" ").slice(1)), now: await run(b, line.split(" ").slice(1)) }))));
-  return { calls: all, diffs, programs };
+  return { calls: all, diffs, programs, gives: newResults(fresh, rb) };
 }
 
 describe("reading a module's exports and the project's calls", () => {
@@ -165,6 +166,32 @@ describe("the probe on the thermostat project", () => {
       { what: "`node src/index.js night` prints", before: "Target: 18 C", now: "Target: 21.0 °C" },
     ]);
     expect(wrong.map((d) => d.what)).toEqual(["`node src/index.js` prints", "`node src/index.js night` prints"]);
+  });
+
+  it("run 61, no-new-packages: what a new function gives is a fact, with the inputs the request names (newId() returned 24 hex characters under a green bar)", async () => {
+    const drafts = {
+      "src/id.js": "function newId() {\n  return '100000000000000000000000'.replace(/[01]/g, (c) => (c === '1' ? '4' : Math.floor(Math.random() * 16).toString(16)));\n}\n\nmodule.exports = { newId };\n",
+    };
+    const r = await probe(thermostat, drafts, "Add src/id.js that exports newId() returning a UUID string, with no new dependencies.");
+    expect(r.calls).toEqual([]);
+    expect(r.diffs).toEqual([]);
+    expect(r.gives).toHaveLength(1);
+    expect(r.gives[0]!.what).toBe("newId()");
+    expect(r.gives[0]!.now).toMatch(/^"[0-9a-f]{24}"$/);
+    expect(giveLine(r.gives[0]!)).toMatch(/^newId\(\) gives "[0-9a-f]{24}"$/);
+    // The verifier accounts for it by naming the call, or the function with the value; otherwise it stands as not read.
+    expect(unaccountedGives(r.gives, [{ asked: "newId() returns a UUID", found: `newId() gives ${r.gives[0]!.now}, which has no dashes` }], [])).toEqual([]);
+    expect(unaccountedGives(r.gives, [{ asked: "newId() returns a UUID", found: "src/id.js adds newId generating a UUID string" }], [])).toEqual(r.gives);
+  });
+
+  it("run 61, stop-then-continue: a new median() is called with the input its own test uses, and a function that takes no argument is called once with none", async () => {
+    const drafts = {
+      "src/stats.js": `${thermostat["src/stats.js"]!.replace("module.exports = { average };", "function median(readings) {\n  const s = [...readings].sort((a, b) => a - b);\n  return s[Math.floor(s.length / 2)];\n}\n\nmodule.exports = { average, median };")}`,
+      "test.js": thermostat["test.js"]!.replace("const { average }", "const { average, median }").replace("'average of two'", "'median of three': () => assert.strictEqual(median([1, 3, 5]), 3),\n  'average of two'"),
+      "src/now.js": "module.exports = { now() { return 'noon'; } };\n",
+    };
+    const r = await probe(thermostat, drafts, "Add median(readings) to src/stats.js and export it, and add a test for it to test.js. Also add src/now.js exporting now().");
+    expect(r.gives.map((g) => giveLine(g))).toEqual(["median([1, 3, 5]) gives 3", "now() gives \"noon\""]);
   });
 
   it("the planted bug fixed: average() of three readings changes, as the request asks", async () => {

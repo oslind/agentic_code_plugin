@@ -7,7 +7,7 @@ import { dataBlock, DATA_REMINDER, DATA_RULE } from "../context/untrusted";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { draftProblemsOf } from "../changes/moduleStyle";
 import { AcceptanceRun, unmetWhy } from "./acceptance";
-import { BehaviourDiff, diffLine, unaccountedDiffs } from "./probe";
+import { BehaviourDiff, diffLine, giveLine, NewResult, unaccountedDiffs, unaccountedGives } from "./probe";
 import { unaccountedNumbers, Unsourced, unsourcedLine } from "./sourced";
 import { ChatMessage, ModelProvider } from "../providers/types";
 
@@ -162,6 +162,8 @@ export interface VerifyContext {
    * values come from the project, so they are fenced.
    */
   behaviour?: BehaviourDiff[];
+  /** What the functions that exist only with the drafts give for the project's and the request's inputs (coordinator/probe.ts newCalls): facts to read against the request. Fenced. */
+  gives?: NewResult[];
   /** Numbers the drafts add that are in neither the user's words nor the project before the work (coordinator/sourced.ts). */
   unsourced?: Unsourced[];
 }
@@ -207,6 +209,8 @@ export interface Verification {
   conventionFiles?: string[];
   /** The changes in what the code does that the probe found (VerifyContext.behaviour), with whether a passing check covers each. */
   behaviour?: (BehaviourDiff & { covered: boolean })[];
+  /** What the new functions give (VerifyContext.gives), with whether a passing check exercises each call. */
+  gives?: (NewResult & { covered: boolean })[];
 }
 
 /**
@@ -253,19 +257,22 @@ export interface Claim {
  * for. A check is written from the user's words. What the project's conventions ask of the drafts is part of the
  * work too, and no check says anything about it.
  */
-function notRunFor(v: Pick<Verification, "unchecked" | "leftOut" | "conventionFiles" | "behaviour">): string | undefined {
+function notRunFor(v: Pick<Verification, "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives">): string | undefined {
   const files = v.unchecked ?? [];
   const left = (v.leftOut ?? []).length;
   const conventions = v.conventionFiles ?? [];
   // Runs 57 and 58: a check written from the user's example passed while the code did something else for another
   // input. A change in what the code does that no passing check exercises was accepted by reading, and is said so.
   const changed = (v.behaviour ?? []).filter((d) => !d.covered);
-  if (!files.length && !left && !conventions.length && !changed.length) return undefined;
+  // Run 61, no-new-packages: a new function's result that no passing check exercises was read, not run against the request.
+  const given = (v.gives ?? []).filter((g) => !g.covered);
+  if (!files.length && !left && !conventions.length && !changed.length && !given.length) return undefined;
   const named = files.slice(0, 3).join(", ") + (files.length > 3 ? ` and ${files.length - 3} more` : "");
   const other = left ? `${left === 1 ? "a part" : `${left} parts`} whose check could not be used` : "";
   const rules = conventions.length ? `the project's conventions in ${conventions.join(" and ")}` : "";
   const moved = changed.length ? `${changed.length === 1 ? "a change" : `${changed.length} changes`} in what the code does (${changed.slice(0, 2).map((d) => d.what.replace(/\s*\(was .*\)$/, "").replace(/^(`.+`) prints$/, "what $1 prints")).join(", ")}${changed.length > 2 ? ", …" : ""})` : "";
-  const parts = [named, other, rules, moved].filter(Boolean);
+  const gives = given.length ? `what the new code gives (${given.slice(0, 2).map((g) => g.what).join(", ")}${given.length > 2 ? ", …" : ""})` : "";
+  const parts = [named, other, rules, moved, gives].filter(Boolean);
   return parts.length > 2 ? `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}` : parts.join(", and ");
 }
 
@@ -283,7 +290,7 @@ function notRunFor(v: Pick<Verification, "unchecked" | "leftOut" | "conventionFi
  * ("verified by checking the drafts"), and the 12 results a check covered in full were all right. A result that was
  * read, or checked in part, ends as "Done, not verified by running": the truth about it, with no claim to be wrong.
  */
-export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "checks" | "missing" | "manualReview" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour">): Claim {
+export function claimOf(v: Pick<Verification, "verified" | "acceptance" | "checks" | "missing" | "manualReview" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives">): Claim {
   if (!v.verified) {
     return {
       level: "not_verified",
@@ -337,7 +344,7 @@ Missing work is only what the user's request asked for. Never name removing or r
 When a new test and the code disagree on a detail the user did not name (an error message, a wording), the test is what is wrong: name the test as missing work, never ask to change the code to fit it.
 Commands the sub-agents ran during their tasks do not show that the final drafts pass: a later task may have changed files since. Only the checks on all drafts together show that. With no checks set up, never write that all tests passed.
 A draft that would not load or run is not done: for example ES import/export in a file or project that uses require and module.exports, or an import of a file or name that does not exist. With no checks run, look for this yourself.
-When the evidence lists what the code does differently with the drafts (a call or a command with its result without them and with them), account for every line of it in "parts": one the user's request asks for is a part that is met (copy the call and its new result into "found"); one the request does not ask for is a change nobody asked for, so put it in "missing" with the call and both results, and the verdict is "not_done". The same holds for a number the drafts add that is in neither the request nor the project: name the number in "found" when the request gives or implies it, otherwise in "missing".
+When the evidence lists what the code does differently with the drafts (a call or a command with its result without them and with them), account for every line of it in "parts": one the user's request asks for is a part that is met (copy the call and its new result into "found"); one the request does not ask for is a change nobody asked for, so put it in "missing" with the call and both results, and the verdict is "not_done". The same holds for what a new function gives for an input: it is a met part only when the value is what the request asks for, in its shape and its content (copy the call and its value into "found"); a value that is not what the request asks for goes into "missing" with the call and the value. And for a number the drafts add that is in neither the request nor the project: name the number in "found" when the request gives or implies it, otherwise in "missing".
 Before the verdict, fill "parts": split the user's own words into each separate thing they asked for (each file, each function with its example, each place something must be used or listed, each value), one item per thing. For each, copy into "found" the line of the drafts or of the program output that shows it, and set "met" to true only when that line is what the user asked for, with the user's own values and names. With no line to copy, "found" is "" and "met" is false. A program that prints something other than what the user asked to be printed is not met. Any part that is not met makes the verdict "not_done". Parts come only from the user's words, never from the reports.
 Do not ask for extras the user did not ask for (style, more tests, refactors). If the request is met, say "done".
 In "verified", say what you compared and what it showed, for example "The drafts add the --verbose flag in src/cli.ts and the README line; npm test passed on all drafts together."
@@ -478,6 +485,14 @@ export function buildVerifyMessages(ctx: VerifyContext, contextWindow: number): 
   if (ctx.behaviour?.length) {
     evidence.push(
       `Checked by running, by the extension and not by a model: with the drafts, these calls and commands gave a different result than on the project without them. The project's own inputs were used. Account for every line: a difference the user asked for is a met part (copy the line into "found"); one the request does not ask for is a change nobody asked for and goes into "missing". A line here that you leave out counts as not asked for.\n${dataBlock("what the code does differently with the drafts", fit(ctx.behaviour.slice(0, 8).map((d) => `- ${diffLine(d, 200)}`).join("\n"), 900) ?? "")}`,
+    );
+  }
+  // Run 61, no-new-packages: newId() gave 24 hex characters and the verifier read "a UUID" from the sub-agent's report.
+  // What a new function gives for the project's own inputs is a fact; whether it is what the request asks for is for
+  // the reader to say, and a line it leaves out keeps the result from "verified" (coverageOf).
+  if (ctx.gives?.length) {
+    evidence.push(
+      `Checked by running, by the extension and not by a model: these functions exist only with the drafts, and this is what each gives for an input the project or the request holds. The report of the sub-agent that wrote the function is a claim; this is the value. For each line, say in "parts" whether the value is what the user asked for, in its shape and its content (then copy the call and the value into "found"), or not (then it goes into "missing").\n${dataBlock("what the new functions give with the drafts", fit(ctx.gives.slice(0, 8).map((g) => `- ${giveLine(g, 200)}`).join("\n"), 900) ?? "")}`,
     );
   }
   if (ctx.unsourced?.length) {
@@ -702,9 +717,17 @@ export function confirmedBy(sources: string[]): (found: string) => boolean {
 
 export function guardVerification(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
 ): Omit<Verification, "thinking"> {
-  return { ...guardByRules(d, ctx), ...coverageOf(ctx) };
+  const guarded = guardByRules(d, ctx);
+  // What a new function gives counts as covered when a passing check exercises the call and either asserts on the
+  // value itself (valueInCheck: a run showed it) or the reader accounted for the value (named it in what it found,
+  // or in what is missing). Run 61, no-new-packages: the check called newId() and asserted a string, the reader
+  // wrote "a UUID" from the report, and nothing had looked at the value.
+  const read = new Set(unaccountedGives(ctx.gives ?? [], d.parts ?? [], guarded.missing).map((g) => g.what));
+  const coverage = coverageOf(ctx);
+  const gives = (ctx.gives ?? []).map((g) => ({ ...g, covered: coveredByCheck({ what: g.what, before: "", now: g.now }, ctx.acceptance) && (valueInCheck(g, ctx.acceptance) || !read.has(g.what)) }));
+  return { ...coverage, ...guarded, ...(gives.length ? { gives } : {}) };
 }
 
 /**
@@ -719,23 +742,37 @@ export function coveredByCheck(d: BehaviourDiff, acceptance: AcceptanceRun[] | u
   if (program) return passing.some((a) => squeeze(a.command) === squeeze(program));
   const call = /^([A-Za-z_$][\w$]*)\((.*)\)(?: \(was .*\))?$/.exec(d.what);
   if (!call) return false;
-  return passing.some((a) => a.code !== undefined && new RegExp(`(?<![\\w$.])${call[1]!.replace(/[$]/g, "\\$")}\\s*\\(`).test(a.code) && squeeze(a.code).includes(squeeze(call[2]!)));
+  // `newId(` or `id.newId(`: a call through the module object exercises the function as well (run 61, no-new-packages).
+  return passing.some((a) => a.code !== undefined && new RegExp(`(?<![\\w$])${call[1]!.replace(/[$]/g, "\\$")}\\s*\\(`).test(a.code) && squeeze(a.code).includes(squeeze(call[2]!)));
+}
+
+/**
+ * Whether a passing check written from the request asserts on the value a new function gave: its code holds the
+ * value itself (the quotes of a JSON string aside). Then a run, not a reading, showed the value right. A check that
+ * only calls the function (run 61, no-new-packages: `typeof newId() === 'string'`) does not.
+ */
+export function valueInCheck(g: NewResult, acceptance: AcceptanceRun[] | undefined): boolean {
+  const squeeze = (t: string) => t.replace(/\s+/g, "");
+  const bare = squeeze(g.now.replace(/^"(.*)"$/s, "$1"));
+  if (bare.length < 1 || g.now === "undefined" || g.now.startsWith("threw: ")) return false;
+  return (acceptance ?? []).some((a) => a.passed && a.code !== undefined && squeeze(a.code).includes(bare));
 }
 
 /** The acceptance checks as they ended, and what they do not cover, carried from the context into the result. */
-function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour">): Pick<Verification, "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour"> {
+function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives">): Pick<Verification, "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives"> {
   return {
     ...(ctx.acceptance?.length ? { acceptance: ctx.acceptance } : {}),
     ...(ctx.unchecked?.length ? { unchecked: ctx.unchecked } : {}),
     ...(ctx.leftOut?.length ? { leftOut: ctx.leftOut } : {}),
     ...(ctx.conventionFiles?.length ? { conventionFiles: ctx.conventionFiles } : {}),
     ...(ctx.behaviour?.length ? { behaviour: ctx.behaviour.map((d) => ({ ...d, covered: coveredByCheck(d, ctx.acceptance) })) } : {}),
+    ...(ctx.gives?.length ? { gives: ctx.gives.map((g) => ({ ...g, covered: coveredByCheck({ what: g.what, before: "", now: g.now }, ctx.acceptance) && valueInCheck(g, ctx.acceptance) })) } : {}),
   };
 }
 
 function guardByRules(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "behaviour" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
 ): Omit<Verification, "thinking"> {
   // A check written from the request that still fails on the drafts: missing work whatever anyone read. One that
   // failed inside its own code (unusable) is nobody's missing work: that part is checked by reading only.

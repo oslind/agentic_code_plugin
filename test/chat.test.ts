@@ -1164,10 +1164,14 @@ describe("ChatController", () => {
       expect(card.text).toMatch(/^I'd like to run `node \.agentic-check-1\.cjs` \(check "done-when 1"\), which I wrote from your request to show when it is done: slugify\('Hello World'\) returns 'hello-world'\. It runs now on a copy of your project as it is, where it should fail, and again on the drafts during this run\./);
       expect(card.text).toMatch(/\.agentic-check-1\.cjs, which is written into the copies only:\n```\nconst assert = require\('assert'\);[\s\S]*```\n\nIt is not sandboxed: like any command it runs as you/);
       await controller.decide(card.id, { kind: "allow" });
+      // At verification the probe asks for its own script once (a different command): the check's yes does not cover it.
+      const probe = await waitForCard(controller, "approval");
+      expect(probe.text).toMatch(/^I'd like to run `node \.agentic-probe\.cjs` on the project without the drafts, and again with all drafts\. It is a short script of mine, written into the copies only, that calls the changed functions/);
+      await controller.decide(probe.id, { kind: "allow" });
       await sending;
       const state = await controller.state();
-      // One card: the run on the drafts at verification did not ask again.
-      expect(state.current!.entries.filter((e) => e.kind === "approval")).toHaveLength(1);
+      // Two cards: the check's run on the drafts at verification did not ask again, and the probe asked once.
+      expect(state.current!.entries.filter((e) => e.kind === "approval")).toHaveLength(2);
       expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished and verified by running a check/) });
     });
 
@@ -1176,6 +1180,10 @@ describe("ChatController", () => {
       const sending = controller.send(ASKED);
       const card = await waitForCard(controller, "approval");
       await controller.decide(card.id, { kind: "deny" });
+      // The probe's own script at verification is a separate command, asked and declined as well.
+      const probe = await waitForCard(controller, "approval");
+      expect(probe.text).toMatch(/node \.agentic-probe\.cjs/);
+      await controller.decide(probe.id, { kind: "deny" });
       await sending;
       expect((await tasks.load(started[0]!)).acceptance).toEqual([]);
       const state = await controller.state();
