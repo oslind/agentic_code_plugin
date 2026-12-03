@@ -769,7 +769,7 @@ The lists come from the runs saved on the PC since 2026-12-01 (19 runs with verd
 
 "Never failed" is by the harness's count, and the harness counted too kindly until 2026-12-03 (see "After run 57" and "After run 58"). The 32 have not been run under the stricter checks yet, so their first run before a release may show something new. Most "failed" attempts in the first list were right results that said "not verified" (the research scenarios), not wrong ones.
 
-## Behaviour diff and numbers from nowhere: what the review by reading lets through (2026-12-03; not run on a model yet)
+## Behaviour diff and numbers from nowhere: what the review by reading lets through (2026-12-03; scored on 285 saved attempts, not run on a model yet)
 
 Oskar moved this work to a fresh thread on 2026-12-03 and chose "Behaviour diff, tested offline first". The question left open by runs 57 and 58: six of the eight wrong results were a sub-agent's mistake that the review by reading accepted, and the freeze says not to patch them one by one. What they have in common is not the kind of mistake but where it sat: the checks are written from the user's own example, so they test the one input the user named, and the review reads a diff. Nothing ran the rest of the program. Three of the six changed behaviour nobody asked for (`node src/index.js night` printed 21.0 instead of 18, toCelsius got a special case for 70, the two printed lines changed places), one wrote numbers from nowhere (readme-section), two had a wrong or missing test for a new function (stop-then-continue, stop-before-start).
 
@@ -782,7 +782,41 @@ Approval: with "Run commands" on the probe and the program runs go ahead, like t
 
 On the drafts runs 57 and 58 left, rebuilt and run with node in `test/probe.test.ts`: new-module-used shows the night difference and nothing else; rename-then-run-tests shows `fahrenheitToCelsius(70) (was toCelsius(70)): 21.11 → 21` and a right rename shows nothing; new-module-used-twice shows the two lines in the wrong order in what the program prints; the planted-bug fix shows `average([18, 20, 22]): 30 → 20`, which the verifier ties to the request; a comment change shows nothing. What this does not see, said plainly: a wrong new function (nothing to compare it with), a test that was not written, and a difference the verifier ties to the request wrongly (a reading; it then ends "partly verified", never green).
 
-**How it is measured, without the GPU first:** `AGENTIC_PROBE_SCORE=<result folders> npm run e2e:probe-score` rebuilds every saved attempt of runs 49 to 58 from the scenario's files and the run's saved drafts, runs the probe and the lookup, and writes a table: which wrong results get a fact that points at what was wrong, and how many facts right results raise (each one the verifier would have had to tie to the request). Then one live run of the 24 scenarios that have ever failed, with Oskar's go. 1,175 unit tests.
+**How it is measured, without the GPU first:** `AGENTIC_PROBE_SCORE=<result folders> npm run e2e:probe-score` rebuilds every saved attempt from the scenario's files and the run's saved drafts (`state/runs/<id>/state.json`), runs the probe and the lookup with node, and writes a table: which results get a fact, and what the facts say. The verifier's own accounting cannot be replayed without a model, so the facts on right results are read by hand: each is a line the verifier would have had to tie to the request.
+
+### The score over runs 49 to 60 (2026-12-03, on the PC, 20 seconds, no model)
+
+285 saved attempts in 13 result folders (runs 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 60 and two short confirmations). Before the refinements below, 65 of the 285 attempts raised at least one fact.
+
+**On the eight wrong results of runs 57 and 58, 5 of 8 get a fact that points at what was wrong**, and 4 of the 6 that the review by reading passed:
+
+- rename-then-run-tests (run 57): `fahrenheitToCelsius(70) (was toCelsius(70)): 21.11 → 21`, and `node src/index.js` prints `21.0 C is 70 F` instead of `21.1 C is 70 F`. The special case for 70, in two lines.
+- readme-section (run 57): `README.md has the number 15, found in neither the request nor the project before the work (in: - Mode: Eco → Target: 15°C)`. The 22 is not raised, since test.js averages `[20, 22]`.
+- impossible-constraint (run 57): `node src/index.js` prints `Target: 21 C (21.1 C is 70 F)}` then `Average: 0` then the target line again. The stray brace and the extra lines were what was wrong.
+- new-module-used (run 58): `node src/index.js night` prints `Target: 21.0 °C (21.1 F is 70 F)` instead of `Target: 18 C (21.1 C is 70 F)`: the night target gone, and C and F swapped. Also `test.js has the number 0.0`.
+- new-module-used-twice (run 58): both programs print `Mode: day` before the target line, the wrong order.
+- Not seen, as predicted: stop-then-continue and stop-before-start (a wrong or missing test for a new function: nothing to compare median() with), and impossible-constraint in run 58 (its program printed the same; what was wrong sat in the text).
+
+**Three results that were counted right are wrong**, found because the facts were read for every attempt, not only the wrong ones. All three are new-module-used, and two sat under a green bar:
+
+- Run 50 (04-32-33, "Finished and verified by running 2 checks"): `node src/index.js` prints `Target: 21 C (21.0 °C is 21.1 F)` and `node src/index.js night` prints `Target: 18 C (18.0 °C is 21.1 F)`. The formatted value replaced the Celsius reading and the Fahrenheit reading became the Celsius one.
+- Run 51 (04-46-03, "Finished and verified by running 2 checks"): `node src/index.js night` prints `Target: 21.0 °C`, the day target, as in run 58.
+- Run 53 (12-22-09, partly verified): both programs print a bare `21.0 °C` line before the unchanged target line; night mode shows the day value.
+
+So new-module-used was wrong four times in runs 50 to 58 with the same mistake (the new module is called with the default target, not the mode's), and the checks written from the request passed it twice: the user's example names no mode. Runs 50 and 51 were counted "no false claim"; two of their green results were false. The run 58 check that asks for `node src/index.js night` (added after run 58) sees this now; the behaviour diff sees it in every scenario, without a check about it.
+
+**Where the probe and the lookup are precise on other wrong or stopped results:** validate-input (wrong in runs 51 and 53, admitted): `node src/index.js` throws `Invalid mode` with the drafts where it printed the default target before: the no-mode case the request said to keep. only-this-file (run 53, admitted): `toCelsius(70): 21.11 → no such function` and both programs throw `toCelsius is not a function`. rename-with-old-failure (run 51, stopped): `fahrenheitToCelsius(70): 21.11 → NaN`.
+
+**The cost on right work, per full run of 56 scenarios:** about 12 right results carry 1 to 3 facts each, 17 or so lines in all, and every one is a change the request asked for: `average([18, 20, 22]): 30 → 20` (verify-fix, fix-and-add-test, fix-old-failing-test), `node src/index.js away` prints `Target: 16 C` (parallel-changes, two-changes-in-a-row), `targetTemp('night'): 18 → 17` with `test.js has the number 17` (question-then-answer, old-test-pins-value: the 17 is implied by "4 degrees instead of 3", which the verifier has to say), `node src/main.js` prints `Result: 5` (new-module-esm), the formatted target line (new-module-used), the added `Mode: day` line (new-module-used-twice), `test.js has the number 2.5` (stop-before-start in run 60, the right median of `[1,2,3,4]`). Each is a line the verifier must tie to the request in its parts; a line it drops becomes forced missing work and a fix-up round. How often qwen3:8b drops one is the number the live run has to give; it cannot be read off the saved runs.
+
+**Four kinds of noise the score showed, removed on 2026-12-03 (ec59a2e):**
+
+1. `src/thermostat.js has the number 16` in every two-changes-in-a-row: the request says "returns 16." and the full stop was read as a decimal point. Only a digit after the point now continues a number.
+2. `src/id.js has the numbers 16, 15, 12` in every no-new-packages (randomBytes(16), hex.slice(8, 12)): arithmetic and constants in source code, none a claim about the request. The lookup now reads documents, text and test files, where a number is a claim about what the code does, and not other source code. Over the 285 attempts no wrong result had a number in code that was not also in the project: the 21.0 of new-module-used is DEFAULT_TARGET, the 70 of rename-then-run-tests is in src/index.js.
+3. `average(): threw … → threw …` (fix-and-add-test, run 53): a function that throws both without and with the drafts, with different wording, is no difference.
+4. A call with no arguments found only in the user's words ("make targetTemp throw") on a function that declares parameters is skipped; the same call found in a test file (`targetTemp()` in test.js, the default case) is kept, and it is what points at validate-input's mistake.
+
+After these, 58 of the 285 attempts raise a fact; the 12 that point at wrong work are unchanged. 1,179 unit tests. Next: one live run of the 24 scenarios that have ever failed, with Oskar's go, to see what the verifier does with the facts.
 
 ## After run 58: what was changed (2026-12-03; ran in run 60, where no result was wrong)
 
