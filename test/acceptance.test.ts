@@ -25,6 +25,7 @@ import {
   unknownAssertCall,
   unmetNote,
   unmetWhy,
+  uselessAfter,
   uselessBefore,
   withAssert,
   withLineBreaks,
@@ -166,6 +167,21 @@ describe("which proposed checks are worth running", () => {
     expect(uselessBefore({ script: { file: ".agentic-check-1.cjs", code: "" } }, { passed: false, output: out })).toBe("it calls a function assert does not have");
     // A function of the project's that is not there yet is what the work adds.
     expect(uselessBefore({ script: { file: ".agentic-check-1.cjs", code: "" } }, { passed: false, output: "/p/.agentic-check-1.cjs:3\nassert.strictEqual(slugify('A'), 'a');\n\nTypeError: slugify is not a function\n    at Object.<anonymous> (/p/.agentic-check-1.cjs:3:8)" })).toBeUndefined();
+  });
+
+  it("run 61: a check that fails inside its own code on the drafts could not be used (before the work the missing file or export hid it)", () => {
+    const esm = { script: { file: ".agentic-check-1.mjs", code: "" } };
+    // esm-project: `assert` used in a .mjs file without an import. Before the work, the import of multiply failed first.
+    const assertMissing = "file:///p/.agentic-check-1.mjs:1\nimport { multiply } from './src/math.js'; console.log(multiply); assert(typeof multiply === 'function');\n                                                                                ^\n\nReferenceError: assert is not defined\n    at file:///p/.agentic-check-1.mjs:1:81";
+    expect(uselessAfter(esm, { passed: false, output: assertMissing })).toBe("it uses a name it never defines");
+    // new-module-esm: require in a .mjs file. Before the work, src/format.js did not exist.
+    expect(uselessAfter(esm, { passed: false, output: "ReferenceError: require is not defined in ES module scope, you can use import instead" })).toBe("it loads the project's files the wrong way for this project (require against import)");
+    // A failure that is the project's stays the check's verdict.
+    expect(uselessAfter(esm, { passed: false, output: "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\n6 !== 5" })).toBeUndefined();
+    expect(uselessAfter(esm, { passed: false, output: "file:///p/.agentic-check-1.mjs:1\nimport { multiply } from './src/math.js';\n         ^^^^^^^^\nSyntaxError: The requested module './src/math.js' does not provide an export named 'multiply'" })).toBeUndefined();
+    expect(uselessAfter(esm, { passed: true, output: "" })).toBeUndefined();
+    const run = acceptanceRun({ id: 1, what: "multiply(2, 3) returns 6", command: "node .agentic-check-1.mjs", files: ["src/math.js"], before: "SyntaxError: does not provide an export named 'multiply'", script: { file: ".agentic-check-1.mjs", code: "" } }, { passed: false, output: assertMissing });
+    expect(run).toMatchObject({ passed: false, unusable: "it uses a name it never defines" });
   });
 
   it("writes a Python script for python3, or python on Windows", () => {

@@ -414,7 +414,7 @@ export class Verifier {
       ...(await this.behaviourOf(conversationId, workspaceRoot, runId, run, newest, said, signal)),
       // What the checks that ran say nothing about: a drafted file none of the passing ones is about, and a check
       // that was written for the request and could not be used. A result with either is not verified as a whole.
-      ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && a.files.includes(path))), leftOut: run.acceptanceLeftOut ?? [] } : {}),
+      ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && a.files.includes(path))), leftOut: [...(run.acceptanceLeftOut ?? []), ...acceptance.filter((a) => a.unusable).map((a) => ({ what: a.what, why: a.unusable! }))] } : {}),
       // And the project's trusted conventions, which the drafts have to follow and no check written from the user's
       // words is about (run 49, project-skill-trusted).
       ...(acceptance.length && newest.size ? { conventionFiles: conventionFilesOf(catalog) } : {}),
@@ -642,7 +642,7 @@ export class Verifier {
           kind: "command",
           tag: `check done-when ${a.id}`,
           tone: ended.passed ? "success" : "warning",
-          text: `Check ${a.id} from your request (${a.what}) on all drafts together: ${ended.passed ? "it passes now, and failed before the work" : "it still fails"}. The full output is in the Agentic Code terminal.`,
+          text: `Check ${a.id} from your request (${a.what}) on all drafts together: ${ended.passed ? "it passes now, and failed before the work" : ended.unusable ? `it could not be used, ${ended.unusable}, so that part is checked by reading only` : "it still fails"}. The full output is in the Agentic Code terminal.`,
           command: { line: a.command, output: ended.output },
         });
       }

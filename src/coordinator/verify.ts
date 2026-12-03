@@ -367,7 +367,7 @@ export function checkTail(c: CheckResult, max = 1500): string {
 /** How the work was verified, in plain words, from facts only. */
 export function checkEvidence(checks: CheckResult[], acceptance: AcceptanceRun[] = []): string {
   const own = acceptance.length
-    ? `I ran ${acceptance.length === 1 ? "the check" : `the ${acceptance.length} checks`} written from your request before the work started, on a copy of the project with all drafts together (not sandboxed: a check runs as you): ${acceptance.map((a) => `check ${a.id} ${a.passed ? "passes now and failed before the work" : "still fails"}`).join(", ")}.`
+    ? `I ran ${acceptance.length === 1 ? "the check" : `the ${acceptance.length} checks`} written from your request before the work started, on a copy of the project with all drafts together (not sandboxed: a check runs as you): ${acceptance.map((a) => `check ${a.id} ${a.passed ? "passes now and failed before the work" : a.unusable ? `could not be used (${a.unusable})` : "still fails"}`).join(", ")}.`
     : "";
   if (checks.length === 0) return own ? `${own} No other checks are set up for this project.` : "No checks are set up for this project, so nothing was run; I read the drafts against your request.";
   const parts = checks.map((c) => `${checkName(c.name)} ${checkStatus(c)}`);
@@ -737,8 +737,9 @@ function guardByRules(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
   ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "behaviour" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
 ): Omit<Verification, "thinking"> {
-  // A check written from the request that still fails on the drafts: missing work whatever anyone read.
-  const unmetChecks = (ctx.acceptance ?? []).filter((a) => !a.passed);
+  // A check written from the request that still fails on the drafts: missing work whatever anyone read. One that
+  // failed inside its own code (unusable) is nobody's missing work: that part is checked by reading only.
+  const unmetChecks = (ctx.acceptance ?? []).filter((a) => !a.passed && !a.unusable);
   // A check that failed only the way it failed before the run is not this request's to fix (run 16, old-test-pins-value).
   const failed = ctx.checks.filter((c) => !c.passed && !c.skipped && c.failedBefore !== "before");
   // Run 11, rename-everywhere: npm test failed with "toCelsius is not a function" only with the drafts (a test
@@ -943,7 +944,7 @@ export function fixUpNotes(v: Verification, checks: CheckResult[], tasks: Verify
     lines.push(`Output of the failed check "${checkName(c.name)}":\n${checkTail(c, 1200)}${split}`);
   }
   // A check written from the request that still fails: what it runs and what it printed, so the task can be exact.
-  for (const a of (v.acceptance ?? []).filter((x) => !x.passed).slice(0, 2)) {
+  for (const a of (v.acceptance ?? []).filter((x) => !x.passed && !x.unusable).slice(0, 2)) {
     lines.push(`Check ${a.id}, written from the user's request before the work started, still fails on all drafts together (the extension ran it). The fix-up task for ${a.files.length ? a.files.slice(0, 3).join(", ") : "it"} must make it pass by changing the code, never the check:\n${a.what}\n$ ${a.command}${a.prints ? `\nIts output must contain: ${a.prints}` : ""}${a.code ? `\n${a.code.trim().slice(0, 1200)}` : ""}\nIts output on the drafts:\n${a.output}`);
   }
   const reports = tasks.map((t) => `- ${t.title} (${t.status}): ${t.summary.replace(/\s+/g, " ").slice(0, 300)}`);

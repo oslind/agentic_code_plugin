@@ -36,6 +36,19 @@ describe("a check written from the request, at verification", () => {
     expect(verifiedByRunning(v)).toEqual([]);
   });
 
+  it("run 61, esm-project: a check that could not be used on the drafts is not missing work, and its part is checked by reading only", () => {
+    const broken = ran(1, false, { command: "node .agentic-check-1.mjs", output: "ReferenceError: assert is not defined", unusable: "it uses a name it never defines" });
+    const v = guardVerification({ verdict: "done", verified: "multiply is in src/math.js.", missing: [] }, { checks: [pass("lint")], tasks: [done], drafts: DRAFTS, acceptance: [broken], unchecked: ["src/text.js"], leftOut: [{ what: broken.what, why: broken.unusable! }] });
+    expect(v.missing).toEqual([]);
+    expect(v.verified).toBe(true);
+    // Nothing was run that shows the request done: read only, never "still fails" and never a fix-up round.
+    expect(claimOf(v)).toMatchObject({ status: "unverified" });
+    expect(claimOf(v).bar).toMatch(/not verified by running: nothing was run that shows the request is done/);
+    expect(verifiedByRunning(v)).toEqual([]);
+    expect(checkEvidence([], [broken])).toMatch(/check 1 could not be used \(it uses a name it never defines\)/);
+    expect(fixUpNotes(v, [], [done])).not.toMatch(/still fails on all drafts together/);
+  });
+
   it("marks a result where the only thing left is a check its sub-agent already spent its fix rounds on, with the drafts accepted by a review (runs 51 and 53)", () => {
     const drafted: VerifyTask = { ...done, files: ["src/text.js"], accepted: true };
     const v = unmetVerification({ checks: [pass("lint")], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] });
