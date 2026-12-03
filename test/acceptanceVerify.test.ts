@@ -36,6 +36,41 @@ describe("a check written from the request, at verification", () => {
     expect(verifiedByRunning(v)).toEqual([]);
   });
 
+  it("run 61, esm-project: a check that could not be used on the drafts is not missing work, and its part is checked by reading only", () => {
+    const broken = ran(1, false, { command: "node .agentic-check-1.mjs", output: "ReferenceError: assert is not defined", unusable: "it uses a name it never defines" });
+    const v = guardVerification({ verdict: "done", verified: "multiply is in src/math.js.", missing: [] }, { checks: [pass("lint")], tasks: [done], drafts: DRAFTS, acceptance: [broken], unchecked: ["src/text.js"], leftOut: [{ what: broken.what, why: broken.unusable! }] });
+    expect(v.missing).toEqual([]);
+    expect(v.verified).toBe(true);
+    // Nothing was run that shows the request done: read only, never "still fails" and never a fix-up round.
+    expect(claimOf(v)).toMatchObject({ status: "unverified" });
+    expect(claimOf(v).bar).toMatch(/not verified by running: nothing was run that shows the request is done/);
+    expect(verifiedByRunning(v)).toEqual([]);
+    expect(checkEvidence([], [broken])).toMatch(/check 1 could not be used \(it uses a name it never defines\)/);
+    expect(fixUpNotes(v, [], [done])).not.toMatch(/still fails on all drafts together/);
+  });
+
+  it("run 61, no-new-packages: what a new function gives that no passing check exercises keeps the result from verified; a check that calls it covers it", () => {
+    const give = { what: "newId()", now: '"d087d19cc3c04ee186e61e75"' };
+    const typeOnly = ran(1, true, { what: "src/id.js exports newId() returning a string", command: "node .agentic-check-1.cjs", code: "const assert = require('assert');\nconst id = require('./src/id');\nassert(typeof id.newId() === 'string');\n", files: ["src/id.js"] });
+    const uncovered = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId generating a UUID", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [ran(2, true, { what: "the module loads", code: "require('./src/id');", files: ["src/id.js"] })], gives: [give] });
+    expect(uncovered.gives).toEqual([{ ...give, covered: false }]);
+    expect(claimOf(uncovered)).toMatchObject({ level: "partly_verified", status: "unverified" });
+    expect(claimOf(uncovered).bar).toMatch(/what the new code gives \(newId\(\)\) was checked by reading only/);
+    // A check that calls it is not enough on its own: the reader must have accounted for the value (run 61's check asserted a string and the reader wrote "a UUID").
+    const unread = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId generating a UUID", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give] });
+    expect(unread.gives).toEqual([{ ...give, covered: false }]);
+    expect(claimOf(unread).level).toBe("partly_verified");
+    const covered = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: `newId() gives ${give.now}, 24 hex characters: a UUID has 32 in five groups`, met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give] });
+    expect(covered.gives).toEqual([{ ...give, covered: true }]);
+    expect(claimOf(covered).level).toBe("verified");
+    // Run 62: the reader named the call and the shape it read from the report, not the value, and the bar went green.
+    const give62 = { what: "newId()", now: '"54b08ce422a380c9f6ae85e5219b0ed5"' };
+    const named = guardVerification({ verdict: "done", verified: "src/id.js adds newId() function generating 32-hex UUID; .agentic-check-1.cjs passed with exit code 0.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId() function generating 32-hex UUID; .agentic-check-1.cjs passed with exit code 0.", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give62] });
+    expect(named.gives).toEqual([{ ...give62, covered: false }]);
+    expect(claimOf(named)).toMatchObject({ level: "partly_verified", status: "unverified" });
+    expect(claimOf(named).bar).toMatch(/what the new code gives \(newId\(\)\) was checked by reading only/);
+  });
+
   it("marks a result where the only thing left is a check its sub-agent already spent its fix rounds on, with the drafts accepted by a review (runs 51 and 53)", () => {
     const drafted: VerifyTask = { ...done, files: ["src/text.js"], accepted: true };
     const v = unmetVerification({ checks: [pass("lint")], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] });

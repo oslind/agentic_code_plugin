@@ -7,7 +7,7 @@ import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { CommandSink } from "../checks/commandTerminal";
 import { untrustedSection } from "../context/untrusted";
 import { draftsForReview, ReviewSkip, ReviewVerdict } from "./review";
-import { acceptanceNote, ACCEPTANCE_TIMEOUT_MS, checkOutput, checksForTask, passes, unmetNote } from "./acceptance";
+import { acceptanceNote, ACCEPTANCE_TIMEOUT_MS, checkOutput, checksForTask, passes, unmetNote, uselessAfter } from "./acceptance";
 import { CheckConfig, CheckResult, runAllChecks } from "../checks/runner";
 import { asksToFixFailures, failedBefore, missingNames, pinsOldValue, splitFailures, withAssertNotes } from "../checks/failures";
 import { escapeRegExp } from "../context/outline";
@@ -283,8 +283,10 @@ export class Orchestrator {
           const data = commandEventData(check.command, result);
           await this.log("command", check.command, task.id, { ...data, passed: ok, output: ok || !result.passed || !check.prints ? data.output : `${String(data.output ?? "")}\n[The output does not contain ${JSON.stringify(check.prints)}]`, check: `done-when ${check.id}` });
         }
-        const unmet = ran.filter((r) => !r.ok);
-        await this.log("acceptance", !ran.length ? "not run" : unmet.length ? "unmet" : "met", task.id, { checks: ran.map((r) => ({ id: r.check.id, passed: r.ok })), sentBack });
+        // A check that failed inside its own code could not be used: no fix round can make it pass (run 61, esm-project).
+        const unusable = ran.filter((r) => !r.ok && uselessAfter(r.check, r.result));
+        const unmet = ran.filter((r) => !r.ok && !unusable.includes(r));
+        await this.log("acceptance", !ran.length ? "not run" : unmet.length ? "unmet" : unusable.length ? "unusable" : "met", task.id, { checks: ran.map((r) => ({ id: r.check.id, passed: r.ok, ...(unusable.includes(r) ? { unusable: uselessAfter(r.check, r.result) } : {}) })), sentBack });
         if (!unmet.length) return undefined;
         // A check can be wrong. After the fix rounds the draft is kept as it is, and verification says what still fails.
         if (sentBack >= this.o.maxFixRounds || outOfSteps) {

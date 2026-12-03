@@ -449,8 +449,18 @@ export function uselessBefore(check: Pick<AcceptanceCheck, "script" | "prints">,
   if (result.skipped) return "it was not allowed to run";
   if (result.timedOut) return "it did not end in time";
   if (passes(check, result)) return "it already passes on the project as it is, so it would not show the change";
+  return brokenCheck(check, result.output);
+}
+
+/**
+ * Why a check's failure is its own and not the project's: its script loads the project the wrong way (require
+ * against import), or raised an error inside its own file, a name it never defines or code that does not parse.
+ * Undefined for a failure the request can turn green: an assert, a missing function or export, a file that does not
+ * exist yet.
+ */
+export function brokenCheck(check: Pick<AcceptanceCheck, "script">, output: string): string | undefined {
   if (!check.script) return undefined;
-  const out = toPlainText(result.output);
+  const out = toPlainText(output);
   if (/ERR_REQUIRE_ESM|require\(\) of ES Module|require is not defined in ES module scope|Cannot use import statement outside a module|exports is not defined in ES module scope/.test(out)) return "it loads the project's files the wrong way for this project (require against import)";
   const mine = (raisedIn(out) ?? "").replace(/\\/g, "/").endsWith(`/${check.script.file}`);
   // A name the project does not export yet is what the request adds: that failure is the check working.
@@ -460,6 +470,19 @@ export function uselessBefore(check: Pick<AcceptanceCheck, "script" | "prints">,
   // The same for a call on assert that this Node does not have (seen from the run, whatever the extension's own Node has).
   if (mine && /\bTypeError: assert\.\w+ is not a function\b/.test(out)) return "it calls a function assert does not have";
   return undefined;
+}
+
+/**
+ * Why a check that fails on the drafts could not be used, the same way as before the work. Before the work the
+ * project's missing file or export fails the check first, and hides what its own code does once the file is there:
+ * run 61, esm-project (assert used in a .mjs file without an import) and new-module-esm (require in a .mjs file),
+ * each "still fails" on right work after fix rounds that could change nothing. Undefined for a failure that is the
+ * project's.
+ */
+export function uselessAfter(check: Pick<AcceptanceCheck, "script" | "prints">, result: Pick<CheckResult, "passed" | "skipped" | "timedOut" | "notFound" | "output">): string | undefined {
+  if (result.skipped || result.timedOut || passes(check, result)) return undefined;
+  if (result.notFound) return "its program is not installed here";
+  return brokenCheck(check, result.output);
 }
 
 /**
@@ -545,13 +568,17 @@ export interface AcceptanceRun {
   before: string;
   /** True when a sub-agent was already sent back for it as often as allowed, or ran out of steps on it, and it still failed. */
   spent?: boolean;
+  /** Why it could not be used on the drafts (uselessAfter): its failure is its own, not the project's. Then it is neither met nor unmet. */
+  unusable?: string;
 }
 
 /** `root` is the folder of the copy it ran in. */
-export function acceptanceRun(check: AcceptanceCheck, result: Pick<CheckResult, "passed" | "skipped" | "timedOut" | "output">, root?: string): AcceptanceRun {
+export function acceptanceRun(check: AcceptanceCheck, result: Pick<CheckResult, "passed" | "skipped" | "timedOut" | "notFound" | "output">, root?: string): AcceptanceRun {
   const ok = passes(check, result);
   const output = checkOutput(result.output, 700, root);
+  const unusable = ok ? undefined : uselessAfter(check, result);
   return {
+    ...(unusable ? { unusable } : {}),
     id: check.id,
     what: check.what,
     command: check.command,

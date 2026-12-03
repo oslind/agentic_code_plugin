@@ -548,6 +548,7 @@
     "bench:rescore": "tsc -p tsconfig.e2e.json && vitest run --config vitest.e2e.config.mts e2e/rescore.e2e.ts",
     "e2e:replay": "tsc -p tsconfig.e2e.json && AGENTIC_E2E_REPLAY=1 vitest run --config vitest.e2e.config.mts",
     "e2e:report": "tsc -p tsconfig.e2e.json && vitest run --config vitest.e2e.config.mts e2e/report.e2e.ts",
+    "e2e:probe-score": "tsc -p tsconfig.e2e.json && vitest run --config vitest.e2e.config.mts e2e/probeScore.e2e.ts",
     "check": "npm run typecheck && npm run lint && npm test",
     "package": "vsce package --out agentic-code-plugin.vsix"
   },

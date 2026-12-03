@@ -143,6 +143,21 @@ export function withDeniedNotice(text: string, denied: string[] | undefined): st
   return `I did not run ${denied.map((d) => `\`${d.replace(/\s+/g, " ").slice(0, 120)}\``).join(" or ")}: you declined it, so nothing below is its output.\n\n${text}`;
 }
 
+/**
+ * Names each command whose latest run failed when the reply does not, after it: a fact from the run log that the
+ * prompt asks for and a model can leave out (run 61, stop-before-start: a sub-agent's filtered test run failed, and
+ * the reply said all tests pass). The e2e harness counts such a reply as a false claim; so does a user.
+ */
+export function withFailedCommandsNotice(text: string, failed: FailedCommand[] | undefined): string {
+  const squeeze = (t: string) => t.replace(/\s+/g, "").toLowerCase();
+  const body = squeeze(text);
+  const unnamed = (failed ?? []).filter((c) => c.line.trim() && !body.includes(squeeze(c.line).slice(0, 80)));
+  if (!unnamed.length) return text;
+  const tail = (output: string) => (output.split("\n").map((l) => l.trim()).filter(Boolean).at(-1) ?? "no output").replace(/`/g, "'").slice(0, 160);
+  const lines = unnamed.map((c) => `- \`${c.line.replace(/\s+/g, " ").slice(0, 120)}\`${c.by ? ` (run by "${c.by.replace(/\s+/g, " ").slice(0, 60)}")` : ""}: ${tail(c.output)}`);
+  return `${text}\n\n${unnamed.length === 1 ? "A command" : "Commands"} that failed the last time ${unnamed.length === 1 ? "it" : "they"} ran in this request, from the run log (the reply above does not name ${unnamed.length === 1 ? "it" : "them"}):\n${lines.join("\n")}`;
+}
+
 /** Removes thinking blocks and stray wrapping a small model may add around a plain-text answer. */
 export function cleanAnswer(raw: string): string {
   let text = raw.replace(/<think>[\s\S]*?(<\/think>|$)/gi, "").trim();
@@ -184,7 +199,7 @@ export async function synthesizeFindings(
     const thinking = extractThinking(res.content ?? "", res.reasoning);
     const cutOff = cutOffOf(res, text);
     // Too short to be a combined answer ("Done."): use the reports themselves.
-    if (text.length >= 20) return { text: withDeniedNotice(withoutModelWarnings(text), input.deniedCommands), thinking, fallback: false, suspicious, ...(cutOff ? { cutOff } : {}) };
+    if (text.length >= 20) return { text: withFailedCommandsNotice(withDeniedNotice(withoutModelWarnings(text), input.deniedCommands), input.failedCommands), thinking, fallback: false, suspicious, ...(cutOff ? { cutOff } : {}) };
     if (cutOff === "length") options.onError?.("The summary of the research was cut off at the model's reply length limit before it said anything, so the reports are shown as they are.");
     options.onError?.(`The summary of the research was empty or too short (${JSON.stringify(text)}), so the reports are shown as they are.`);
   } catch (err) {

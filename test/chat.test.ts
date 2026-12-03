@@ -1164,10 +1164,14 @@ describe("ChatController", () => {
       expect(card.text).toMatch(/^I'd like to run `node \.agentic-check-1\.cjs` \(check "done-when 1"\), which I wrote from your request to show when it is done: slugify\('Hello World'\) returns 'hello-world'\. It runs now on a copy of your project as it is, where it should fail, and again on the drafts during this run\./);
       expect(card.text).toMatch(/\.agentic-check-1\.cjs, which is written into the copies only:\n```\nconst assert = require\('assert'\);[\s\S]*```\n\nIt is not sandboxed: like any command it runs as you/);
       await controller.decide(card.id, { kind: "allow" });
+      // At verification the probe asks for its own script once (a different command): the check's yes does not cover it.
+      const probe = await waitForCard(controller, "approval");
+      expect(probe.text).toMatch(/^I'd like to run `node \.agentic-probe\.cjs` on the project without the drafts, and again with all drafts\. It is a short script of mine, written into the copies only, that calls the changed functions/);
+      await controller.decide(probe.id, { kind: "allow" });
       await sending;
       const state = await controller.state();
-      // One card: the run on the drafts at verification did not ask again.
-      expect(state.current!.entries.filter((e) => e.kind === "approval")).toHaveLength(1);
+      // Two cards: the check's run on the drafts at verification did not ask again, and the probe asked once.
+      expect(state.current!.entries.filter((e) => e.kind === "approval")).toHaveLength(2);
       expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished and verified by running a check/) });
     });
 
@@ -1176,6 +1180,10 @@ describe("ChatController", () => {
       const sending = controller.send(ASKED);
       const card = await waitForCard(controller, "approval");
       await controller.decide(card.id, { kind: "deny" });
+      // The probe's own script at verification is a separate command, asked and declined as well.
+      const probe = await waitForCard(controller, "approval");
+      expect(probe.text).toMatch(/node \.agentic-probe\.cjs/);
+      await controller.decide(probe.id, { kind: "deny" });
       await sending;
       expect((await tasks.load(started[0]!)).acceptance).toEqual([]);
       const state = await controller.state();
@@ -1282,9 +1290,9 @@ describe("ChatController", () => {
         expect(reader).toMatch(/Checked by rule: the passing check says nothing about the drafted files listed below, or about the parts of the request whose own check could not be used/);
         expect(reader).toMatch(/drafted, no check: src\/cli\.js\ncheck left out \(it expects the output "Slug printed", which is not in your words\): node src\/cli\.js prints the slug/);
         expect(entries.some((e) => e.tag === "verified")).toBe(false);
-        expect(entries.find((e) => e.tag === "partly verified")!.text).toMatch(/^Partly verified by running: the check passes for what it is about, but no check was run for src\/cli\.js, and a part whose check could not be used\. That part is done only as far as I can read the drafts\. I ran the check written from your request/);
-        expect(state.done).toMatchObject({ status: "unverified", text: "Done, partly verified by running a check written from your request: src/cli.js, and a part whose check could not be used were checked by reading only. Drafts are waiting for your review." });
-        expect(provider.requests.at(-1)!.messages.map((m) => m.content).join("\n")).toMatch(/How the work was verified: PARTLY VERIFIED BY RUNNING: a check written from the request passes on the drafts, but no check was run for src\/cli\.js, and a part whose check could not be used; that part was only read\./);
+        expect(entries.find((e) => e.tag === "partly verified")!.text).toMatch(/^Partly verified by running: the check passes for what it is about, but no check was run for src\/cli\.js, a part whose check could not be used, and a change in what the code does \(what `node src\/cli\.js` prints\)\. That part is done only as far as I can read the drafts\. I ran the check written from your request/);
+        expect(state.done).toMatchObject({ status: "unverified", text: "Done, partly verified by running a check written from your request: src/cli.js, a part whose check could not be used, and a change in what the code does (what `node src/cli.js` prints) were checked by reading only. Drafts are waiting for your review." });
+        expect(provider.requests.at(-1)!.messages.map((m) => m.content).join("\n")).toMatch(/How the work was verified: PARTLY VERIFIED BY RUNNING: a check written from the request passes on the drafts, but no check was run for src\/cli\.js, a part whose check could not be used, and a change in what the code does \(what `node src\/cli\.js` prints\); that part was only read\./);
       });
 
       it("does not let the reading overrule a review of a task nothing was run for, and lets a check that ran overrule one", async () => {

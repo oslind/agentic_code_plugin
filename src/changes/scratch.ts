@@ -347,6 +347,22 @@ export class ScratchCopy {
    * replaced first: a linked folder by a real one whose entries are linked
    * one by one, a linked file by the new file.
    */
+  /**
+   * Takes files out of the copy, after sync(): a copy "without the drafts" of a run whose new files were already
+   * accepted and written to the project must not hold them (coordinator/probe.ts). A path that leaves the copy, or a
+   * link, is not touched.
+   */
+  async withoutFiles(rels: readonly string[]): Promise<void> {
+    const dir = await this.dir();
+    for (const rel of rels) {
+      const parts = rel.split("/").filter((p) => p && p !== ".");
+      if (!parts.length || parts.includes("..")) continue;
+      const target = path.join(dir, ...parts);
+      const stat = await fs.lstat(target).catch(() => undefined);
+      if (stat?.isFile()) await fs.rm(target, { force: true });
+    }
+  }
+
   private async writeInCopy(dir: string, rel: string, content: string): Promise<void> {
     const parts = rel.split("/");
     let current = dir;

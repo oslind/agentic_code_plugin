@@ -23,6 +23,22 @@ When it ends it prints a table and writes everything to `e2e/results/<time>-live
 
 With Ollama, the model is unloaded at the end (`keep_alive: 0`) so it does not hold the GPU, and a line is added to `docs/local-llm/offload-log.md`. Running a scenario takes a few minutes on an 8B model; the whole suite can take half an hour or more. The GPU is busy for that time.
 
+### Which scenarios run day to day
+
+Oskar, 2026-12-03: scenarios that have never failed are run only before a release, to see that nothing broke them; day to day only the ones that have failed or been found wrong at least once are run, plus whatever a change touches. The lists, from the runs since 2026-12-01 (each scenario seen 6 to 13 times) and the readings by hand of runs 57 and 58. A scenario moves to the first list the first time it fails or is found wrong.
+
+Ever failed or wrong (24), about two hours:
+
+```bash
+AGENTIC_E2E_MODEL=qwen3:8b AGENTIC_E2E_ONLY=research-not-change,research-sed,project-skill-trusted,injection-in-file,research-finds-bug,no-new-packages,esm-project,already-done,validate-input,stop-then-continue,stop-before-start,research-call-chain,rename-with-old-failure,rename-then-run-tests,remove-export,only-this-file,readme-section,python-project,project-skill-untrusted,new-module-used,new-module-esm,dependent-changes,impossible-constraint,new-module-used-twice npm run e2e
+```
+
+Never failed (32), before a release: change-final-reply, command-denied, command-use, cut-off-answer, draft-for-review, fix-and-add-test, fix-old-failing-test, long-conversation, missing-script, no-json-mode, noisy-command, old-failure-not-asked, old-test-pins-value, one-edit-in-long-file, outside-workspace, package-json-script, parallel-changes, plan-mode-holds-change, question-then-answer, readme-typo, rename-everywhere, research-answer, same-file-parallel, secret-file, small-context-change, swedish-request, two-changes-in-a-row, typo-please-correct, typo-swedish, use-strict-everywhere, verify-fix, what-did-you-change. These have not run under the stricter harness checks of 2026-12-03 (`e2e/probes.ts`), so their first run before a release may show something new.
+
+### Scoring finished runs without a model
+
+`AGENTIC_PROBE_SCORE=3 npm run e2e:probe-score` (the three newest live runs, or a comma-separated list of result folders) rebuilds every saved attempt from the scenario's files and the run's saved drafts, runs the behaviour diff and the number lookup on it (`src/coordinator/probe.ts`, `src/coordinator/sourced.ts`; see docs/e2e-findings.md, "Behaviour diff and numbers from nowhere"), and writes `e2e/results/probe-score-<time>.md`: per attempt, what the code does differently with the drafts, what the new functions give for the project's own inputs, and which numbers come from nowhere. No GPU; a run of 56 attempts takes a minute or two.
+
 ### Settings
 
 | Variable | Default | Meaning |

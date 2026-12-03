@@ -8,7 +8,7 @@ import { WorkspaceSandbox } from "../tools/sandbox";
 import { citedCode } from "../context/citations";
 import { ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
-import { AcceptanceCheck, PendingChange, Task } from "../state/types";
+import { AcceptanceCheck, PendingChange, Run, Task } from "../state/types";
 import { mentionsFile } from "./coverage";
 import { ApproveCommand, CheckConfig, CheckResult, checkStatus, runAllChecks } from "../checks/runner";
 import { CommandSink } from "../checks/commandTerminal";
@@ -25,6 +25,8 @@ import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } f
 import { filesMentioning } from "../context/outline";
 import { conventionFilesOf, conventionsText } from "../skills/catalog";
 import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
+import { behaviourDiffs, newCalls, newResults, PROBE_FILE, probeCalls, ProbeFile, probeScript, programDiffs, programVariants, parseProbeOutput, renamedCalls } from "../coordinator/probe";
+import { unsourcedNumbers } from "../coordinator/sourced";
 import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, partsLeftOut, Proposal, proposeAcceptance, runsCheckScript, uselessBefore } from "../coordinator/acceptance";
 import { ChatHost, RunHooks } from "./host";
 import { ChatSession } from "./session";
@@ -407,9 +409,12 @@ export class Verifier {
       // a slip of the keyboard, failed on the missing script in both copies and was counted against the drafts).
       ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)).filter((f) => !runsCheckScript(f.line) && !(run.acceptance ?? []).some((a) => sameLine(a.command, f.line))), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
       ...(acceptance.length ? { acceptance } : {}),
+      // What the code does differently with the drafts, found by calling it (coordinator/probe.ts), and the numbers
+      // the drafts add from nowhere (coordinator/sourced.ts). Runs 57 and 58: six wrong results passed a reading.
+      ...(await this.behaviourOf(conversationId, workspaceRoot, runId, run, newest, said, signal)),
       // What the checks that ran say nothing about: a drafted file none of the passing ones is about, and a check
       // that was written for the request and could not be used. A result with either is not verified as a whole.
-      ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && a.files.includes(path))), leftOut: run.acceptanceLeftOut ?? [] } : {}),
+      ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && a.files.includes(path))), leftOut: [...(run.acceptanceLeftOut ?? []), ...acceptance.filter((a) => a.unusable).map((a) => ({ what: a.what, why: a.unusable! }))] } : {}),
       // And the project's trusted conventions, which the drafts have to follow and no check written from the user's
       // words is about (run 49, project-skill-trusted).
       ...(acceptance.length && newest.size ? { conventionFiles: conventionFilesOf(catalog) } : {}),
@@ -637,7 +642,7 @@ export class Verifier {
           kind: "command",
           tag: `check done-when ${a.id}`,
           tone: ended.passed ? "success" : "warning",
-          text: `Check ${a.id} from your request (${a.what}) on all drafts together: ${ended.passed ? "it passes now, and failed before the work" : "it still fails"}. The full output is in the Agentic Code terminal.`,
+          text: `Check ${a.id} from your request (${a.what}) on all drafts together: ${ended.passed ? "it passes now, and failed before the work" : ended.unusable ? `it could not be used, ${ended.unusable}, so that part is checked by reading only` : "it still fails"}. The full output is in the Agentic Code terminal.`,
           command: { line: a.command, output: ended.output },
         });
       }
@@ -950,6 +955,90 @@ export class Verifier {
     }
     if (preexisting.length) this.host.log("info", `Failed already without the drafts, so not this request's to fix: ${preexisting.map((f) => f.line).join(", ")}.`);
     return { failedCommands: caused, preexistingFailures: preexisting, uncomparedFailures: uncompared, ...(programOutputs.length ? { programOutputs } : {}), ...(programRuns.length ? { programRuns } : {}) };
+  }
+
+  /**
+   * The behaviour diff: the drafted modules' exported functions are called with every literal argument list the
+   * project (or the user) calls them with, and the programs the drafts are part of are run with each value they
+   * compare their input with, on a copy without the drafts and on a copy with them. What differs is a fact for the
+   * verifier (VerifyContext.behaviour), and a difference it ties to nothing is missing work (verify.ts). The probe
+   * script is written into the copies only. With it, the numbers the drafts add that are in neither the user's
+   * words nor the project (VerifyContext.unsourced). Nothing here calls a model.
+   */
+  async behaviourOf(conversationId: string, workspaceRoot: string, runId: string, run: Run, newest: Map<string, PendingChange>, said: string, signal: AbortSignal): Promise<Pick<VerifyContext, "behaviour" | "gives" | "unsourced">> {
+    if (!newest.size || !this.host.delegationLimits().verify) return {};
+    const root = await this.host.openFolder(workspaceRoot);
+    if (!root) return {};
+    const drafted = [...newest.values()];
+    const before = beforeTheRun(run.changes ?? []);
+    // The project's texts as they were before the run: the files on disk, with every changed file's original put
+    // back (an accepted draft is on disk already), the drafts' originals, and the user's words.
+    const texts: string[] = [];
+    try {
+      const project = await WorkspaceSandbox.create(workspaceRoot);
+      const files = (await project.listFiles("**/*.{js,cjs,mjs,ts,py,json,md}", 600).catch(() => [] as string[])).filter((f) => !f.includes("node_modules/") && !newest.has(f));
+      for (const f of files.slice(0, 120)) {
+        const text = before.get(f) ?? (await project.readFile(f, 64 * 1024).catch(() => undefined));
+        if (text !== undefined) texts.push(text);
+      }
+    } catch {
+      // Without the project's texts the lookup has only the user's words and the originals: it says more, never less.
+    }
+    for (const c of drafted) if (c.original !== null) texts.push(c.original);
+    const unsourced = unsourcedNumbers(drafted, [said, ...texts]);
+    const sources = [...texts, ...drafted.map((c) => c.proposed)];
+    const probeFiles: ProbeFile[] = drafted.map((c) => ({ path: c.path, before: before.get(c.path) ?? c.original, now: c.proposed }));
+    const calls = probeCalls(probeFiles, sources, said);
+    const renamed = renamedCalls(calls, said);
+    const all = [...calls, ...renamed.flatMap((p) => [p.from, p.to]).filter((c) => !calls.includes(c))];
+    // The functions that exist only with the drafts: what they give is a fact for the reader, not a difference.
+    const fresh = newCalls(probeFiles, sources, said);
+    const probed = [...all, ...fresh];
+    const programs = programVariants(await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), sources);
+    const found = unsourced.length ? { unsourced } : {};
+    if (!probed.length && !programs.length) return found;
+    const script = probeScript(probed);
+    const commands: CheckConfig[] = [...(probed.length ? [{ name: "behaviour probe", command: `node ${PROBE_FILE}`, timeoutMs: 60_000 }] : []), ...programs.map((line, i) => ({ name: `program ${i + 1}`, command: line, timeoutMs: 60_000 }))];
+    // The same rule as the checks written from the request: with "Run commands" on they run, since the probe is the
+    // extension's own script and the programs are the project's; otherwise the user is asked once per command, and
+    // the yes holds for both copies and the later rounds of the run.
+    const allowed = this.s.allowedFor(runId);
+    const asked = new Map<string, Promise<boolean>>();
+    const approve = (check: CheckConfig): Promise<boolean> => {
+      if (this.host.permissions().commands || allowed.has(check.command)) return Promise.resolve(true);
+      if (!asked.has(check.command)) {
+        const purpose = check.command === `node ${PROBE_FILE}` ? `and again with all drafts. It is a short script of mine, written into the copies only, that calls the changed functions with the inputs your project already uses, to see what the drafts changed in what the code does:\n${fenced(script)}\n` : "and again with all drafts, to see whether what it prints changed";
+        asked.set(check.command, this.approveVerifyCheck(conversationId, runId, check, new Set(), purpose).then((ok) => { if (ok) allowed.add(check.command); return ok; }));
+      }
+      return asked.get(check.command)!;
+    };
+    const base = new ScratchCopy(root, [`probe-base-${runId.slice(0, 8)}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
+    const withDrafts = new ScratchCopy(root, [`probe-${runId.slice(0, 8)}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
+    // New files of the run that were accepted are on disk: the copy without the drafts must not hold them.
+    const added = (run.changes ?? []).filter((c) => c.original === null && c.status === "accepted").map((c) => c.path);
+    try {
+      const b = await runOnCopy(commands, async () => { const dir = await base.sync(new Map([...before, [PROBE_FILE, script]])); await base.withoutFiles(added); return dir; }, signal, approve, this.host.terminal?.(workspaceRoot));
+      const n = await runOnCopy(commands, () => withDrafts.sync(new Map([...pendingBase(run.changes), [PROBE_FILE, script]])), signal, approve, this.host.terminal?.(workspaceRoot));
+      const at = (r: CheckResult | undefined) => (r && !r.skipped && !r.notFound ? { passed: r.passed && !r.timedOut, output: r.output } : undefined);
+      const offset = probed.length ? 1 : 0;
+      const diffs = [
+        ...(all.length && at(b[0]) && at(n[0]) ? behaviourDiffs(all, parseProbeOutput(b[0]!.output), parseProbeOutput(n[0]!.output), renamed) : []),
+        ...programDiffs(programs.map((line, i) => ({ line, before: at(b[i + offset]), now: at(n[i + offset]) }))),
+      ];
+      const gives = fresh.length && at(n[0]) ? newResults(fresh, parseProbeOutput(n[0]!.output)) : [];
+      if (diffs.length) this.host.log("info", `With the drafts the code does ${diffs.length} thing(s) differently: ${diffs.slice(0, 3).map((d) => d.what).join(", ")}.`);
+      if (gives.length) this.host.log("info", `The new functions give: ${gives.slice(0, 3).map((g) => `${g.what} → ${g.now.slice(0, 60)}`).join(", ")}.`);
+      if (unsourced.length) this.host.log("info", `The drafts add numbers from nowhere: ${unsourced.map((u) => `${u.path}: ${u.numbers.join(", ")}`).join("; ")}.`);
+      await this.tasks.log({ runId, type: "behaviour_probe", message: `${diffs.length} difference(s), ${all.length} call(s), ${fresh.length} new, ${programs.length} program run(s)`, data: { diffs: diffs.slice(0, 12), gives: gives.slice(0, 8), calls: all.length, programs, unsourced } }).catch(() => undefined);
+      return { ...found, ...(diffs.length ? { behaviour: diffs.slice(0, 12) } : {}), ...(gives.length ? { gives: gives.slice(0, 8) } : {}) };
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.host.log("warn", `Could not compare what the code does with and without the drafts: ${(err as Error).message}`);
+      return found;
+    } finally {
+      await base.remove().catch(() => undefined);
+      await withDrafts.remove().catch(() => undefined);
+    }
   }
 
   /** Same rule as a sub-agent's checks: approved checks run when "Run commands" is on or allowed for this run, otherwise the user is asked. */
