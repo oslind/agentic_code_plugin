@@ -15,10 +15,30 @@ import { PendingChange } from "../state/types";
  *
  * Single digits are everywhere in code (indexes, 0 and 1, `n / 2`) and are left out; so are numbers inside a word
  * (utf8, f23, sha256) and version-like runs (1.0.0).
+ *
+ * Where it looks: documents and text, and test files, whose expected values are claims about what the code does.
+ * Not source code: the offline score over 285 saved attempts (2026-12-03) found every number it raised in code to
+ * be arithmetic or a constant the request implied (16 in randomBytes(16), hex.slice(8, 12), a hard-coded 16 for
+ * "returns 16"), and none of the wrong results had a number in code that was not also in the project (the fixed
+ * 21.0 of new-module-used is DEFAULT_TARGET; the 70 of rename-then-run-tests is in src/index.js).
  */
 
-/** A number as it stands in text, not part of a word or a longer number. */
-const NUMBER = /(?<![\w.$-])-?(\d+\.\d+|\d{2,})(?![\w.]|\.\d)/g;
+const CODE = /\.(c|m)?[jt]sx?$|\.(py|go|java|rs|rb|php|cs|kt|swift|c|h|cpp|hpp|sh|ps1)$/i;
+const TEST = /(^|\/)(test|tests|__tests__|spec)(\/|\.[cm]?[jt]sx?$|\.py$)|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)test_[^/]*\.py$|_test\.(py|go)$/i;
+/** Generated, versioned or configuration files: their numbers are nobody's claim about the request. */
+const GENERATED = /(^|\/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Cargo\.(lock|toml)|.*\.min\.js|.*\.map|.*\.svg|.*\.snap|.*\.ya?ml|.*\.toml|.*\.json|.*\.ini|.*\.lock)$/i;
+
+/** Whether the lookup reads a file: text and documents, and test code; not other source code and not configuration. */
+export function lookedUp(path: string): boolean {
+  if (GENERATED.test(path)) return false;
+  return !CODE.test(path) || TEST.test(path);
+}
+
+/**
+ * A number as it stands in text, not part of a word or a longer number. A full stop after it is the end of a sentence
+ * ("returns 16."), not a decimal point: only a digit after the point continues the number (1.0.0 is left out whole).
+ */
+const NUMBER = /(?<![\w.$-])-?(\d+\.\d+|\d{2,})(?!\w|\.\d)/g;
 
 /** The numbers in a text, as canonical strings (21.0 and 21 are both "21"). */
 export function numbersIn(text: string): Set<string> {
@@ -45,16 +65,15 @@ export interface Unsourced {
 }
 
 /**
- * For each drafted file, the numbers its added lines hold that are in none of the sources (the user's words and the
- * project's files before the work, including each drafted file's original text). Lock files and other generated
- * files are skipped: their numbers are nobody's claim.
+ * For each drafted file the lookup reads (lookedUp), the numbers its added lines hold that are in none of the sources
+ * (the user's words and the project's files before the work, including each drafted file's original text).
  */
 export function unsourcedNumbers(changes: Pick<PendingChange, "path" | "original" | "proposed">[], sources: string[], maxPerFile = 6): Unsourced[] {
   const known = new Set<string>();
   for (const s of [...sources, ...changes.map((c) => c.original ?? "")]) for (const n of numbersIn(s)) known.add(n);
   const out: Unsourced[] = [];
   for (const c of changes) {
-    if (/(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Cargo\.lock|.*\.min\.js|.*\.map|.*\.svg|.*\.snap)$/i.test(c.path)) continue;
+    if (!lookedUp(c.path)) continue;
     const numbers: string[] = [];
     const lines: string[] = [];
     for (const line of addedLines(c.original, c.proposed)) {

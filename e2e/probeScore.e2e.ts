@@ -84,7 +84,7 @@ export async function scoreAttempt(attempt: SavedAttempt): Promise<Scored | unde
   const drafted = [...newest.values()];
   const texts = Object.values(before);
   const numbers = unsourcedNumbers(drafted, [said, ...texts]);
-  const sources = [...texts, ...drafted.map((c) => c.proposed), said];
+  const sources = [...texts, ...drafted.map((c) => c.proposed)];
   const calls = probeCalls(drafted.map((c) => ({ path: c.path, before: before[c.path] ?? null, now: c.proposed })), sources, said);
   const renamed = renamedCalls(calls, said);
   const all = [...calls, ...renamed.flatMap((p) => [p.from, p.to]).filter((c) => !calls.includes(c))];

@@ -9,8 +9,8 @@ import * as os from "os";
 import * as path from "path";
 import { afterAll, describe, expect, it } from "vitest";
 import { thermostat } from "../e2e/projects";
-import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, diffLine, exportedNames, literalArgs, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, unaccountedDiffs } from "../src/coordinator/probe";
-import { addedLines, numbersIn, unaccountedNumbers, unsourcedNumbers } from "../src/coordinator/sourced";
+import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, declaredParams, diffLine, exportedNames, literalArgs, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, unaccountedDiffs } from "../src/coordinator/probe";
+import { addedLines, lookedUp, numbersIn, unaccountedNumbers, unsourcedNumbers } from "../src/coordinator/sourced";
 
 const run = (cwd: string, args: string[]) =>
   new Promise<{ passed: boolean; output: string }>((resolve) => {
@@ -35,7 +35,7 @@ afterAll(async () => {
 async function probe(before: Record<string, string>, drafts: Record<string, string>, said: string): Promise<{ calls: ProbeCall[]; diffs: BehaviourDiff[]; programs: BehaviourDiff[] }> {
   const after = { ...before, ...drafts };
   const files = Object.keys(drafts).map((p) => ({ path: p, before: before[p] ?? null, now: drafts[p]! }));
-  const sources = [...Object.values(before), ...Object.values(drafts), said];
+  const sources = [...Object.values(before), ...Object.values(drafts)];
   const calls = probeCalls(files, sources, said);
   const renamed = renamedCalls(calls, said);
   const all = [...calls, ...renamed.flatMap((p) => [p.from, p.to]).filter((c) => !calls.includes(c))];
@@ -69,6 +69,26 @@ describe("reading a module's exports and the project's calls", () => {
     expect(comparedStrings([thermostat["src/thermostat.js"]!])).toEqual(["night"]);
     expect(comparedStrings(["if (!['no mode', 'day', 'night'].includes(mode)) throw new Error();", "case 'eco': break;"])).toEqual(["no mode", "day", "night", "eco"]);
     expect(programVariants(["node src/index.js"], [thermostat["src/thermostat.js"]!])).toEqual(["node src/index.js", "node src/index.js night"]);
+  });
+  it("reads how many parameters a function declares", () => {
+    expect(declaredParams(thermostat["src/stats.js"]!, "average")).toBe(1);
+    expect(declaredParams("const f = (a, b) => a + b;\nexport const g = async x => x;\n", "f")).toBe(2);
+    expect(declaredParams("const g = async x => x;\n", "g")).toBe(1);
+    expect(declaredParams("module.exports = { now() { return 1; } };\n", "now")).toBe(0);
+    expect(declaredParams("// nothing here", "f")).toBeUndefined();
+  });
+  it("skips a call with no argument to a function that takes one (prose like 'fix average()'), and keeps it for one that takes none", () => {
+    const stats = `${thermostat["src/stats.js"]}function now() { return 1; }\nmodule.exports.now = now;\n`;
+    const calls = probeCalls([{ path: "src/stats.js", before: stats, now: stats }], [thermostat["test.js"]!], "Fix average() so that now() still works.");
+    expect(calls.map((c) => callLabel(c))).toEqual(["average([20, 22])", "average([18, 20, 22])", "now()"]);
+    // The same no-argument call in the project's own code is an input the project uses, and stays.
+    expect(probeCalls([{ path: "src/thermostat.js", before: thermostat["src/thermostat.js"]!, now: thermostat["src/thermostat.js"]! }], [thermostat["test.js"]!], "Validate the mode in targetTemp().").map((c) => callLabel(c))).toEqual(["targetTemp()", "targetTemp('night')"]);
+  });
+  it("is no difference when the call threw in both copies, whatever the messages", () => {
+    const calls: ProbeCall[] = [{ id: "c1", file: "src/stats.js", name: "average", args: "" }, { id: "c2", file: "src/stats.js", name: "average", args: "[1, 2]" }];
+    const before = [{ id: "c1", error: "readings is not iterable" }, { id: "c2", value: "1.5" }];
+    const now = [{ id: "c1", error: "Cannot read properties of undefined (reading 'length')" }, { id: "c2", error: "boom" }];
+    expect(behaviourDiffs(calls, before, now).map((d) => diffLine(d))).toEqual(["average([1, 2]): without the drafts 1.5, with the drafts threw: boom"]);
   });
   it("lists a call per exported function and literal argument list, skipping tests", () => {
     const calls = probeCalls([{ path: "src/thermostat.js", before: thermostat["src/thermostat.js"]!, now: thermostat["src/thermostat.js"]! }, { path: "test.js", before: thermostat["test.js"]!, now: thermostat["test.js"]! }], Object.values(thermostat));
@@ -149,6 +169,14 @@ describe("the probe on the thermostat project", () => {
 describe("numbers from nowhere", () => {
   it("reads numbers as they stand, not inside words or single digits", () => {
     expect([...numbersIn("DEFAULT_TARGET = 21; night is 3 lower; 21.0 °C; utf8; f23; v1.0.0; 273.15 K; -40")]).toEqual(["21", "273.15", "-40"]);
+    // Run 2026-12-03 offline score: "returns 16." in the user's words was not found, and 16 was called made up five times.
+    expect([...numbersIn("Add an 'away' mode that returns 16. Then 2.5 is the median.")]).toEqual(["16", "2.5"]);
+  });
+  it("looks in documents and tests, not in other source code or configuration", () => {
+    expect(["README.md", "docs/usage.txt", "test.js", "tests/test_calc.py", "src/stats.test.ts"].map(lookedUp)).toEqual([true, true, true, true, true]);
+    expect(["src/id.js", "src/thermostat.js", "lib/a.py", "package.json", "config.yml", "package-lock.json"].map(lookedUp)).toEqual([false, false, false, false, false, false]);
+    const found = unsourcedNumbers([{ path: "src/id.js", original: null, proposed: "const r = Math.random() * 16 | 0;\n" }, { path: "test.js", original: "", proposed: "assert.strictEqual(median([1, 2, 3, 4]), 2.5);\n" }], Object.values(thermostat));
+    expect(found).toEqual([{ path: "test.js", numbers: ["2.5"], lines: ["assert.strictEqual(median([1, 2, 3, 4]), 2.5);"] }]);
   });
   it("run 57, readme-section: the invented modes show up, the real ones do not", () => {
     const draft = `${thermostat["README.md"]}\n## Modes\n\n- Heating (22°C)\n- Cooling (18°C)\n- Eco (15°C)\n`;
@@ -161,6 +189,7 @@ describe("numbers from nowhere", () => {
   it("a value the request implies is for the verifier to tie to the request", () => {
     const draft = thermostat["test.js"]!.replace("targetTemp('night'), 18", "targetTemp('night'), 17");
     const found = unsourcedNumbers([{ path: "test.js", original: thermostat["test.js"]!, proposed: draft }], [...Object.values(thermostat), "Night mode should be 4 degrees lower instead of 3."]);
+    expect(unsourcedNumbers([{ path: "src/thermostat.js", original: thermostat["src/thermostat.js"]!, proposed: thermostat["src/thermostat.js"]!.replace("DEFAULT_TARGET - 3", "DEFAULT_TARGET - 4") }], Object.values(thermostat))).toEqual([]);
     expect(found.map((u) => u.numbers)).toEqual([["17"]]);
     expect(unaccountedNumbers(found, [{ asked: "night 4 degrees lower", found: "assert.strictEqual(targetTemp('night'), 17)" }], [])).toEqual([]);
     expect(unaccountedNumbers(found, [{ asked: "night 4 degrees lower", found: "DEFAULT_TARGET - 4" }], [])).toEqual(found);

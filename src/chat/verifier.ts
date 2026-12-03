@@ -986,7 +986,7 @@ export class Verifier {
     }
     for (const c of drafted) if (c.original !== null) texts.push(c.original);
     const unsourced = unsourcedNumbers(drafted, [said, ...texts]);
-    const sources = [...texts, ...drafted.map((c) => c.proposed), said];
+    const sources = [...texts, ...drafted.map((c) => c.proposed)];
     const probeFiles: ProbeFile[] = drafted.map((c) => ({ path: c.path, before: before.get(c.path) ?? c.original, now: c.proposed }));
     const calls = probeCalls(probeFiles, sources, said);
     const renamed = renamedCalls(calls, said);

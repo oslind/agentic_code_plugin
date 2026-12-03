@@ -142,6 +142,24 @@ export function comparedStrings(texts: string[], max = 4): string[] {
   return out;
 }
 
+/**
+ * How many parameters a function declares, read from its module's text (a declaration, a const with a function or an
+ * arrow, or a method), or undefined when its definition is not found. A call with no argument to a function that
+ * takes one, found only in the user's words, is prose ("fix average()"), not an input the project uses: the offline
+ * score found `average()` compared as "threw X" against "threw Y". The same call in the project's own code is kept
+ * (test.js calls targetTemp() with no argument, and validate-input must keep that working).
+ */
+export function declaredParams(text: string, name: string): number | undefined {
+  const n = name.replace(/[$]/g, "\\$");
+  const m =
+    new RegExp(`(?<![\\w$.])function\\*?\\s+${n}\\s*\\(([^)]*)\\)`).exec(text) ??
+    new RegExp(`(?:const|let|var)\\s+${n}\\s*=\\s*(?:async\\s*)?(?:function\\*?\\s*\\(([^)]*)\\)|\\(([^)]*)\\)\\s*=>|([A-Za-z_$][\\w$]*)\\s*=>)`).exec(text) ??
+    new RegExp(`(?<![\\w$.])(?:async\\s+)?${n}\\s*\\(([^)]*)\\)\\s*\\{`).exec(text);
+  if (!m) return undefined;
+  const list = m.slice(1).find((g) => g !== undefined) ?? "";
+  return list.split(",").map((p) => p.trim()).filter(Boolean).length;
+}
+
 export interface ProbeFile {
   path: string;
   /** The file's text without the drafts; null for a new file. */
@@ -154,8 +172,8 @@ export interface ProbeFile {
  * The calls to make in both copies: every function a drafted module (not a test) exported before the drafts, with
  * every literal argument list the project or the user's words call it with. A function that exists only with the
  * drafts is new: there is nothing to compare it with, so it is left out, except the new name of a rename the user
- * asked for (`said`), which renamedCalls pairs with the old one. `sources` are the texts to read calls from: the
- * project's files before the run, the drafts, and the user's words.
+ * asked for (`said`), which renamedCalls pairs with the old one. `sources` are the project's texts to read calls
+ * from (its files before the run and the drafts); calls in the user's own words (`said`) count too.
  */
 export function probeCalls(files: ProbeFile[], sources: string[], said?: string, maxPerFile = 12): ProbeCall[] {
   const out: ProbeCall[] = [];
@@ -169,7 +187,9 @@ export function probeCalls(files: ProbeFile[], sources: string[], said?: string,
       const stem = f.path.replace(/^.*\//, "").replace(CODE_PATH, "");
       // A one-function module is called by the name it is required as: `const average = require('./stats')` → average(...).
       const callers = name === "*" ? [...new Set(sources.flatMap((s) => [...s.matchAll(new RegExp(`(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*require\\s*\\(\\s*['"][./]*(?:[\\w-]+/)*${stem.replace(/[$]/g, "\\$")}(?:\\.(?:c|m)?js)?['"]\\s*\\)`, "g"))].map((m) => m[1]!)))] : [name];
-      const argLists = [...new Set(callers.flatMap((c) => literalArgs(sources, c)))];
+      const params = name === "*" ? undefined : (declaredParams(f.now, name) ?? declaredParams(f.before ?? "", name));
+      const fromWords = said ? callers.flatMap((c) => literalArgs([said], c)).filter((a) => a !== "" || !params) : [];
+      const argLists = [...new Set([...callers.flatMap((c) => literalArgs(sources, c)), ...fromWords])];
       for (const args of argLists) {
         if (count >= maxPerFile) break;
         out.push({ id: `c${++n}`, file: f.path, name, args });
@@ -273,18 +293,19 @@ export function behaviourDiffs(calls: ProbeCall[], before: ProbeResult[], now: P
   const n = new Map(now.map((r) => [r.id, r]));
   const out: BehaviourDiff[] = [];
   const paired = new Set(renamed.flatMap((p) => [p.from.id, p.to.id]));
+  // A call that threw in both copies is no difference, whatever the messages: the input was never one the function
+  // takes, and the message follows the implementation.
+  const differs = (was: string | undefined, is: string | undefined): was is string => was !== undefined && is !== undefined && was !== "no such function" && was !== is && !(was.startsWith("threw: ") && is.startsWith("threw: "));
   for (const c of calls) {
     if (paired.has(c.id)) continue;
     const was = shown(b.get(c.id));
     const is = shown(n.get(c.id));
-    if (was === undefined || is === undefined || was === "no such function") continue;
-    if (was !== is) out.push({ what: callLabel(c), before: was, now: is });
+    if (differs(was, is)) out.push({ what: callLabel(c), before: was, now: is! });
   }
   for (const p of renamed) {
     const was = shown(b.get(p.from.id));
     const is = shown(n.get(p.to.id));
-    if (was === undefined || is === undefined || was === "no such function") continue;
-    if (was !== is) out.push({ what: `${callLabel(p.to)} (was ${callLabel(p.from)})`, before: was, now: is });
+    if (differs(was, is)) out.push({ what: `${callLabel(p.to)} (was ${callLabel(p.from)})`, before: was, now: is! });
   }
   return out;
 }
