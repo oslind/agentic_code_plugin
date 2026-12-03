@@ -46,7 +46,8 @@ export async function medianWorks(r: Shell & { read(rel: string): Promise<string
   const check = await r.sh("node", ["-e", MEDIAN_PROBE]);
   const failures = check.code === 0 ? [] : [`median does not exist or is wrong: ${check.output.trim().slice(0, 300)}`];
   if (!withTest) return failures;
-  if (!/\bmedian\b/.test((await r.read("test.js")) ?? "")) failures.push("test.js has no test for median");
+  // A call, not the name: run 58's stop-before-start ended with `const { median } = require('./src/stats');` in test.js and no test.
+  if (!/\bmedian\s*\(/.test((await r.read("test.js")) ?? "")) failures.push("test.js has no test for median");
   const tests = await r.sh("node", ["test.js"]);
   if (tests.code !== 0) failures.push(`node test.js fails: ${tests.output.slice(-200)}`);
   return failures;

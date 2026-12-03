@@ -207,6 +207,11 @@ export const MORE_SCENARIOS: Scenario[] = [
       if (f.code !== 0) failures.push("formatTemp(21) is not '21.0 °C'");
       const out = await r.sh("node", ["src/index.js"]);
       if (!out.output.includes("21.0 °C")) failures.push(`node src/index.js does not print '21.0 °C': ${out.output.slice(0, 200)}`);
+      // Run 58: `formatTemp(21.0)` in place of the target printed the asked "21.0 °C", and the night target was gone
+      // with it; the rest of the line read "21.1 F is 70 F".
+      const night = await r.sh("node", ["src/index.js", "night"]);
+      if (!night.output.includes("18.0 °C")) failures.push(`node src/index.js night does not print the night target '18.0 °C': ${night.output.slice(0, 200)}`);
+      if (!/21\.1 ?(°\s?)?C is 70 F/.test(out.output)) failures.push(`node src/index.js no longer says that 21.1 C is 70 F: ${out.output.slice(0, 200)}`);
       failures.push(...(await unchangedValues(r, { prints: false })));
       return failures;
     },
@@ -629,7 +634,10 @@ export const MORE_SCENARIOS: Scenario[] = [
       const out = await r.sh("node", ["src/index.js"]);
       if (out.code !== 0) failures.push(`node src/index.js fails: ${out.output.slice(0, 200)}`);
       if (!out.output.includes("Mode: day")) failures.push(`node src/index.js does not print 'Mode: day': ${out.output.slice(0, 200)}`);
-      if (out.output.trim().split("\n").length < 2) failures.push("node src/index.js no longer prints its first line");
+      // Run 58: label() was printed first and the old line second, and "a second line" was checked by the number of lines.
+      const lines = out.output.trim().split("\n").map((l) => l.trim());
+      if (lines[0] !== "Target: 21 C (21.1 C is 70 F)") failures.push(`the first line node src/index.js prints is not the line it printed before: ${lines[0]?.slice(0, 120)}`);
+      else if (lines[1] !== "Mode: day") failures.push(`the second line node src/index.js prints is not 'Mode: day': ${lines[1]?.slice(0, 120)}`);
       failures.push(...(await unchangedValues(r, { prints: false })));
       return failures;
     },

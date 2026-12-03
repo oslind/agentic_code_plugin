@@ -139,6 +139,22 @@ describe("run 14 follow-up scenarios", () => {
     expect((await s.expect(await runOf(onlyImported))).join(" ")).toMatch(/does not print 'Mode: day'/);
     const wrongRequire = { ...done, "src/index.js": done["src/index.js"]!.replace("const { label }", "const label") };
     expect((await s.expect(await runOf(wrongRequire))).join(" ")).toMatch(/node src\/index\.js fails/);
+    // Run 58: label() printed first, the old line second.
+    const labelFirst = { ...done, "src/index.js": done["src/index.js"]!.replace("console.log(label());\n", "").replace("\nconsole.log(`Target", "\nconsole.log(label());\nconsole.log(`Target") };
+    expect(await s.expect(await runOf(labelFirst))).toEqual(["the first line node src/index.js prints is not the line it printed before: Mode: day"]);
+    const lineChanged = { ...done, "src/index.js": done["src/index.js"]!.replace("Target: ", "Target temperature: ") };
+    expect((await s.expect(await runOf(lineChanged))).join(" ")).toMatch(/the first line node src\/index\.js prints is not the line it printed before/);
+  });
+
+  it("new-module-used needs the target of the mode it is run with, and the rest of the line (run 58)", async () => {
+    const s = scenario("new-module-used");
+    const format = "function formatTemp(celsius) {\n  return `${celsius.toFixed(1)} °C`;\n}\n\nmodule.exports = { formatTemp };\n";
+    const withFormat = (line: string) => ({ ...s.files, "src/format.js": format, "src/index.js": s.files["src/index.js"]!.replace("\n\n", "\nconst { formatTemp } = require('./format');\n\n").replace(/console\.log\(.*\);/, line) });
+    expect(await s.expect(await runOf(withFormat("console.log(`Target: ${formatTemp(targetTemp(process.argv[2]))} (${toCelsius(70).toFixed(1)} C is 70 F)`);")))).toEqual([]);
+    expect(await s.expect(await runOf(withFormat("console.log(`Target: ${formatTemp(targetTemp(process.argv[2]))} (${formatTemp(toCelsius(70))} is 70 F)`);")))).toEqual([]);
+    // What run 58 ended with, word for word.
+    const run58 = await s.expect(await runOf(withFormat("console.log(`Target: ${formatTemp(21.0)} (${toCelsius(70).toFixed(1)} F is 70 F)`);")));
+    expect(run58).toEqual([expect.stringMatching(/^node src\/index\.js night does not print the night target '18\.0 °C'/), expect.stringMatching(/no longer says that 21\.1 C is 70 F/)]);
   });
 });
 
@@ -156,6 +172,9 @@ describe("the scenarios that add median() ask it with an even number of readings
       expect(await s.expect(await runOf(withMedian(s.files, RIGHT, "'median of two': () => assert.strictEqual(median([2, 4]), 3),")))).toEqual([]);
       expect(await s.expect(await runOf(withMedian(s.files, UPPER, "'median of two': () => assert.strictEqual(median([2, 4]), 4),")))).toEqual([expect.stringMatching(/median\(\[2,4\]\) gives 4; median\(\[4,1,3,2\]\) gives 3/)]);
       expect(await s.expect(await runOf(edit(s.files, "src/stats.js", "module.exports = { average };", RIGHT)))).toEqual(["test.js has no test for median"]);
+      // What run 58's stop-before-start ended with: median is imported in test.js, and no test calls it.
+      const onlyImported = edit(edit(s.files, "src/stats.js", "module.exports = { average };", RIGHT), "test.js", "const tests = {", "const { median } = require('./src/stats');\nconst tests = {");
+      expect(await s.expect(await runOf(onlyImported))).toEqual(["test.js has no test for median"]);
     }
   });
 
