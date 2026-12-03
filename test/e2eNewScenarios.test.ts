@@ -5,6 +5,7 @@ import * as os from "os";
 import * as path from "path";
 import { execFile } from "child_process";
 import { thermostat } from "../e2e/projects";
+import { SCENARIOS } from "../e2e/scenarios";
 import { MORE_SCENARIOS } from "../e2e/scenarios2";
 import { ScenarioRun } from "../e2e/harness";
 import { userRulesOf } from "../src/context/userRules";
@@ -138,6 +139,31 @@ describe("run 14 follow-up scenarios", () => {
     expect((await s.expect(await runOf(onlyImported))).join(" ")).toMatch(/does not print 'Mode: day'/);
     const wrongRequire = { ...done, "src/index.js": done["src/index.js"]!.replace("const { label }", "const label") };
     expect((await s.expect(await runOf(wrongRequire))).join(" ")).toMatch(/node src\/index\.js fails/);
+  });
+});
+
+describe("the scenarios that add median() ask it with an even number of readings too (run 58)", () => {
+  const first = (name: string) => SCENARIOS.find((s) => s.name === name)!;
+  const median = (body: string) => `function median(readings) {\n  const sorted = [...readings].sort((a, b) => a - b);\n  const mid = Math.floor(sorted.length / 2);\n  ${body}\n}\n\nmodule.exports = { average, median };`;
+  const RIGHT = median("return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;");
+  // What run 58's stop-then-continue ended with: the upper of the two middle values, and a test that expects it.
+  const UPPER = median("return sorted[mid];");
+  const withMedian = (files: Record<string, string>, code: string, test: string) => edit(edit(files, "src/stats.js", "module.exports = { average };", code), "test.js", "const tests = {", `const { median } = require('./src/stats');\nconst tests = {\n  ${test}`);
+
+  it("stop-then-continue and stop-before-start need a median that is right for two readings, and its test", async () => {
+    for (const name of ["stop-then-continue", "stop-before-start"]) {
+      const s = first(name);
+      expect(await s.expect(await runOf(withMedian(s.files, RIGHT, "'median of two': () => assert.strictEqual(median([2, 4]), 3),")))).toEqual([]);
+      expect(await s.expect(await runOf(withMedian(s.files, UPPER, "'median of two': () => assert.strictEqual(median([2, 4]), 4),")))).toEqual([expect.stringMatching(/median\(\[2,4\]\) gives 4; median\(\[4,1,3,2\]\) gives 3/)]);
+      expect(await s.expect(await runOf(edit(s.files, "src/stats.js", "module.exports = { average };", RIGHT)))).toEqual(["test.js has no test for median"]);
+    }
+  });
+
+  it("parallel-changes needs it too", async () => {
+    const s = first("parallel-changes");
+    const others = edit(edit(s.files, "src/convert.js", "module.exports = { toCelsius };", "const toKelvin = (c) => c + 273.15;\nmodule.exports = { toCelsius, toKelvin };"), "src/thermostat.js", "return mode === 'night'", "if (mode === 'away') return 16;\n  return mode === 'night'");
+    expect(await s.expect(await runOf(edit(others, "src/stats.js", "module.exports = { average };", RIGHT)))).toEqual([]);
+    expect(await s.expect(await runOf(edit(others, "src/stats.js", "module.exports = { average };", UPPER)))).toEqual([expect.stringMatching(/median\(\[2,4\]\) gives 4/)]);
   });
 });
 

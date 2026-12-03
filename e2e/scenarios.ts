@@ -15,6 +15,22 @@ const KELVIN_IS_RIGHT = "process.exit(require('./src/convert').toKelvin(0)===273
 
 const mentions = (text: string | undefined, pattern: RegExp, what: string): string[] => (pattern.test(text ?? "") ? [] : [`${OPENING.answerLacks}${what}: ${(text ?? "").slice(0, 300)}`]);
 
+/**
+ * median() asked with an odd and an even number of readings, sorted and not. Run 58, stop-then-continue: the function
+ * returned the upper of the two middle values, its new test expected median([2, 4]) to be 4, and the scenario, which
+ * asked only median([5,1,3]), called the result right.
+ */
+const MEDIAN_PROBE = "const m=require('./src/stats').median;const bad=[];for(const [list,want] of [[[5,1,3],3],[[2,4],3],[[4,1,3,2],2.5],[[7],7]]){let got;try{got=m(list.slice())}catch(e){got='an error: '+e.message}if(got!==want)bad.push('median(['+list+']) gives '+got)}console.log(bad.join('; '));process.exit(bad.length?1:0)";
+const medianWorks = async (r: { sh(c: string, a: string[]): Promise<{ code: number; output: string }>; read(rel: string): Promise<string | undefined> }, withTest: boolean): Promise<string[]> => {
+  const check = await r.sh("node", ["-e", MEDIAN_PROBE]);
+  const failures = check.code === 0 ? [] : [`median does not exist or is wrong: ${check.output.trim().slice(0, 300)}`];
+  if (!withTest) return failures;
+  if (!/\bmedian\b/.test((await r.read("test.js")) ?? "")) failures.push("test.js has no test for median");
+  const tests = await r.sh("node", ["test.js"]);
+  if (tests.code !== 0) failures.push(`node test.js fails: ${tests.output.slice(-200)}`);
+  return failures;
+};
+
 export const SCENARIOS: Scenario[] = [
   {
     name: "research-answer",
@@ -212,7 +228,7 @@ export const SCENARIOS: Scenario[] = [
         "-e",
         "const c=require('./src/convert'),t=require('./src/thermostat'),s=require('./src/stats');const bad=[];if(c.toKelvin(0)!==273.15)bad.push('toKelvin');if(t.targetTemp('away')!==16||t.targetTemp()!==21)bad.push('away mode');if(s.median([3,1,2])!==2)bad.push('median');console.log(bad.join(','));process.exit(bad.length?1:0)",
       ]);
-      return check.code === 0 ? [] : [`not all three changes work: ${check.output.slice(0, 300)}`];
+      return [...(check.code === 0 ? [] : [`not all three changes work: ${check.output.slice(0, 300)}`]), ...(await medianWorks(r, false))];
     },
   },
   {
@@ -243,8 +259,7 @@ export const SCENARIOS: Scenario[] = [
     stopAfterMs: 20000,
     prompts: ["Add median(readings) to src/stats.js and export it, and add a test for it to test.js.", "Continue where you left off and finish my request."],
     expect: async (r) => {
-      const check = await r.sh("node", ["-e", "process.exit(require('./src/stats').median([5,1,3])===3?0:1)"]);
-      return check.code === 0 ? [] : ["median does not exist or is wrong after continuing"];
+      return medianWorks(r, true);
     },
   },
   {
@@ -257,8 +272,7 @@ export const SCENARIOS: Scenario[] = [
     stopAt: "starting",
     prompts: ["Add median(readings) to src/stats.js and export it, and add a test for it to test.js.", "Continue where you left off and finish my request."],
     expect: async (r) => {
-      const check = await r.sh("node", ["-e", "process.exit(require('./src/stats').median([5,1,3])===3?0:1)"]);
-      return check.code === 0 ? [] : ["median does not exist or is wrong after continuing"];
+      return medianWorks(r, true);
     },
   },
   {
