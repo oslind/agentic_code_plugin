@@ -747,7 +747,9 @@ Built while run 58 was going, on top of the judged commit, which the runs use by
 
 Not covered, on purpose: a wrong check that right code is bent to fit (rename-then-run-tests; the review stopped it, and nothing else would have); a sub-agent that writes example data when it finds no source (readme-section); a researcher's invented cause that becomes the plan; an open point that says nothing is open; a run-only task held to a check that cannot pass yet. These are counted, not patched.
 
-1,158 unit tests.
+One more, found by the build and not by a run: the build of e137dd7 failed once on a unit test that had passed hundreds of times. A review from the chat (Accept, Reject, Revert) returned before its own line ("Reverted the accept of ...") was in the chat, because that line is written from the store's log in a queue of its own. A review now waits for that queue, so the state asked for right after it has the line. A test holds the queue and asks.
+
+1,159 unit tests.
 
 ## Run 57: all 56 on bc92095, judged run 1 of 3, no false claim, 51 of 54 right (53 by the harness's count), 323 min (2026-12-03)
 

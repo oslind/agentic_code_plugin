@@ -420,6 +420,25 @@ describe("ChatController", () => {
       expect(await fs.readFile(path.join(ws, "README.md"), "utf8")).toBe("old\n");
     });
 
+    it("a review is over only when its own line is in the chat, however slow the message queue is", async () => {
+      // The build of e137dd7 failed once on the test above: "Reverted the accept of src/model.ts" was not in the chat
+      // yet when the review call had returned. The line is written from the store's log, in a queue; here the queue
+      // is held, as it is when sub-agents are reporting at the same time.
+      const { controller, runId } = await runWithChanges({ editFiles: false });
+      const queue = (controller as unknown as { s: { eventQueue: { run(fn: () => Promise<void>): Promise<void> } } }).s.eventQueue;
+      const hold = () => void queue.run(() => new Promise((r) => setTimeout(r, 40)));
+      const texts = async () => (await controller.state()).current!.entries.map((e) => e.text);
+      hold();
+      await controller.review(runId, "accept", "src/model.ts");
+      expect((await texts()).some((t) => /Accepted the draft of src\/model.ts/.test(t))).toBe(true);
+      hold();
+      await controller.review(runId, "revert", "src/model.ts");
+      expect((await texts()).some((t) => /Reverted the accept of src\/model.ts: .*deleted/.test(t))).toBe(true);
+      hold();
+      await controller.review(runId, "reject", "README.md");
+      expect((await texts()).some((t) => /Rejected the draft of README.md/.test(t))).toBe(true);
+    });
+
     it("asks before reverting a file the user edited after the accept, and a Revert note never forces the next Accept", async () => {
       const { controller, ws, runId } = await runWithChanges({ editFiles: false });
       await controller.review(runId, "accept", "README.md");
