@@ -147,10 +147,20 @@ export function withEntryPoints(failed: FailedCommand[], programs: string[], tes
   return [...added.map((line) => ({ line, output: "" })), ...failed];
 }
 
-/** When the user asked to fix a failure, a command that still fails the way it did before is missing work, not an old problem. */
+/**
+ * When the user asked to fix a failure, a command that still fails the way it did before is missing work, not an old
+ * problem. It is marked as failing the way it did before (`asBefore`), so nobody is told the drafts caused it.
+ *
+ * Not a command whose own invocation is wrong. Run 57, python-project: a sub-agent ran `python3 -m unittest
+ * tests/test_calc.py`, a path that is not in the project; it failed the same way with and without the drafts, the
+ * request was a fix, and "Make it pass again: it fails with the drafts and not without them" was the one thing left
+ * over right work whose real check passed. Such a command fails whatever the code does, so it says nothing about the fix.
+ */
 export function fixIsTheRequest<T extends Pick<VerifyContext, "failedCommands" | "preexistingFailures" | "uncomparedFailures">>(compared: T, said: string): T {
   if (!asksToFixFailures(said) || !compared.preexistingFailures?.length) return compared;
-  return { ...compared, failedCommands: [...(compared.failedCommands ?? []), ...compared.preexistingFailures], preexistingFailures: [] };
+  const real = compared.preexistingFailures.filter((f) => !misusedCommand(f.output));
+  if (!real.length) return compared;
+  return { ...compared, failedCommands: [...(compared.failedCommands ?? []), ...real.map((f) => ({ ...f, asBefore: true }))], preexistingFailures: compared.preexistingFailures.filter((f) => misusedCommand(f.output)) };
 }
 
 /**

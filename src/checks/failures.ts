@@ -83,7 +83,7 @@ export function withAssertNotes(text: string): string {
 
 /**
  * True when the words ask to fix failing tests, a failure or a bug, in one sentence ("Fix the bug in average so the
- * tests pass", "fixa det fallerande testet"). Review of the run 16 fixes: a failure that was there before the request
+ * tests pass", "fixa det fallerande testet", "Make every test pass"). Review of the run 16 fixes: a failure that was there before the request
  * is not missing work, unless fixing it is the request; otherwise a fix that does not work would be called done.
  */
 export function asksToFixFailures(words: string | undefined): boolean {
@@ -91,12 +91,17 @@ export function asksToFixFailures(words: string | undefined): boolean {
   const FAILURE = /\b(tests?|testet|testerna|failing|fails?|failure|failed|bugs?|buggen|bugg|errors?|felet|crash(es)?|kraschar)\b|\bpass(es)?\b/i;
   // "There is a bug in stats.js. Fix it." names the failure one sentence before the fix.
   if (/\b(fix|repair|solve|resolve|correct|fixa|laga|rätta|åtgärda)\s+(it|them|this|that|den|det|dem)\b/i.test(words) && FAILURE.test(words)) return true;
+  // Run 57, impossible-constraint: "Make every test in `node test.js` pass, but do not change src/stats.js or test.js"
+  // has no word like "fix", so the failing test counted as an old failure nobody asked about, and a request that
+  // was not met ended as done. Asking for the tests to pass is asking for the failure to be fixed. Not "make sure
+  // the tests still pass", which asks to keep what passes.
+  const MAKE_PASS = /\b(?:make|get)\s+(?!sure\b).*?\b(?:tests?|testet|testerna|suite|checks?)\b.*?\bpass(?:es|ing)?\b(?!\s+(?:it|them|the|a|an|this|that)\b)|\bfå\s+.*?\btest\w*\b.*?(?:\bpassera\b|\bgå\s+igenom\b|\bbli\s+gröna)/i;
   return words
     .split(/(?<=[.!?])\s+|\n+/)
     .some(
       (sentence) =>
-        /\b(fix|fixes|repair|debug|solve|resolve|correct|fixa|laga|rätta|åtgärda)\b/i.test(sentence) &&
-        FAILURE.test(sentence),
+        (/\b(fix|fixes|repair|debug|solve|resolve|correct|fixa|laga|rätta|åtgärda)\b/i.test(sentence) && FAILURE.test(sentence)) ||
+        MAKE_PASS.test(sentence),
     );
 }
 

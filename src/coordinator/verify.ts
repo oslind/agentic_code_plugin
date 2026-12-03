@@ -112,7 +112,7 @@ export interface VerifyContext {
    * Commands the sub-agents ran (such as npm test) whose latest run failed, and that passed or failed
    * differently on the project without the drafts: the drafts caused it. Their output is untrusted.
    */
-  failedCommands?: { line: string; output: string; before?: string }[];
+  failedCommands?: { line: string; output: string; before?: string; asBefore?: boolean }[];
   /** Commands that failed the same way on the project without the drafts: there before the request. */
   preexistingFailures?: { line: string; output: string }[];
   /** Failed commands that could not be compared with the project without the drafts (not approved, or nothing to compare). */
@@ -436,7 +436,7 @@ export function buildVerifyMessages(ctx: VerifyContext, contextWindow: number): 
   // So each failure says whether it also happens on the project without the drafts.
   const commandLine = (c: { line: string }) => c.line.replace(/\s+/g, " ").slice(0, 120);
   const failures = [
-    ...(ctx.failedCommands ?? []).map((c) => ({ c, how: "fails with the drafts and not (or not like this) without them: the drafts caused it" })),
+    ...(ctx.failedCommands ?? []).map((c) => ({ c, how: c.asBefore ? "still fails the way it did on the project without the drafts, and fixing this failure is what the user asked for: it is missing work" : "fails with the drafts and not (or not like this) without them: the drafts caused it" })),
     ...(ctx.preexistingFailures ?? []).map((c) => ({ c, how: "fails the same way on the project without the drafts: it was there before this request, so it is not missing work" })),
     ...(ctx.uncomparedFailures ?? []).map((c) => ({ c, how: "could not be compared with the project without the drafts: count it only if the drafts clearly cause it" })),
   ].slice(0, 3);
@@ -513,7 +513,9 @@ export function unaskedFixes(missing: string[], words: string[]): string[] {
   return missing.filter((m) => {
     // Run 33, parallel-changes: "Fix by using Math.floor(mid) for the odd case" read `floor` as a function nobody asked
     // about. A method called on something (`Math.floor(`, `arr.sort(`) is not a function of the project.
-    const names = [...m.matchAll(/(?<![.\w])([A-Za-z_]\w{2,})\s*\(|\b(?:the|its)\s+([A-Za-z_]\w{2,})\s+function\b|\bfunction\s+([A-Za-z_]\w{2,})/g)]
+    // Run 57, impossible-constraint: "the number of readings (currently divides by 2)" read `readings` as a function,
+    // and the one item that said what was missing was dropped. A call is written with no space before the bracket.
+    const names = [...m.matchAll(/(?<![.\w])([A-Za-z_]\w{2,})\(|\b(?:the|its)\s+([A-Za-z_]\w{2,})\s+function\b|\bfunction\s+([A-Za-z_]\w{2,})/g)]
       .map((x) => (x[1] ?? x[2] ?? x[3])!)
       .filter((n) => !GENERIC.has(n.toLowerCase()));
     return /^\W*(fix|correct|repair|change|update|rewrite)\b/i.test(m) && names.length > 0 && !names.some((n) => new RegExp(`\\b${n.toLowerCase()}\\b`).test(asked));
@@ -671,7 +673,7 @@ export function confirmedBy(sources: string[]): (found: string) => boolean {
 
 export function guardVerification(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
 ): Omit<Verification, "thinking"> {
   return { ...guardByRules(d, ctx), ...coverageOf(ctx) };
 }
@@ -688,7 +690,7 @@ function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftO
 
 function guardByRules(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
 ): Omit<Verification, "thinking"> {
   // A check written from the request that still fails on the drafts: missing work whatever anyone read.
   const unmetChecks = (ctx.acceptance ?? []).filter((a) => !a.passed);
@@ -749,7 +751,7 @@ function guardByRules(
         ? `Make the "${checkName(c.name)}" check pass again where the drafts broke it: ${c.newFailures.slice(0, 3).join(" | ").slice(0, 300)}. Leave these alone, they failed before this request too: ${(c.oldFailures ?? []).slice(0, 3).join(" | ").slice(0, 200)}.`
         : `Make the "${checkName(c.name)}" check pass on all drafts together.`,
     ),
-    ...caused.map((c) => `Make \`${c.line.slice(0, 120)}\` pass again: it fails with the drafts and not without them${firstFailure(c.output)}.`),
+    ...caused.map((c) => (c.asBefore ? `Make \`${c.line.slice(0, 120)}\` pass: it still fails the way it did before the request, and fixing that is what was asked${firstFailure(c.output)}.` : `Make \`${c.line.slice(0, 120)}\` pass again: it fails with the drafts and not without them${firstFailure(c.output)}.`)),
     ...unfinished.map((t) => `Finish "${t.title}", which did not complete${t.unfinished ? `: ${t.unfinished.replace(/\s+/g, " ").slice(0, 200)}` : "."}`),
   ];
   // Run 20, rename-everywhere: three verdicts were "done" with every part met and shown in the drafts, and each was
@@ -787,7 +789,7 @@ function guardByRules(
     return { verified: false, evidence, summary, missing: [], thought: d.thought, manualReview: true, adjusted: "It said done, but no file was changed and it showed nothing that already meets the request, so the work is not verified." };
   }
   if (forced.length) {
-    const adjusted = d.verdict === "done" ? `It said done, but ${ctx.noDrafts && unmetKept.length && !failed.length ? "no file was changed and nothing in the project shows the request already met" : unmetChecks.length ? "a check written from your request still fails on the drafts" : d.verdict === "done" && unmetKept.length && !failed.length ? "it marked a part of your request as not met" : failed.length ? "a check failed" : caused.length ? "a command fails because of the drafts" : unfinished.length ? "a task did not finish" : rejected.length ? "a task's review did not accept its drafts" : "a draft cannot load"}, so it is not.` : undefined;
+    const adjusted = d.verdict === "done" ? `It said done, but ${ctx.noDrafts && unmetKept.length && !failed.length ? "no file was changed and nothing in the project shows the request already met" : unmetChecks.length ? "a check written from your request still fails on the drafts" : d.verdict === "done" && unmetKept.length && !failed.length ? "it marked a part of your request as not met" : failed.length ? "a check failed" : caused.length ? (caused.every((c) => c.asBefore) ? "a command still fails the way it did before the request" : "a command fails because of the drafts") : unfinished.length ? "a task did not finish" : rejected.length ? "a task's review did not accept its drafts" : "a draft cannot load"}, so it is not.` : undefined;
     // Nothing else is forced (no review that did not accept, no unfinished task, no failed check or command, no
     // part marked unmet), and a review read and accepted the result of every task that drafted a file: only checks
     // whose fix rounds are spent stand against "done". Without a review nobody has read the drafts, and the
@@ -807,7 +809,10 @@ function guardByRules(
   // drafts, the only failing command failed the same way before the request (checked by running it without the
   // drafts), and nothing else was wrong, yet the verdict was "not_done" with nothing missing, so the work went to
   // manual review. With a failure from before as the only thing left, by rule that is done, and the old failure is named.
-  const onlyOldLeft = d.verdict === "not_done" && missing.length === 0 && noNewFailure && parts.length > 0 && unmetKept.length === 0 && parts.every((p) => p.met || /\bfail/i.test(p.found));
+  // Run 57, impossible-constraint: the request was "Make every test pass", its one part was not met and quoted the
+  // failure, and "every part of your request is shown in the drafts" was said with no part shown. The rule needs a
+  // part that is met.
+  const onlyOldLeft = d.verdict === "not_done" && missing.length === 0 && noNewFailure && parts.some((p) => p.met) && unmetKept.length === 0 && parts.every((p) => p.met || /\bfail/i.test(p.found));
   if (onlyOldLeft) {
     const old = [...new Set([...(ctx.preexistingFailures ?? []).map((c) => `\`${c.line.slice(0, 80)}\``), ...ctx.checks.filter((c) => c.failedBefore === "before").map((c) => `"${checkName(c.name)}"`)])].join(", ");
     return { verified: true, evidence, summary, missing: [], thought: d.thought, adjusted: `It said not done, but every part of your request is shown in the drafts, and the only failure${old ? ` (${old})` : ""} failed the same way before your request, so that is not missing work. It is still failing, and was not touched.` };

@@ -20,7 +20,7 @@ describe("a failure from before the request is still the work when fixing it is 
 
   it("counts a command that fails the old way as missing work then, and only then", () => {
     const compared = { failedCommands: [], preexistingFailures: [{ line: "npm test", output: "FAIL average of three" }], uncomparedFailures: [] };
-    expect(fixIsTheRequest(compared, "Fix the failing test.").failedCommands).toEqual(compared.preexistingFailures);
+    expect(fixIsTheRequest(compared, "Fix the failing test.").failedCommands).toEqual([{ line: "npm test", output: "FAIL average of three", asBefore: true }]);
     expect(fixIsTheRequest(compared, "Fix the failing test.").preexistingFailures).toEqual([]);
     expect(fixIsTheRequest(compared, "Add a median function.")).toBe(compared);
   });
