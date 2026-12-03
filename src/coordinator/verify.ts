@@ -721,9 +721,10 @@ export function guardVerification(
 ): Omit<Verification, "thinking"> {
   const guarded = guardByRules(d, ctx);
   // What a new function gives counts as covered when a passing check exercises the call and either asserts on the
-  // value itself (valueInCheck: a run showed it) or the reader accounted for the value (named it in what it found,
-  // or in what is missing). Run 61, no-new-packages: the check called newId() and asserted a string, the reader
-  // wrote "a UUID" from the report, and nothing had looked at the value.
+  // value itself (valueInCheck: a run showed it) or the reader copied the value into what it found or what is
+  // missing. Run 61, no-new-packages: the check called newId() and asserted a string, the reader wrote "a UUID" from
+  // the report, and nothing had looked at the value. Run 62: the reader named the call ("newId() function generating
+  // 32-hex UUID") and that counted as reading it; only the value copied counts now.
   const read = new Set(unaccountedGives(ctx.gives ?? [], d.parts ?? [], guarded.missing).map((g) => g.what));
   const coverage = coverageOf(ctx);
   const gives = (ctx.gives ?? []).map((g) => ({ ...g, covered: coveredByCheck({ what: g.what, before: "", now: g.now }, ctx.acceptance) && (valueInCheck(g, ctx.acceptance) || !read.has(g.what)) }));

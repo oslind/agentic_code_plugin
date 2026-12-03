@@ -269,7 +269,11 @@ export function unaccountedGives(gives: NewResult[], parts: { found: string }[],
   return gives.filter((g) => {
     const key = squeeze(g.what);
     const fn = squeeze(g.what.replace(/\(.*$/, ""));
-    return !texts.some((t) => t.includes(key) || (fn.length >= 4 && t.includes(fn) && t.includes(squeeze(g.now))));
+    // The value itself must be there, next to the call or the function's name. Naming the call is not reading the
+    // value: run 62 (no-new-packages) wrote "newId() function generating 32-hex UUID" into "found" and accepted it.
+    const value = squeeze(g.now.replace(/^"(.*)"$/s, "$1")).slice(0, 40);
+    const named = (t: string) => t.includes(key) || (fn.length >= 4 && t.includes(fn));
+    return !texts.some((t) => named(t) && t.includes(value.length ? value : key));
   });
 }
 

@@ -63,6 +63,12 @@ describe("a check written from the request, at verification", () => {
     const covered = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: `newId() gives ${give.now}, 24 hex characters: a UUID has 32 in five groups`, met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give] });
     expect(covered.gives).toEqual([{ ...give, covered: true }]);
     expect(claimOf(covered).level).toBe("verified");
+    // Run 62: the reader named the call and the shape it read from the report, not the value, and the bar went green.
+    const give62 = { what: "newId()", now: '"54b08ce422a380c9f6ae85e5219b0ed5"' };
+    const named = guardVerification({ verdict: "done", verified: "src/id.js adds newId() function generating 32-hex UUID; .agentic-check-1.cjs passed with exit code 0.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId() function generating 32-hex UUID; .agentic-check-1.cjs passed with exit code 0.", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give62] });
+    expect(named.gives).toEqual([{ ...give62, covered: false }]);
+    expect(claimOf(named)).toMatchObject({ level: "partly_verified", status: "unverified" });
+    expect(claimOf(named).bar).toMatch(/what the new code gives \(newId\(\)\) was checked by reading only/);
   });
 
   it("marks a result where the only thing left is a check its sub-agent already spent its fix rounds on, with the drafts accepted by a review (runs 51 and 53)", () => {
