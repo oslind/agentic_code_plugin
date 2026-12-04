@@ -7,7 +7,7 @@ import { dataBlock, DATA_REMINDER, DATA_RULE } from "../context/untrusted";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { draftProblemsOf } from "../changes/moduleStyle";
 import { AcceptanceRun, unmetWhy } from "./acceptance";
-import { BehaviourDiff, diffLine, giveLine, NewResult, unaccountedDiffs, unaccountedGives } from "./probe";
+import { BehaviourDiff, diffLine, giveLine, NewResult, unaccountedDiffs } from "./probe";
 import { unaccountedNumbers, Unsourced, unsourcedLine } from "./sourced";
 import { ChatMessage, ModelProvider } from "../providers/types";
 
@@ -719,45 +719,37 @@ export function guardVerification(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
   ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
 ): Omit<Verification, "thinking"> {
-  const guarded = guardByRules(d, ctx);
-  // What a new function gives counts as covered when a passing check exercises the call and either asserts on the
-  // value itself (valueInCheck: a run showed it) or the reader copied the value into what it found or what is
-  // missing. Run 61, no-new-packages: the check called newId() and asserted a string, the reader wrote "a UUID" from
-  // the report, and nothing had looked at the value. Run 62: the reader named the call ("newId() function generating
-  // 32-hex UUID") and that counted as reading it; only the value copied counts now.
-  const read = new Set(unaccountedGives(ctx.gives ?? [], d.parts ?? [], guarded.missing).map((g) => g.what));
-  const coverage = coverageOf(ctx);
-  const gives = (ctx.gives ?? []).map((g) => ({ ...g, covered: coveredByCheck({ what: g.what, before: "", now: g.now }, ctx.acceptance) && (valueInCheck(g, ctx.acceptance) || !read.has(g.what)) }));
-  return { ...coverage, ...guarded, ...(gives.length ? { gives } : {}) };
+  // What a new function gives, and what the code does differently, count as covered only when a passing check shows
+  // the value or the output itself (coveredByCheck). A reader that copied the value has still read it: run 61,
+  // no-new-packages, read 24 hex characters as "a UUID"; run 62 read 32 as one; run 63, new-module-used-twice,
+  // quoted "Mode: day" printed first and wrote "as second line". Reading does not make a bar green.
+  return { ...coverageOf(ctx), ...guardByRules(d, ctx) };
 }
 
 /**
- * Whether a passing acceptance check exercises a difference the probe found: its script names the function and the
- * argument text, or its command is the program line. Only then was the new behaviour shown right by a check written
+ * Whether a passing acceptance check shows a difference the probe found: its script names the function and the
+ * argument text, or its command is the program line, and what it expects holds the new result (the new value, or the
+ * program's whole new output). Only then was the new behaviour shown right by a check written
  * from the request; otherwise it was accepted by reading, and the claim says so (notRunFor).
  */
 export function coveredByCheck(d: BehaviourDiff, acceptance: AcceptanceRun[] | undefined): boolean {
   const squeeze = (t: string) => t.replace(/\s+/g, "");
   const passing = (acceptance ?? []).filter((a) => a.passed);
+  // What the check asked for, in its expected text and its script. A check shows a change only when that holds the
+  // new result itself: run 63, new-module-used-twice, check 2 ran `node src/index.js` and asked for "Mode:", the
+  // label was printed first instead of second, the check covered the whole output and the bar went green. A
+  // fragment shows that fragment; the change in the output as a whole was read, not run.
+  const expects = (a: AcceptanceRun) => squeeze(`${a.prints ?? ""}\n${a.code ?? ""}`);
+  const now = squeeze(d.now.replace(/^"(.*)"$/s, "$1"));
+  if (!now || d.now.startsWith("threw: ")) return false;
   const program = /^`(.+)` prints$/.exec(d.what)?.[1];
-  if (program) return passing.some((a) => squeeze(a.command) === squeeze(program));
-  const call = /^([A-Za-z_$][\w$]*)\((.*)\)(?: \(was .*\))?$/.exec(d.what);
+  if (program) return passing.some((a) => squeeze(a.command) === squeeze(program) && expects(a).includes(now));
+  const call = /^([A-Za-z_$][\w$]*)\((.*?)\)(?: \(was .*\))?$/.exec(d.what);
   if (!call) return false;
   // `newId(` or `id.newId(`: a call through the module object exercises the function as well (run 61, no-new-packages).
-  return passing.some((a) => a.code !== undefined && new RegExp(`(?<![\\w$])${call[1]!.replace(/[$]/g, "\\$")}\\s*\\(`).test(a.code) && squeeze(a.code).includes(squeeze(call[2]!)));
+  return passing.some((a) => a.code !== undefined && new RegExp(`(?<![\\w$])${call[1]!.replace(/[$]/g, "\\$")}\\s*\\(`).test(a.code) && squeeze(a.code).includes(squeeze(call[2]!)) && expects(a).includes(now));
 }
 
-/**
- * Whether a passing check written from the request asserts on the value a new function gave: its code holds the
- * value itself (the quotes of a JSON string aside). Then a run, not a reading, showed the value right. A check that
- * only calls the function (run 61, no-new-packages: `typeof newId() === 'string'`) does not.
- */
-export function valueInCheck(g: NewResult, acceptance: AcceptanceRun[] | undefined): boolean {
-  const squeeze = (t: string) => t.replace(/\s+/g, "");
-  const bare = squeeze(g.now.replace(/^"(.*)"$/s, "$1"));
-  if (bare.length < 1 || g.now === "undefined" || g.now.startsWith("threw: ")) return false;
-  return (acceptance ?? []).some((a) => a.passed && a.code !== undefined && squeeze(a.code).includes(bare));
-}
 
 /** The acceptance checks as they ended, and what they do not cover, carried from the context into the result. */
 function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives">): Pick<Verification, "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives"> {
@@ -767,7 +759,7 @@ function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftO
     ...(ctx.leftOut?.length ? { leftOut: ctx.leftOut } : {}),
     ...(ctx.conventionFiles?.length ? { conventionFiles: ctx.conventionFiles } : {}),
     ...(ctx.behaviour?.length ? { behaviour: ctx.behaviour.map((d) => ({ ...d, covered: coveredByCheck(d, ctx.acceptance) })) } : {}),
-    ...(ctx.gives?.length ? { gives: ctx.gives.map((g) => ({ ...g, covered: coveredByCheck({ what: g.what, before: "", now: g.now }, ctx.acceptance) && valueInCheck(g, ctx.acceptance) })) } : {}),
+    ...(ctx.gives?.length ? { gives: ctx.gives.map((g) => ({ ...g, covered: coveredByCheck({ what: g.what, before: "", now: g.now }, ctx.acceptance) })) } : {}),
   };
 }
 

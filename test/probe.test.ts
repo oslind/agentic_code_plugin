@@ -9,7 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { afterAll, describe, expect, it } from "vitest";
 import { thermostat } from "../e2e/projects";
-import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, declaredParams, diffLine, exportedNames, giveLine, literalArgs, newCalls, NewResult, newResults, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, sameChangeOnce, unaccountedDiffs, unaccountedGives } from "../src/coordinator/probe";
+import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, declaredParams, diffLine, exportedNames, giveLine, literalArgs, newCalls, NewResult, newResults, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, sameChangeOnce, unaccountedDiffs } from "../src/coordinator/probe";
 import { addedLines, lookedUp, numbersIn, unaccountedNumbers, unsourcedNumbers } from "../src/coordinator/sourced";
 
 const run = (cwd: string, args: string[]) =>
@@ -179,14 +179,7 @@ describe("the probe on the thermostat project", () => {
     expect(r.gives[0]!.what).toBe("newId()");
     expect(r.gives[0]!.now).toMatch(/^"[0-9a-f]{24}"$/);
     expect(giveLine(r.gives[0]!)).toMatch(/^newId\(\) gives "[0-9a-f]{24}"$/);
-    // The verifier accounts for it by copying the value next to the call or the function's name; naming the call
-    // alone (run 62: "newId() function generating 32-hex UUID") is not reading the value, and it stands as not read.
-    expect(unaccountedGives(r.gives, [{ asked: "newId() returns a UUID", found: `newId() gives ${r.gives[0]!.now}, which has no dashes` }], [])).toEqual([]);
-    expect(unaccountedGives(r.gives, [{ asked: "newId() returns a UUID", found: `newId returned ${r.gives[0]!.now.slice(1, -1)}: 24 hex characters` }], [])).toEqual([]);
-    expect(unaccountedGives(r.gives, [{ asked: "newId() returns a UUID", found: "src/id.js adds newId generating a UUID string" }], [])).toEqual(r.gives);
-    expect(unaccountedGives(r.gives, [{ asked: "newId() returns a UUID", found: "src/id.js adds newId() function generating 24-hex UUID; .agentic-check-1.cjs passed with exit code 0." }], [])).toEqual(r.gives);
-    // An empty value has nothing to copy: the call named is the most a reader can do.
-    expect(unaccountedGives([{ what: "label()", now: '""' }], [{ asked: "label() returns the mode", found: 'label() gives "" with the drafts' }], [])).toEqual([]);
+    // Whether the bar may be green for it is the verifier's coverage rule (coveredByCheck): a passing check that asserts the value.
   });
 
   it("run 61, stop-then-continue: a new median() is called with the input its own test uses, and a function that takes no argument is called once with none", async () => {

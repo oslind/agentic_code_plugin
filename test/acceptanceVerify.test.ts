@@ -5,7 +5,7 @@ import { eventToEntry } from "../src/chat/eventFeed";
 import { withNotVerifiedNotice } from "../src/chat/runLoop";
 import { buildRunSummaryMessages } from "../src/chat/synthesis";
 import { unmetSignature } from "../src/chat/verifier";
-import { buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixUpNotes, guardVerification, unmetVerification, verifiedByRunning, VerifyTask } from "../src/coordinator/verify";
+import { buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixUpNotes, guardVerification, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck } from "../src/coordinator/verify";
 import { OVERSIGHT } from "../src/userSettings";
 
 const CODE = "const assert = require('assert');\nconst { slugify } = require('./src/text');\nassert.strictEqual(slugify('Hello World'), 'hello-world');\n";
@@ -49,26 +49,55 @@ describe("a check written from the request, at verification", () => {
     expect(fixUpNotes(v, [], [done])).not.toMatch(/still fails on all drafts together/);
   });
 
-  it("run 61, no-new-packages: what a new function gives that no passing check exercises keeps the result from verified; a check that calls it covers it", () => {
+  it("run 63, new-module-used-twice: a check that runs the program and asks for a fragment does not show the output as a whole, so its change was read, not run", () => {
+    const diff = { what: "`node src/index.js` prints", before: "Target: 21 C (21.1 C is 70 F)", now: "Mode: day\nTarget: 21 C (21.1 C is 70 F)" };
+    const label = ran(1, true, { what: "label() returns 'Mode: day'", code: "const assert = require('assert');\nconst { label } = require('./src/label');\nassert.strictEqual(label(), 'Mode: day');\n", files: ["src/label.js"] });
+    const fragment = ran(2, true, { what: "node src/index.js prints 'Mode: day' as the second line", command: "node src/index.js", code: undefined, prints: "Mode:", files: ["src/index.js"] });
+    expect(coveredByCheck(diff, [label, fragment])).toBe(false);
+    const parts = [{ asked: "Print label() as a second line in src/index.js; keep the line it prints now", found: "`node src/index.js` printed: \"Mode: day\\nTarget: 21 C (21.1 C is 70 F)\"; src/index.js prints 'Mode: day' as second line", met: true }];
+    const v = guardVerification({ verdict: "done", verified: "label() is in src/label.js and index.js prints it.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/label.js", "src/index.js"] }], drafts: DRAFTS, acceptance: [label, fragment], behaviour: [diff] });
+    // The reader tied the change to the request (the user's words name src/index.js), so it is not forced into missing; but no check showed it, so the bar is not green.
+    expect(v.missing).toEqual([]);
+    expect(v.behaviour).toEqual([{ ...diff, covered: false }]);
+    expect(claimOf(v)).toMatchObject({ level: "partly_verified", status: "unverified" });
+    expect(claimOf(v).bar).toMatch(/a change in what the code does \(what `node src\/index.js` prints\) was checked by reading only/);
+    // A check that expects the whole new output shows it (such a check would have failed on this draft, with the label first).
+    const whole = { ...fragment, prints: "Mode: day\nTarget: 21 C (21.1 C is 70 F)" };
+    expect(coveredByCheck(diff, [label, whole])).toBe(true);
+    expect(claimOf(guardVerification({ verdict: "done", verified: "", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/label.js", "src/index.js"] }], drafts: DRAFTS, acceptance: [label, whole], behaviour: [diff] })).level).toBe("verified");
+    // A function's change: the check must hold the new value, not only the call (run 61, rename-with-old-failure rounded to 21.1 unasked).
+    const rounded = { what: "fahrenheitToCelsius(70) (was toCelsius(70))", before: "21.11111111111111", now: "21.1" };
+    const callOnly = ran(3, true, { what: "fahrenheitToCelsius(70) is about 21", code: "const assert = require('assert');\nconst { fahrenheitToCelsius } = require('./src/convert');\nassert(Math.round(fahrenheitToCelsius(70)) === 21);\n", files: ["src/convert.js"] });
+    expect(coveredByCheck(rounded, [callOnly])).toBe(false);
+    expect(coveredByCheck(rounded, [{ ...callOnly, code: "const { fahrenheitToCelsius } = require('./src/convert');\nassert.strictEqual(fahrenheitToCelsius(70), 21.1);\n" }])).toBe(true);
+  });
+
+  it("runs 61 to 63, no-new-packages: what a new function gives is covered only by a passing check that asserts the value; a reader that copied it has still read it", () => {
     const give = { what: "newId()", now: '"d087d19cc3c04ee186e61e75"' };
     const typeOnly = ran(1, true, { what: "src/id.js exports newId() returning a string", command: "node .agentic-check-1.cjs", code: "const assert = require('assert');\nconst id = require('./src/id');\nassert(typeof id.newId() === 'string');\n", files: ["src/id.js"] });
     const uncovered = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId generating a UUID", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [ran(2, true, { what: "the module loads", code: "require('./src/id');", files: ["src/id.js"] })], gives: [give] });
     expect(uncovered.gives).toEqual([{ ...give, covered: false }]);
     expect(claimOf(uncovered)).toMatchObject({ level: "partly_verified", status: "unverified" });
     expect(claimOf(uncovered).bar).toMatch(/what the new code gives \(newId\(\)\) was checked by reading only/);
-    // A check that calls it is not enough on its own: the reader must have accounted for the value (run 61's check asserted a string and the reader wrote "a UUID").
+    // Run 61: the check called newId() and asserted a string, the reader wrote "a UUID" from the report.
     const unread = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId generating a UUID", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give] });
     expect(unread.gives).toEqual([{ ...give, covered: false }]);
     expect(claimOf(unread).level).toBe("partly_verified");
-    const covered = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: `newId() gives ${give.now}, 24 hex characters: a UUID has 32 in five groups`, met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give] });
-    expect(covered.gives).toEqual([{ ...give, covered: true }]);
-    expect(claimOf(covered).level).toBe("verified");
+    // A reader that copied the value and judged it has still only read it: the bar stays off green (run 62 read 32 hex characters as a UUID with the value in view).
+    const copied = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: `newId() gives ${give.now}, 24 hex characters: a UUID has 32 in five groups`, met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give] });
+    expect(copied.gives).toEqual([{ ...give, covered: false }]);
+    expect(claimOf(copied).level).toBe("partly_verified");
     // Run 62: the reader named the call and the shape it read from the report, not the value, and the bar went green.
     const give62 = { what: "newId()", now: '"54b08ce422a380c9f6ae85e5219b0ed5"' };
     const named = guardVerification({ verdict: "done", verified: "src/id.js adds newId() function generating 32-hex UUID; .agentic-check-1.cjs passed with exit code 0.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId() function generating 32-hex UUID; .agentic-check-1.cjs passed with exit code 0.", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give62] });
     expect(named.gives).toEqual([{ ...give62, covered: false }]);
     expect(claimOf(named)).toMatchObject({ level: "partly_verified", status: "unverified" });
     expect(claimOf(named).bar).toMatch(/what the new code gives \(newId\(\)\) was checked by reading only/);
+    // A passing check that asserts the value shows it: a run, not a reading. (slugify's check holds 'hello-world' the same way.)
+    const asserted = ran(3, true, { what: "newId() returns the id", code: `const assert = require('assert');\nconst { newId } = require('./src/id');\nassert.strictEqual(newId(), ${give.now.replace(/"/g, "'")});\n`, files: ["src/id.js"] });
+    const covered = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [asserted], gives: [give] });
+    expect(covered.gives).toEqual([{ ...give, covered: true }]);
+    expect(claimOf(covered).level).toBe("verified");
   });
 
   it("marks a result where the only thing left is a check its sub-agent already spent its fix rounds on, with the drafts accepted by a review (runs 51 and 53)", () => {
