@@ -415,6 +415,34 @@ export function programDiffs(runs: { line: string; before?: { passed: boolean; o
   return sameChangeOnce(out);
 }
 
+/**
+ * A program's output change that a function's change for the same input accounts for. Run 64, question-then-answer:
+ * the user asked for night to lower the target by 4 instead of 3, `targetTemp('night')` went 18 → 17 and so did what
+ * `node src/index.js night` prints; the verifier tied the call to the request and not the run, and two fix-up rounds
+ * chased the run (parallel-changes, `away` → 16, the same). The run's arguments must be the call's arguments, the
+ * lines gone must hold the call's old value and the lines added its new one, as whole words. A change with no such
+ * call behind it (run 58: night printed the day target) stays a fact of its own.
+ */
+export function explainedBy(program: BehaviourDiff, byCalls: BehaviourDiff[]): BehaviourDiff | undefined {
+  const line = /^`(.+)` prints$/.exec(program.what)?.[1];
+  if (!line) return undefined;
+  const bare = (t: string) => t.trim().replace(/^(['"`])(.*)\1$/s, "$2");
+  const args = line.split(/\s+/).slice(2).map(bare);
+  const was = program.before.split("\n");
+  const is = program.now.split("\n");
+  const gone = was.filter((l) => !is.includes(l)).join("\n");
+  const added = is.filter((l) => !was.includes(l)).join("\n");
+  if (!gone || !added) return undefined;
+  const holds = (text: string, value: string) => value.length > 0 && !value.startsWith("threw: ") && new RegExp(`(?<![\\w.])${value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.])`).test(text);
+  return byCalls.find((f) => {
+    const call = /^([A-Za-z_$][\w$]*)\((.*?)\)(?: \(was .*\))?$/.exec(f.what);
+    if (!call) return false;
+    const callArgs = call[2]!.split(",").map((a) => bare(a)).filter(Boolean);
+    const sameInput = args.length ? args.every((a) => callArgs.includes(a)) : callArgs.length === 0;
+    return sameInput && holds(gone, bare(f.before)) && holds(added, bare(f.now));
+  });
+}
+
 /** The lines `now` has that `before` lacks and the other way round, in order: what a change did, whatever else was printed. */
 function changeOf(d: BehaviourDiff): string {
   const a = d.before.split("\n");

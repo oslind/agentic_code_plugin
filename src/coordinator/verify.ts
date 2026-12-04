@@ -7,7 +7,7 @@ import { dataBlock, DATA_REMINDER, DATA_RULE } from "../context/untrusted";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { draftProblemsOf } from "../changes/moduleStyle";
 import { AcceptanceRun, unmetWhy } from "./acceptance";
-import { BehaviourDiff, diffLine, giveLine, NewResult, unaccountedDiffs } from "./probe";
+import { BehaviourDiff, diffLine, explainedBy, giveLine, NewResult, unaccountedDiffs } from "./probe";
 import { unaccountedNumbers, Unsourced, unsourcedLine } from "./sourced";
 import { ChatMessage, ModelProvider } from "../providers/types";
 
@@ -758,7 +758,9 @@ function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftO
     ...(ctx.unchecked?.length ? { unchecked: ctx.unchecked } : {}),
     ...(ctx.leftOut?.length ? { leftOut: ctx.leftOut } : {}),
     ...(ctx.conventionFiles?.length ? { conventionFiles: ctx.conventionFiles } : {}),
-    ...(ctx.behaviour?.length ? { behaviour: ctx.behaviour.map((d) => ({ ...d, covered: coveredByCheck(d, ctx.acceptance) })) } : {}),
+    ...(ctx.behaviour?.length
+      ? { behaviour: ctx.behaviour.map((d) => ({ ...d, covered: coveredByCheck(d, ctx.acceptance) || explainedBy(d, ctx.behaviour!.filter((f) => f !== d && coveredByCheck(f, ctx.acceptance))) !== undefined })) }
+      : {}),
     ...(ctx.gives?.length ? { gives: ctx.gives.map((g) => ({ ...g, covered: coveredByCheck({ what: g.what, before: "", now: g.now }, ctx.acceptance) })) } : {}),
   };
 }
@@ -823,7 +825,11 @@ function guardByRules(
   // fails closed, like a check that fails, and a fix-up puts the old behaviour back or the user hears of it.
   // A difference a passing check exercises was shown right by a run (the check is written from the user's words), so
   // it needs no reading. The rest the verifier must tie to the request, or it stands as unasked.
-  const unasked = unaccountedDiffs((ctx.behaviour ?? []).filter((x) => !coveredByCheck(x, ctx.acceptance)), parts, missing);
+  // A program's output change that a tied or covered call's change for the same input explains is that change seen
+  // again, not a second fact (run 64: `node src/index.js night` printed 17 once targetTemp('night') gave 17).
+  const unaccounted = unaccountedDiffs((ctx.behaviour ?? []).filter((x) => !coveredByCheck(x, ctx.acceptance)), parts, missing);
+  const accounted = (ctx.behaviour ?? []).filter((x) => !unaccounted.includes(x));
+  const unasked = unaccounted.filter((x) => !explainedBy(x, accounted));
   const madeUp = unaccountedNumbers(ctx.unsourced ?? [], parts, missing);
   const forced: string[] = [
     ...unmetChecks.map((a) => `Make check ${a.id} pass (${one(a.what, 160)}): \`${a.command.slice(0, 100)}\`${a.files.length ? `, which is about ${a.files.slice(0, 3).join(", ")},` : ""} still fails on all drafts together: ${unmetWhy(a)}. The check was written from the user's request; change the code, not the check.`),

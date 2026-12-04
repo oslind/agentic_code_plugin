@@ -1,3 +1,4 @@
+import { explainedBy } from "../src/coordinator/probe";
 import { describe, expect, it } from "vitest";
 import { AcceptanceRun } from "../src/coordinator/acceptance";
 import { CheckResult } from "../src/checks/runner";
@@ -70,6 +71,32 @@ describe("a check written from the request, at verification", () => {
     const callOnly = ran(3, true, { what: "fahrenheitToCelsius(70) is about 21", code: "const assert = require('assert');\nconst { fahrenheitToCelsius } = require('./src/convert');\nassert(Math.round(fahrenheitToCelsius(70)) === 21);\n", files: ["src/convert.js"] });
     expect(coveredByCheck(rounded, [callOnly])).toBe(false);
     expect(coveredByCheck(rounded, [{ ...callOnly, code: "const { fahrenheitToCelsius } = require('./src/convert');\nassert.strictEqual(fahrenheitToCelsius(70), 21.1);\n" }])).toBe(true);
+  });
+
+  it("run 64, question-then-answer: a program's output change that the asked call's change explains is not a second fact, and a check on the call covers it", () => {
+    const call = { what: "targetTemp('night')", before: "18", now: "17" };
+    const run = { what: "`node src/index.js night` prints", before: "Target: 18 C (21.1 C is 70 F)", now: "Target: 17 C (21.1 C is 70 F)" };
+    expect(explainedBy(run, [call])).toBe(call);
+    // Not explained: another input, another value, or no call behind it (run 58: night printed the day target).
+    expect(explainedBy(run, [{ what: "targetTemp()", before: "21", now: "22" }])).toBeUndefined();
+    expect(explainedBy({ ...run, now: "Target: 21.0 °C (21.1 F is 70 F)" }, [call])).toBeUndefined();
+    expect(explainedBy({ ...run, now: "Target: 21.0 °C (21.1 F is 70 F)" }, [])).toBeUndefined();
+    expect(explainedBy({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 22 C" }, [{ what: "targetTemp()", before: "21", now: "22" }])).toBeDefined();
+    expect(explainedBy({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 22 C" }, [call])).toBeUndefined();
+    const night = ran(1, true, { what: "targetTemp('night') returns 17", code: "const assert = require('assert');\nconst { targetTemp } = require('./src/thermostat');\nassert.strictEqual(targetTemp('night'), 17);\n", files: ["src/thermostat.js"] });
+    const parts = [{ asked: "Make night lower the target by 4 degrees instead of 3", found: "targetTemp('night') gives 17 with the drafts (was 18)", met: true }];
+    const v = guardVerification({ verdict: "done", verified: "night lowers by 4.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js"] }], drafts: DRAFTS, acceptance: [night], behaviour: [call, run] });
+    // The run is neither forced into missing (run 64 spent two fix-up rounds on it) nor left uncovered: the check on the call showed the value the program prints.
+    expect(v.missing).toEqual([]);
+    expect(v.behaviour).toEqual([{ ...call, covered: true }, { ...run, covered: true }]);
+    expect(claimOf(v).level).toBe("verified");
+    // With the call tied by the reader but no check on it, the run is not forced into missing either, and the bar is partly verified for both.
+    const read = guardVerification({ verdict: "done", verified: "night lowers by 4.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js"] }], drafts: DRAFTS, acceptance: [ran(2, true, { what: "the module loads", code: "require('./src/thermostat');", files: ["src/thermostat.js"] })], behaviour: [call, run] });
+    expect(read.missing).toEqual([]);
+    expect(claimOf(read).level).toBe("partly_verified");
+    // Run 58's wrong night target has no call behind it and stays a fact the reader must tie; untied, it is forced into missing.
+    const wrong = guardVerification({ verdict: "done", verified: "", missing: [], parts: [{ asked: "Use formatTemp in src/index.js to print the target", found: "src/index.js prints formatTemp(21)", met: true }] }, { checks: [], tasks: [{ ...done, files: ["src/index.js"] }], drafts: DRAFTS, acceptance: [], behaviour: [{ ...run, now: "Target: 21.0 °C (21.1 F is 70 F)" }] });
+    expect(wrong.missing).toEqual([expect.stringMatching(/^Not tied to the request: `node src\/index.js night` prints/)]);
   });
 
   it("runs 61 to 63, no-new-packages: what a new function gives is covered only by a passing check that asserts the value; a reader that copied it has still read it", () => {
