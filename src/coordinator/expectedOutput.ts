@@ -69,6 +69,9 @@ export function buildExpectationMessages(words: string, runs: ProgramRun[]): Cha
 const CODE_FILE = /(?:[\w.-]+\/)*[\w-]+\.(?:c|m)?[jt]s|(?:[\w.-]+\/)*[\w-]+\.py/g;
 const PRINTS = /\b(print|prints|printed|show|shows|output|outputs|display|displays|log|logs|console\.log|skriv(?:er)? ut|visa(?:r)?)\b/i;
 
+/** Whether a sentence of the user's words says something is printed or shown. */
+export const saysPrints = (sentence: string): boolean => PRINTS.test(sentence);
+
 /**
  * The code files the user's words name in a sentence that says something is printed or shown ("Use it in
  * src/index.js to print the target"). Run 38, new-module-used: the expectation was put on `node src/format.js`, the

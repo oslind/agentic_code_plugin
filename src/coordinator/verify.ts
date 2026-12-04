@@ -8,6 +8,7 @@ import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { draftProblemsOf } from "../changes/moduleStyle";
 import { AcceptanceRun, unmetWhy } from "./acceptance";
 import { BehaviourDiff, diffLine, explainedBy, giveLine, NewResult, unaccountedDiffs } from "./probe";
+import { printingFiles, programFile, saysPrints } from "./expectedOutput";
 import { unaccountedNumbers, Unsourced, unsourcedLine } from "./sourced";
 import { ChatMessage, ModelProvider } from "../providers/types";
 
@@ -838,6 +839,58 @@ export function fixOfFailure(d: BehaviourDiff, words: string[] | undefined, fail
   return failures.some((f) => comparedValues(f).some((v) => v.actual === before && v.expected === now));
 }
 
+const nth = (n: number) => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "th" : n % 10 === 1 ? "st" : n % 10 === 2 ? "nd" : n % 10 === 3 ? "rd" : "th"}`;
+
+const PLACE_WORDS: Record<string, number | "last"> = { first: 1, "1st": 1, första: 1, second: 2, "2nd": 2, andra: 2, third: 3, "3rd": 3, tredje: 3, fourth: 4, "4th": 4, fjärde: 4, fifth: 5, "5th": 5, femte: 5, last: "last", sista: "last" };
+
+/**
+ * The one place the user's words give a printed line ("as a second line", "on the last line", "som sista rad"), in a
+ * sentence that says something is printed. None when the words give no place, or more than one.
+ */
+export function askedPlace(words: string): { n: number | "last"; said: string } | undefined {
+  const found: { n: number | "last"; said: string }[] = [];
+  for (const sentence of words.split(/(?<=[.!?])\s+|\n+/)) {
+    if (!saysPrints(sentence)) continue;
+    for (const m of sentence.matchAll(/\b(?:as|on|in|at|som|på)\s+(?:(?:a|an|the|its|en|den|dess)\s+)?(first|second|third|fourth|fifth|last|1st|2nd|3rd|4th|5th|\d+(?:st|nd|rd|th)|första|andra|tredje|fjärde|femte|sista)\s+(?:line|row|rad(?:en)?)\b/gi)) {
+      const key = m[1]!.toLowerCase();
+      const n = PLACE_WORDS[key] ?? Number(/^\d+/.exec(key)?.[0]);
+      if (n === "last" || (Number.isInteger(n) && n >= 1)) found.push({ n, said: m[0]! });
+    }
+  }
+  if (!found.length || found.some((f) => f.n !== found[0]!.n)) return undefined;
+  return found[0];
+}
+
+/**
+ * Where the user's words put a printed line, against where the program printed it. Runs 58, 62, 63 and 65,
+ * new-module-used-twice: "Print label() as a second line in src/index.js; keep the line it prints now", the drafts
+ * printed the new line first and the old line second, the check written from the request asked only that "Mode:"
+ * appears (a fragment, so it covers nothing), and the reader quoted the output and wrote "as second line" with the
+ * part met. The probe has the output as a whole, so the place of the one added line is a fact of the run, and a
+ * line in another place than the words give is not as asked, whatever was read. Only when the words give one place
+ * in a sentence about printing, the program runs the file the words name (when they name one), and exactly one line
+ * was added; anything less certain is left to the reader.
+ */
+export function misplacedLine(d: BehaviourDiff, words: string[] | undefined): string | undefined {
+  const program = /^`(.+)` prints$/.exec(d.what)?.[1];
+  if (!program || !words?.length || d.now.startsWith("threw: ") || d.before.startsWith("threw: ")) return undefined;
+  const said = words.join("\n");
+  const place = askedPlace(said);
+  if (!place) return undefined;
+  const named = printingFiles(said);
+  const file = programFile(program);
+  if (named.length && (!file || !named.some((n) => file === n || file.endsWith(`/${n}`) || n.endsWith(`/${file}`)))) return undefined;
+  const before = d.before.split("\n");
+  const now = d.now.split("\n");
+  const added = now.map((line, i) => ({ line, i })).filter((x) => !before.includes(x.line));
+  if (added.length !== 1) return undefined;
+  const at = added[0]!.i + 1;
+  const want = place.n === "last" ? now.length : place.n;
+  if (at === want) return undefined;
+  const asked = place.n === "last" ? "as the last line" : `as the ${nth(place.n)} line`;
+  return `Not as asked: \`${program}\` prints ${JSON.stringify(added[0]!.line.trim().slice(0, 80))} as its ${nth(at)} line of ${now.length}, and your words put it ${asked} ("${place.said}"). Move that line there; keep every line the program printed before, in its place.`;
+}
+
 function guardByRules(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
   ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; before?: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[]; failedOutputs?: string[] },
@@ -919,9 +972,13 @@ function guardByRules(
   const madeUp = unaccountedNumbers(ctx.unsourced ?? [], parts, missing)
     .map((u) => ({ ...u, numbers: u.numbers.filter((n) => !given.has(n) && !given.has(String(Number(n)))) }))
     .filter((u) => u.numbers.length > 0);
+  // Where the words put a printed line, against where the program printed it (misplacedLine): a fact of the run,
+  // whatever the reader tied the output to.
+  const misplaced = (ctx.behaviour ?? []).flatMap((x) => { const m = misplacedLine(x, ctx.userMessages); return m ? [m] : []; });
   const forced: string[] = [
     ...unmetChecks.map((a) => `Make check ${a.id} pass (${one(a.what, 160)}): \`${a.command.slice(0, 100)}\`${a.files.length ? `, which is about ${a.files.slice(0, 3).join(", ")},` : ""} still fails on all drafts together: ${unmetWhy(a)}. The check was written from the user's request; change the code, not the check.`),
     ...draftProblemsOf(ctx.drafts ?? ""),
+    ...misplaced,
     ...(d.verdict === "done" ? unmetKept : []),
     ...failed.map((c) =>
       c.newFailures?.length
@@ -970,7 +1027,7 @@ function guardByRules(
     return { verified: false, evidence, summary, missing: [], thought: d.thought, manualReview: true, adjusted: "It said done, but no file was changed and it showed nothing that already meets the request, so the work is not verified." };
   }
   if (forced.length) {
-    const adjusted = d.verdict === "done" ? `It said done, but ${ctx.noDrafts && unmetKept.length && !failed.length ? "no file was changed and nothing in the project shows the request already met" : unmetChecks.length ? "a check written from your request still fails on the drafts" : unasked.length ? "the code does something differently with the drafts that nothing ties to your request" : madeUp.length ? "the drafts add a number that is in neither your request nor the project" : d.verdict === "done" && unmetKept.length && !failed.length ? "it marked a part of your request as not met" : failed.length ? "a check failed" : caused.length ? (caused.every((c) => c.asBefore) ? "a command still fails the way it did before the request" : "a command fails because of the drafts") : unfinished.length ? "a task did not finish" : rejected.length ? "a task's review did not accept its drafts" : "a draft cannot load"}, so it is not.` : undefined;
+    const adjusted = d.verdict === "done" ? `It said done, but ${ctx.noDrafts && unmetKept.length && !failed.length ? "no file was changed and nothing in the project shows the request already met" : unmetChecks.length ? "a check written from your request still fails on the drafts" : misplaced.length ? "the program prints the new line in another place than your words put it" : unasked.length ? "the code does something differently with the drafts that nothing ties to your request" : madeUp.length ? "the drafts add a number that is in neither your request nor the project" : d.verdict === "done" && unmetKept.length && !failed.length ? "it marked a part of your request as not met" : failed.length ? "a check failed" : caused.length ? (caused.every((c) => c.asBefore) ? "a command still fails the way it did before the request" : "a command fails because of the drafts") : unfinished.length ? "a task did not finish" : rejected.length ? "a task's review did not accept its drafts" : "a draft cannot load"}, so it is not.` : undefined;
     // Nothing else is forced (no review that did not accept, no unfinished task, no failed check or command, no
     // part marked unmet), and a review read and accepted the result of every task that drafted a file: only checks
     // whose fix rounds are spent stand against "done". Without a review nobody has read the drafts, and the

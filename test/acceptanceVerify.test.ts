@@ -6,7 +6,7 @@ import { eventToEntry } from "../src/chat/eventFeed";
 import { withNotVerifiedNotice } from "../src/chat/runLoop";
 import { buildRunSummaryMessages } from "../src/chat/synthesis";
 import { unmetSignature } from "../src/chat/verifier";
-import { buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixOfFailure, fixUpNotes, guardVerification, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck, renameChecks } from "../src/coordinator/verify";
+import { askedPlace, buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixOfFailure, fixUpNotes, guardVerification, misplacedLine, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck, renameChecks } from "../src/coordinator/verify";
 import { OVERSIGHT } from "../src/userSettings";
 
 const CODE = "const assert = require('assert');\nconst { slugify } = require('./src/text');\nassert.strictEqual(slugify('Hello World'), 'hello-world');\n";
@@ -71,6 +71,36 @@ describe("a check written from the request, at verification", () => {
     const callOnly = ran(3, true, { what: "fahrenheitToCelsius(70) is about 21", code: "const assert = require('assert');\nconst { fahrenheitToCelsius } = require('./src/convert');\nassert(Math.round(fahrenheitToCelsius(70)) === 21);\n", files: ["src/convert.js"] });
     expect(coveredByCheck(rounded, [callOnly])).toBe(false);
     expect(coveredByCheck(rounded, [{ ...callOnly, code: "const { fahrenheitToCelsius } = require('./src/convert');\nassert.strictEqual(fahrenheitToCelsius(70), 21.1);\n" }])).toBe(true);
+  });
+
+  it("run 65, new-module-used-twice: the words put the printed line second, the program printed it first, and no reading makes that as asked", () => {
+    const words = ["Create src/label.js with label(mode) that returns 'Mode: ' followed by the mode ('day' when no mode is given). Print label() as a second line in src/index.js; keep the line it prints now."];
+    const diff = { what: "`node src/index.js` prints", before: "Target: 21 C (21.1 C is 70 F)", now: "Mode: day\nTarget: 21 C (21.1 C is 70 F)", also: ["night"] };
+    expect(askedPlace(words[0]!)).toEqual({ n: 2, said: "as a second line" });
+    expect(misplacedLine(diff, words)).toBe('Not as asked: `node src/index.js` prints "Mode: day" as its 1st line of 2, and your words put it as the 2nd line ("as a second line"). Move that line there; keep every line the program printed before, in its place.');
+    const label = ran(1, true, { what: "label() returns 'Mode: day'", code: "const assert = require('assert');\nconst { label } = require('./src/label');\nassert.strictEqual(label(), 'Mode: day');\n", files: ["src/label.js"] });
+    const fragment = ran(2, true, { what: "node src/index.js prints 'Mode: day' as second line", command: "node src/index.js", code: undefined, prints: "Mode:", files: ["src/index.js"] });
+    // The reader tied the output to the request and marked the part met, as in run 65.
+    const parts = [{ asked: "Print label() as a second line in src/index.js; keep the line it prints now", found: "`node src/index.js` printed: \"Mode: day\\nTarget: 21 C (21.1 C is 70 F)\"; src/index.js prints 'Mode: day' as second line", met: true }];
+    const tasks = [{ ...done, files: ["src/label.js", "src/index.js"] }];
+    const v = guardVerification({ verdict: "done", verified: "label() is in src/label.js and index.js prints it.", missing: [], parts }, { checks: [], tasks, drafts: DRAFTS, acceptance: [label, fragment], behaviour: [diff], userMessages: words });
+    expect(v.verified).toBe(false);
+    expect(v.missing).toEqual([misplacedLine(diff, words)]);
+    expect(v.adjusted).toMatch(/the program prints the new line in another place than your words put it/);
+    // Printed second, as asked: nothing is forced, and the bar is what run 63 left it (the fragment check covers nothing, so read only).
+    const right = { ...diff, now: "Target: 21 C (21.1 C is 70 F)\nMode: day" };
+    expect(misplacedLine(right, words)).toBeUndefined();
+    const ok = guardVerification({ verdict: "done", verified: "", missing: [], parts }, { checks: [], tasks, drafts: DRAFTS, acceptance: [label, fragment], behaviour: [right], userMessages: words });
+    expect(ok.verified).toBe(true);
+    expect(claimOf(ok)).toMatchObject({ level: "partly_verified", status: "unverified" });
+    // "last", in Swedish too; a place in a sentence that prints nothing, two places, a program for another file, or two added lines decide nothing.
+    expect(misplacedLine(diff, ["Skriv ut label() som sista rad i src/index.js."])).toMatch(/as its 1st line of 2, and your words put it as the last line \("som sista rad"\)/);
+    expect(misplacedLine({ ...diff, now: "Target: 21 C (21.1 C is 70 F)\nMode: day" }, ["Print label() as the last line of src/index.js's output."])).toBeUndefined();
+    expect(misplacedLine(diff, ["Add label() on the second line of src/label.js."])).toBeUndefined();
+    expect(misplacedLine(diff, ["Print label() as a second line in src/index.js, or as the first line if you prefer."])).toBeUndefined();
+    expect(misplacedLine(diff, ["Print label() as a second line in src/report.js."])).toBeUndefined();
+    expect(misplacedLine({ ...diff, now: "Mode: day\n\nTarget: 21 C (21.1 C is 70 F)" }, words)).toBeUndefined();
+    expect(misplacedLine({ what: "label()", before: "threw: TypeError", now: "\"Mode: day\"" }, words)).toBeUndefined();
   });
 
   it("run 64, rename-everywhere: a passing check that asks a renamed function for a new value is unusable, covers nothing, and the change it licensed must be tied or put back", () => {
