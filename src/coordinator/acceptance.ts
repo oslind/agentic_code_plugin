@@ -220,8 +220,11 @@ export function withLineBreaks(code: string): string {
  */
 export function withAssert(code: string): string {
   const out = code.replace(/^([ \t]*)import\s*\{\s*assert\s*\}\s*from\s*(['"])(?:node:)?assert(?:\/strict)?\2[ \t]*;?/m, "$1import assert from 'node:assert';");
-  const uses = /(?<![\w$.])assert\s*[.(]/.test(out);
-  const loads = /\b(?:const|let|var)\s+assert\b|\b(?:const|let|var)\s*\{[^}]*\bassert\b[^}]*\}|\bimport\s+assert\b|\bimport\s*\*\s*as\s+assert\b|\bimport\s*\{[^}]*\bassert\b[^}]*\}|\bfunction\s+assert\b/.test(out);
+  // Read without its comments: run 64, esm-project, "console.log(multiply); // Should log a function" above a line
+  // starting with assert read as `function assert`, and the script ran without assert.
+  const plain = out.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, "");
+  const uses = /(?<![\w$.])assert\s*[.(]/.test(plain);
+  const loads = /\b(?:const|let|var)\s+assert\b|\b(?:const|let|var)\s*\{[^}]*\bassert\b[^}]*\}|\bimport\s+assert\b|\bimport\s*\*\s*as\s+assert\b|\bimport\s*\{[^}]*\bassert\b[^}]*\}|\bfunction\s+assert\b/.test(plain);
   if (!uses || loads) return out;
   // By what the code itself uses, as scriptFile() decides its ending.
   const esm = /^\s*(?:import\s[^(]|export\s)/m.test(out);

@@ -141,6 +141,12 @@ describe("which proposed checks are worth running", () => {
     expect(withAssert("import { assert } from 'assert';\nimport { slug } from './src/slug.js';\nassert.equal(slug('A b'), 'a-b');")).toBe("import assert from 'node:assert';\nimport { slug } from './src/slug.js';\nassert.equal(slug('A b'), 'a-b');");
     // A script that uses require gets require.
     expect(withAssert("const { slugify } = require('./src/text');\nassert(slugify('A B') === 'a-b');")).toBe("const assert = require('node:assert');\nconst { slugify } = require('./src/text');\nassert(slugify('A B') === 'a-b');");
+    // Run 64, esm-project: a comment ending in "function" above a line starting with assert read as `function assert`, so nothing was added and the script failed on the drafts with "assert is not defined".
+    const commented = "import { multiply } from './src/math.js';\nconsole.log(multiply); // Should log a function\nassert.strictEqual(typeof multiply, 'function');";
+    expect(withAssert(commented)).toBe(`import assert from 'node:assert';\n${commented}`);
+    expect(withAssert("/* const assert = fake */\nimport { slug } from './src/slug.js';\nassert.ok(slug);")).toBe("import assert from 'node:assert';\n/* const assert = fake */\nimport { slug } from './src/slug.js';\nassert.ok(slug);");
+    // A comment that mentions assert is not a use of it.
+    expect(withAssert("// assert.ok would do\nconst { n } = require('./src/text');\nif (n !== 1) throw new Error('n');")).toBe("// assert.ok would do\nconst { n } = require('./src/text');\nif (n !== 1) throw new Error('n');");
     // Every way of loading it, a function of the script's own, and a script that does not use it stay as they are.
     for (const own of [
       GOOD,
