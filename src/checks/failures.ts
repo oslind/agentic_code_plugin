@@ -105,6 +105,22 @@ export function asksToFixFailures(words: string | undefined): boolean {
     );
 }
 
+/**
+ * The values a failed comparison names, as the code gave them (`actual`) and as the test wants them (`expected`):
+ * node's assert ("30 !== 20", "30 == 20"), unittest and pytest ("30 != 20", "assert 30 == 20"), jest ("Expected: 20"
+ * then "Received: 30") and chai ("expected 30 to equal 20"). Quotes around a string are taken off, so `'a' !== "b"`
+ * gives a and b. Nothing for a crash or a message that compares nothing.
+ */
+export function comparedValues(output: string): { actual: string; expected: string }[] {
+  const plain = toPlainText(output);
+  const bare = (t: string) => t.trim().replace(/[,;:]+$/, "").replace(/^(['"`])(.*)\1$/s, "$2");
+  const out: { actual: string; expected: string }[] = [];
+  for (const m of plain.matchAll(/(?<![\w.])('[^'\n]*'|"[^"\n]*"|\S+) (?:!==|!=|===|==) ('[^'\n]*'|"[^"\n]*"|\S+)/g)) out.push({ actual: bare(m[1]!), expected: bare(m[2]!) });
+  for (const m of plain.matchAll(/\bExpected:?\s+(.+?)\s+(?:Received|Actual|Got):?\s+(.+)/gi)) out.push({ actual: bare(m[2]!), expected: bare(m[1]!) });
+  for (const m of plain.matchAll(/\bexpected (?!values\b)(.+?) to (?:deeply |strictly )?(?:equal|eq|eql|be) (.+)/gi)) out.push({ actual: bare(m[1]!), expected: bare(m[2]!) });
+  return out.filter((v) => v.actual.length > 0 && v.expected.length > 0 && v.actual !== v.expected);
+}
+
 /** A check output that fails on a comparison of values and has no crash in it: the kind a test that pins an old value gives. */
 export function pinsOldValue(output: string): boolean {
   const plain = toPlainText(output);

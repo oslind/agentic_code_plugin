@@ -1,4 +1,4 @@
-import { asksToFixFailures, failureLines, withAssertNotes } from "../checks/failures";
+import { asksToFixFailures, comparedValues, failureLines, withAssertNotes } from "../checks/failures";
 import { z } from "zod";
 import { CheckResult, checkStatus } from "../checks/runner";
 import { toPlainText } from "../checks/terminalText";
@@ -119,6 +119,12 @@ export interface VerifyContext {
   preexistingFailures?: { line: string; output: string }[];
   /** Failed commands that could not be compared with the project without the drafts (not approved, or nothing to compare). */
   uncomparedFailures?: { line: string; output: string }[];
+  /**
+   * The end of the output of every command that failed during the run, as the chat shows it: a sub-agent's test run
+   * before or after its edits, a check of an earlier round. Untrusted. With the failures the other fields hold, these
+   * are where a fix request's failure is seen (fixOfFailure).
+   */
+  failedOutputs?: string[];
   /**
    * Commands that ran without failing on all drafts together and printed something else than on the project
    * without the drafts (`before` is undefined when there was nothing to compare with). Their output is untrusted.
@@ -717,7 +723,7 @@ export function confirmedBy(sources: string[]): (found: string) => boolean {
 
 export function guardVerification(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; before?: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[]; failedOutputs?: string[] },
 ): Omit<Verification, "thinking"> {
   // What a new function gives, and what the code does differently, count as covered only when a passing check shows
   // the value or the output itself (coveredByCheck). A reader that copied the value has still read it: run 61,
@@ -790,9 +796,36 @@ function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftO
   };
 }
 
+/**
+ * A change that turns a failure's actual value into the value the failing test expected, when fixing failures is what
+ * the user asked (asksToFixFailures, or a fix that names the function): the asked fix, seen in the code. The failure
+ * is the user's words for the value. Run 64, fix-and-add-test: "Fix average() in src/stats.js, and add a test…", the
+ * project's test wanted 20 and got 30 before the run, the drafts give 20, and three verifications quoted the fix as
+ * code ("+ return sum / readings.length") with no value, so "average([18, 20, 22]): without the drafts 30, with the
+ * drafts 20" was tied to nothing and two fix-up rounds had nothing to change on right work.
+ * Only a failure whose actual value is what the code gave without the drafts counts: a failure the drafts caused
+ * names the values the other way round (the code gives the new value, the test still wants the old one), and a test
+ * that merely fails the same way as before names neither. The failures looked at are the ones the run saw: a check
+ * written from the request on the project before the run, the project's checks that failed before, and every
+ * command that failed during the run. Not a request that does not ask for a fix: there an old failure is not the
+ * work (old-failure-not-asked), and a change that happens to fix it stays untied.
+ */
+export function fixOfFailure(d: BehaviourDiff, words: string[] | undefined, failures: string[]): boolean {
+  if (!words?.length || d.now.startsWith("threw: ") || d.before.startsWith("threw: ")) return false;
+  const said = words.join("\n");
+  const name = /^([A-Za-z_$][\w$]*)\(/.exec(d.what)?.[1];
+  const named = name !== undefined && new RegExp(`\\b(?:fix|fixes|repair|debug|correct|fixa|laga|rätta|åtgärda)\\b[^.!?\\n]*(?<![\\w$])${name.replace(/[$]/g, "\\$")}(?![\\w$])`, "i").test(said);
+  if (!asksToFixFailures(said) && !named) return false;
+  const bare = (t: string) => t.trim().replace(/^(['"`])(.*)\1$/s, "$2");
+  const before = bare(d.before);
+  const now = bare(d.now);
+  if (!before || !now || before === now) return false;
+  return failures.some((f) => comparedValues(f).some((v) => v.actual === before && v.expected === now));
+}
+
 function guardByRules(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; before?: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[]; failedOutputs?: string[] },
 ): Omit<Verification, "thinking"> {
   // A check written from the request that still fails on the drafts: missing work whatever anyone read. One that
   // failed inside its own code (unusable) is nobody's missing work: that part is checked by reading only.
@@ -852,7 +885,9 @@ function guardByRules(
   // it needs no reading. The rest the verifier must tie to the request, or it stands as unasked.
   // A program's output change that a tied or covered call's change for the same input explains is that change seen
   // again, not a second fact (run 64: `node src/index.js night` printed 17 once targetTemp('night') gave 17).
-  const unaccounted = unaccountedDiffs((ctx.behaviour ?? []).filter((x) => !coveredByCheck(x, ctx.acceptance)), parts, missing);
+  // A change that is the fix the user asked for, by the failure it fixes (fixOfFailure), is accounted for too.
+  const seenFailures = [...(ctx.acceptance ?? []).map((a) => a.before), ...ctx.checks.flatMap((c) => (c.failedBefore === "before" ? [c.output] : c.oldFailures ?? [])), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.failedCommands ?? []).flatMap((c) => [c.before ?? "", c.asBefore ? c.output : ""]), ...(ctx.failedOutputs ?? [])].filter((f) => f.length > 0);
+  const unaccounted = unaccountedDiffs((ctx.behaviour ?? []).filter((x) => !coveredByCheck(x, ctx.acceptance)), parts, missing).filter((x) => !fixOfFailure(x, ctx.userMessages, seenFailures));
   const accounted = (ctx.behaviour ?? []).filter((x) => !unaccounted.includes(x));
   const unasked = unaccounted.filter((x) => !explainedBy(x, accounted));
   const madeUp = unaccountedNumbers(ctx.unsourced ?? [], parts, missing);

@@ -418,6 +418,9 @@ export class Verifier {
       // run anywhere else they would fail on a missing file. The same holds for any other command a sub-agent ran
       // on a check's script (run 54, project-skill-untrusted: `node .agentic-check-1.cjs && node .agentic,2.cjs`,
       // a slip of the keyboard, failed on the missing script in both copies and was counted against the drafts).
+      // Every command that failed during the run, as the chat shows it: where a fix request's failure is seen
+      // (fixOfFailure). A sub-agent's `node test.js` before its edits names the value the failing test wants.
+      failedOutputs: runScope(c.entries, runId).filter((e) => e.kind === "command" && e.command && e.tone === "warning").map((e) => e.command!.output.slice(-1500)),
       ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)).filter((f) => !runsCheckScript(f.line) && !(run.acceptance ?? []).some((a) => sameLine(a.command, f.line))), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
       ...(acceptance.length ? { acceptance } : {}),
       ...probed,

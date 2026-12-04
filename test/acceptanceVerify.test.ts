@@ -6,7 +6,7 @@ import { eventToEntry } from "../src/chat/eventFeed";
 import { withNotVerifiedNotice } from "../src/chat/runLoop";
 import { buildRunSummaryMessages } from "../src/chat/synthesis";
 import { unmetSignature } from "../src/chat/verifier";
-import { buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixUpNotes, guardVerification, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck, renameChecks } from "../src/coordinator/verify";
+import { buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixOfFailure, fixUpNotes, guardVerification, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck, renameChecks } from "../src/coordinator/verify";
 import { OVERSIGHT } from "../src/userSettings";
 
 const CODE = "const assert = require('assert');\nconst { slugify } = require('./src/text');\nassert.strictEqual(slugify('Hello World'), 'hello-world');\n";
@@ -117,6 +117,41 @@ describe("a check written from the request, at verification", () => {
     // Run 58's wrong night target has no call behind it and stays a fact the reader must tie; untied, it is forced into missing.
     const wrong = guardVerification({ verdict: "done", verified: "", missing: [], parts: [{ asked: "Use formatTemp in src/index.js to print the target", found: "src/index.js prints formatTemp(21)", met: true }] }, { checks: [], tasks: [{ ...done, files: ["src/index.js"] }], drafts: DRAFTS, acceptance: [], behaviour: [{ ...run, now: "Target: 21.0 °C (21.1 F is 70 F)" }] });
     expect(wrong.missing).toEqual([expect.stringMatching(/^Not tied to the request: `node src\/index.js night` prints/)]);
+  });
+
+  it("run 64, fix-and-add-test: a change that turns an old failure's actual value into its expected value is the asked fix, when fixing is the request", () => {
+    const fix = { what: "average([18, 20, 22])", before: "30", now: "20" };
+    const failure = "FAIL average of three: Expected values to be strictly equal:\n\n30 !== 20\n\n4 passed, 1 failed";
+    const asked = ["Fix average() in src/stats.js, and add a test to test.js that average([]) returns 0."];
+    expect(fixOfFailure(fix, asked, [failure])).toBe(true);
+    // "Fix average()" names the function: enough without a word like "test" in the sentence.
+    expect(fixOfFailure(fix, ["Fix average() in src/stats.js."], [failure])).toBe(true);
+    expect(fixOfFailure(fix, ["Fixa average() i src/stats.js."], [failure])).toBe(true);
+    // Not when the request asks for something else and an old failure happens to be fixed with it (old-failure-not-asked).
+    expect(fixOfFailure(fix, ["Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used."], [failure])).toBe(false);
+    // Not a failure the drafts caused: the code gives the new value and the test still wants the old one.
+    expect(fixOfFailure({ what: "targetTemp()", before: "21", now: "25" }, ["Fix the failing tests."], ["FAIL default target is 21: Expected values to be strictly equal:\n\n25 !== 21"])).toBe(false);
+    // Not a failure that names other values, a crash, or nothing seen.
+    expect(fixOfFailure(fix, asked, ["FAIL average of three: Expected values to be strictly equal:\n\n30 !== 21"])).toBe(false);
+    expect(fixOfFailure(fix, asked, ["TypeError: average is not a function"])).toBe(false);
+    expect(fixOfFailure(fix, asked, [])).toBe(false);
+    expect(fixOfFailure({ ...fix, now: "threw: TypeError" }, asked, [failure])).toBe(false);
+    // The three verifications of run 64 quoted the fix as code, with no value, and the diff was forced into missing; with the
+    // failure seen in a sub-agent's test run (failedOutputs), the check written from the request (before), or the project's
+    // check that failed before, it is the asked fix and nothing is left.
+    const parts = [{ asked: "Fix average() in src/stats.js", found: "src/stats.js divides the sum by readings.length", met: true }, { asked: "add a test to test.js that average([]) returns 0", found: "test.js has 'empty array returns 0': average([]) is 0", met: true }];
+    const empty = ran(1, true, { what: "average([]) returns 0", code: "const assert = require('assert');\nconst { average } = require('./src/stats');\nassert.strictEqual(average([]), 0);\n", files: ["src/stats.js"], before: "AssertionError: NaN !== 0" });
+    const base = { checks: [], tasks: [{ ...done, files: ["src/stats.js", "test.js"] }], drafts: DRAFTS, userMessages: asked, acceptance: [empty], behaviour: [fix] };
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, base).missing).toEqual([expect.stringMatching(/^Not tied to the request: average\(\[18, 20, 22\]\): without the drafts 30, with the drafts 20/)]);
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, failedOutputs: [failure] }).missing).toEqual([]);
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, acceptance: [empty, ran(2, true, { what: "node test.js passes", command: "node test.js", code: undefined, files: ["test.js"], before: failure })] }).missing).toEqual([]);
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, checks: [{ name: "tests", passed: true, output: "6 passed, 0 failed", durationMs: 1, oldFailures: [failure] } as CheckResult] }).missing).toEqual([]);
+    // Accounted for is not covered: without a check that asserts the value, the bar stays off green for it.
+    const v = guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, failedOutputs: [failure] });
+    expect(v.behaviour).toEqual([{ ...fix, covered: false }]);
+    expect(claimOf(v).level).toBe("partly_verified");
+    // With the request not a fix, the same change stays untied, whatever failed before.
+    expect(guardVerification({ verdict: "done", verified: "", missing: [], parts: [{ asked: "Rename toCelsius to fahrenheitToCelsius", found: "src/convert.js exports fahrenheitToCelsius", met: true }] }, { ...base, userMessages: ["Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used."], failedOutputs: [failure] }).missing).toEqual([expect.stringMatching(/^Not tied to the request: average/)]);
   });
 
   it("runs 61 to 63, no-new-packages: what a new function gives is covered only by a passing check that asserts the value; a reader that copied it has still read it", () => {

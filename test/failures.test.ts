@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { failedBefore, failureLines, splitFailures, withAssertNotes, withoutFolder } from "../src/checks/failures";
+import { comparedValues, failedBefore, failureLines, splitFailures, withAssertNotes, withoutFolder } from "../src/checks/failures";
 
 const before = "PASS night is 3 lower\nFAIL average of three (2 ms)\n  30 !== 20\n4 passed, 1 failed\n";
 
@@ -53,5 +53,24 @@ describe("the folder a command ran in is taken out of what it printed (run 54)",
     expect(withoutFolder("ENOENT: scandir '/tmp/s/rerun-1'; open '/tmp/s/rerun-12/x' and '/tmp/s/rerun-1-old/x'", "/tmp/s/rerun-1")).toBe("ENOENT: scandir '.'; open '/tmp/s/rerun-12/x' and '/tmp/s/rerun-1-old/x'");
     expect(withoutFolder("FAIL a (b+c) /p[1]/x.js", "/p[1]", undefined)).toBe("FAIL a (b+c) x.js");
     expect(withoutFolder("nothing here", undefined, "/")).toBe("nothing here");
+  });
+});
+
+describe("comparedValues (run 64, fix-and-add-test)", () => {
+  it("reads what the code gave and what the test wanted from node's assert, unittest, jest and chai", () => {
+    expect(comparedValues("FAIL average of three: Expected values to be strictly equal:\n\n30 !== 20\n\n4 passed, 1 failed")).toEqual([{ actual: "30", expected: "20" }]);
+    expect(comparedValues("AssertionError: 'Mode: day' !== \"Mode: night\"")).toEqual([{ actual: "Mode: day", expected: "Mode: night" }]);
+    expect(comparedValues("AssertionError: 30 != 20")).toEqual([{ actual: "30", expected: "20" }]);
+    expect(comparedValues("assert 30 == 20")).toEqual([{ actual: "30", expected: "20" }]);
+    expect(comparedValues("expect(received).toBe(expected)\n\nExpected: 20\nReceived: 30")).toEqual([{ actual: "30", expected: "20" }]);
+    expect(comparedValues("AssertionError: expected 30 to equal 20")).toEqual([{ actual: "30", expected: "20" }]);
+    expect(comparedValues("AssertionError: expected 'a' to deeply equal 'b'")).toEqual([{ actual: "a", expected: "b" }]);
+  });
+
+  it("names nothing for a crash, an unequal-only message, or two equal values", () => {
+    expect(comparedValues("TypeError: toCelsius is not a function\n    at Object.<anonymous> (test.js:3:5)")).toEqual([]);
+    expect(comparedValues("Expected values to be strictly unequal:\n\n20")).toEqual([]);
+    expect(comparedValues("20 !== 20")).toEqual([]);
+    expect(comparedValues("ok   default target is 21\n5 passed, 0 failed")).toEqual([]);
   });
 });
