@@ -8,6 +8,7 @@ import { buildRunSummaryMessages } from "../src/chat/synthesis";
 import { unmetSignature } from "../src/chat/verifier";
 import { askedPlace, buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixOfFailure, fixUpNotes, guardVerification, misplacedLine, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck, renameChecks } from "../src/coordinator/verify";
 import { OVERSIGHT } from "../src/userSettings";
+import { offTargetTasks } from "../src/coordinator/plan";
 
 const CODE = "const assert = require('assert');\nconst { slugify } = require('./src/text');\nassert.strictEqual(slugify('Hello World'), 'hello-world');\n";
 const ran = (id: number, passed: boolean, extra: Partial<AcceptanceRun> = {}): AcceptanceRun => ({
@@ -119,8 +120,12 @@ describe("a check written from the request, at verification", () => {
     expect(coveredByCheck(rounded, marked)).toBe(false);
     const parts = [{ asked: "Rename the function toCelsius to fahrenheitToCelsius everywhere in the project", found: "src/convert.js renamed toCelsius to fahrenheitToCelsius, src/index.js and test.js updated", met: true }];
     const v = guardVerification({ verdict: "done", verified: "renamed everywhere; checks 1 and 2 pass.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/convert.js", "src/index.js", "test.js"] }], drafts: DRAFTS, acceptance: marked, behaviour: [rounded], leftOut: [{ what: wrong.what, why: marked[1]!.unusable! }] });
-    expect(v.missing).toEqual([expect.stringMatching(/^Not tied to the request: fahrenheitToCelsius\(70\) \(was toCelsius\(70\)\): without the drafts 21.11111111111111, with the drafts 21.1/)]);
+    expect(v.missing).toEqual([expect.stringMatching(/^Not tied to the request: fahrenheitToCelsius\(70\) \(was toCelsius\(70\)\): without the drafts 21.11111111111111, with the drafts 21.1\. Nothing in the user's words/)]);
     expect(checkEvidence([], marked)).toMatch(/check 2 could not be used \(it asks fahrenheitToCelsius\(70\) for 21.1/);
+    // Run 65, rename-with-old-failure: the item names the function's file, so a fix-up task on that file is not left out as off target.
+    const inFile = guardVerification({ verdict: "done", verified: "", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/convert.js", "src/index.js", "test.js"] }], drafts: DRAFTS, acceptance: marked, behaviour: [{ ...rounded, file: "src/convert.js" }] });
+    expect(inFile.missing).toEqual([expect.stringMatching(/with the drafts 21.1\. The function is in src\/convert.js\. Nothing in the user's words/)]);
+    expect(offTargetTasks([{ id: "a", title: "Remove the rounding", instructions: "", fileScope: ["src/convert.js"], dependsOn: [] }, { id: "b", title: "Fix the average test", instructions: "", fileScope: ["src/stats.js"], dependsOn: [] }], inFile.missing).map((t) => t.id)).toEqual(["b"]);
   });
 
   it("run 64, question-then-answer: a program's output change that the asked call's change explains is not a second fact, and a check on the call covers it", () => {

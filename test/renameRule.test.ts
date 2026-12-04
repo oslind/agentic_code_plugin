@@ -42,6 +42,15 @@ describe("renameDoneInScope (run 14, rename-everywhere)", () => {
     const left = new Map([["src/convert.js", { before: "toCelsius(1);\n", after: "fahrenheitToCelsius(1);\ntoCelsius(2);\n" }]]);
     expect(renameDoneInScope(task, "Rename the remaining call.", left)).toBe(false);
   });
+  it("run 65, rename-with-old-failure: keeps a send-back when the drafts changed more than the name", () => {
+    const rounded = new Map([["src/convert.js", { before: "function toCelsius(f) {\n  return ((f - 32) * 5) / 9;\n}\nmodule.exports = { toCelsius };\n", after: "function fahrenheitToCelsius(f) {\n  return Math.round(((f - 32) * 5) / 9 * 10) / 10;\n}\nmodule.exports = { fahrenheitToCelsius };\n" }]]);
+    const feedback = "The task only asked to rename the function, not to change the calculation logic. Remove the rounding adjustment from fahrenheitToCelsius.";
+    expect(renameDoneInScope(task, feedback, rounded)).toBe(false);
+    const pure = new Map([["src/convert.js", { before: rounded.get("src/convert.js")!.before, after: "function fahrenheitToCelsius(f) {\n  return ((f - 32) * 5) / 9;\n}\nmodule.exports = { fahrenheitToCelsius };\n" }]]);
+    expect(renameDoneInScope(task, feedback, pure)).toBe(true);
+    // White space at a line's end or the file's end is not a change.
+    expect(renameDoneInScope(task, feedback, new Map([["src/convert.js", { before: "function toCelsius(f) {}\n", after: "function fahrenheitToCelsius(f) {}  \n\n" }]]))).toBe(true);
+  });
   it("never counts unreadable files or files that never had the name", () => {
     expect(renameDoneInScope(task, "rename it", new Map([["src/convert.js", undefined]]))).toBe(false);
     expect(renameDoneInScope(task, "rename it", new Map([["src/convert.js", { before: "x\n", after: "x\n" }]]))).toBe(false);

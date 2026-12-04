@@ -46,6 +46,8 @@ export interface BehaviourDiff {
   now: string;
   /** Arguments the same program was run with that showed the same change (the same lines gone and added): one fact. */
   also?: string[];
+  /** For a call, the module the function is in: the file a fix-up for this change is about. */
+  file?: string;
 }
 
 const CODE_PATH = /\.(c|m)?js$/i;
@@ -366,12 +368,12 @@ export function behaviourDiffs(calls: ProbeCall[], before: ProbeResult[], now: P
     if (paired.has(c.id)) continue;
     const was = shown(b.get(c.id));
     const is = shown(n.get(c.id));
-    if (differs(was, is)) out.push({ what: callLabel(c), before: was, now: is! });
+    if (differs(was, is)) out.push({ what: callLabel(c), before: was, now: is!, file: c.file });
   }
   for (const p of renamed) {
     const was = shown(b.get(p.from.id));
     const is = shown(n.get(p.to.id));
-    if (differs(was, is)) out.push({ what: `${callLabel(p.to)} (was ${callLabel(p.from)})`, before: was, now: is! });
+    if (differs(was, is)) out.push({ what: `${callLabel(p.to)} (was ${callLabel(p.from)})`, before: was, now: is!, file: p.to.file });
   }
   return out;
 }

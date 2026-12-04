@@ -989,7 +989,10 @@ function guardByRules(
     ...unfinished.map((t) => `Finish "${t.title}", which did not complete${t.unfinished ? `: ${t.unfinished.replace(/\s+/g, " ").slice(0, 200)}` : "."}`),
     // Last, as the newest facts: what the probe found and nobody tied to the request. The fix-up is told to check
     // before it changes anything, since a model's reading that left a line out is the only word against the change.
-    ...unasked.slice(0, 3).map((x) => `Not tied to the request: ${diffLine(x, 120)}. Nothing in the user's words was found to ask for this. If the request does ask for it, keep it and say which words do; otherwise put back what the code did without the drafts, keeping every change the request does ask for.`),
+    // The item names the function's file: run 65, rename-with-old-failure, the rounding in fahrenheitToCelsius was
+    // caught, the fix-up plan's one task was for the old average failure, and a task for a file the missing work does
+    // not name is left out (offTargetTasks), so nothing was put back.
+    ...unasked.slice(0, 3).map((x) => `Not tied to the request: ${diffLine(x, 120)}.${x.file ? ` The function is in ${x.file}.` : ""} Nothing in the user's words was found to ask for this. If the request does ask for it, keep it and say which words do; otherwise put back what the code did without the drafts, keeping every change the request does ask for.`),
     ...madeUp.slice(0, 2).map((u) => `Not from the request or the project: ${u.path} adds ${u.numbers.length === 1 ? "the number" : "the numbers"} ${u.numbers.join(", ")} (${u.lines.slice(0, 2).join(" | ").slice(0, 160)}). A value must come from the project's files or the user's words: read the files the value is about and use what they hold, or say which words of the request give it.`),
   ];
   // Run 20, rename-everywhere: three verdicts were "done" with every part met and shown in the drafts, and each was
