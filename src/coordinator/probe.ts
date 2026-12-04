@@ -462,10 +462,66 @@ export function sameChangeOnce(diffs: BehaviourDiff[]): BehaviourDiff[] {
   for (const d of diffs) {
     const m = /^`(node\s+\S+)(?:\s+(.+))?` prints$/.exec(d.what);
     const base = m?.[2] ? out.find((o) => o.what === `\`${m[1]}\` prints`) : undefined;
-    if (base && m?.[2] && changeOf(base) === changeOf(d)) (base.also ??= []).push(m[2]);
+    if (base && m?.[2] && (changeOf(base) === changeOf(d) || sameChangeFor(base, d))) (base.also ??= []).push(m[2]);
     else out.push({ ...d });
   }
   return out;
+}
+
+/**
+ * The same change seen with another input: the lines gone differ only where the two runs printed values that depend
+ * on the input (21 and 18, the day and night targets), and the lines added differ only by those same values (21.0 °C
+ * and 18.0 °C). Run 64, new-module-used: "Use formatTemp in src/index.js to print the target" changed every mode's
+ * line the same way; the night run was its own fact nobody tied (the request names no mode), and a fix-up "put back"
+ * the night output by breaking the argument, so the final code printed the day target for night.
+ * Not when the lines added are the same although the lines gone differed (run 58: night printed the day target): the
+ * value that depended on the input is gone, and that is a change of its own.
+ */
+export function sameChangeFor(base: BehaviourDiff, d: BehaviourDiff): boolean {
+  const lines = (x: BehaviourDiff) => {
+    const a = x.before.split("\n");
+    const b = x.now.split("\n");
+    return { gone: a.filter((l) => !b.includes(l)).map((l) => l.trim().split(/\s+/)), added: b.filter((l) => !a.includes(l)).map((l) => l.trim().split(/\s+/)) };
+  };
+  const p = lines(base);
+  const q = lines(d);
+  if (!p.gone.length || p.gone.length !== q.gone.length || p.added.length !== q.added.length) return false;
+  // What the input changed before the drafts: the words where the two runs' gone lines differ ("day:" and "night:"
+  // are the words day and night), one value each.
+  const core = (t: string) => t.replace(/^[^\w°]+|[^\w°]+$/g, "");
+  const values = new Map<string, string>();
+  for (let i = 0; i < p.gone.length; i++) {
+    const a = p.gone[i]!;
+    const b = q.gone[i]!;
+    if (a.length !== b.length) return false;
+    for (let j = 0; j < a.length; j++) {
+      if (a[j] === b[j]) continue;
+      const from = core(a[j]!);
+      const to = core(b[j]!);
+      if (!from || !to || from === to || (values.has(from) && values.get(from) !== to)) return false;
+      values.set(from, to);
+    }
+  }
+  if (!values.size) return false;
+  const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const withInput = (token: string) => {
+    let out = token;
+    for (const [from, to] of values) out = out.replace(new RegExp(`(?<![\\w.°])${esc(from)}(?![\\w°])`, "g"), to);
+    return out;
+  };
+  // The lines added must differ exactly where those values show, each as the other input's value.
+  let shown = false;
+  for (let i = 0; i < p.added.length; i++) {
+    const a = p.added[i]!;
+    const b = q.added[i]!;
+    if (a.length !== b.length) return false;
+    for (let j = 0; j < a.length; j++) {
+      if (a[j] === b[j]) continue;
+      if (withInput(a[j]!) !== b[j]) return false;
+      shown = true;
+    }
+  }
+  return shown;
 }
 
 const squeeze = (t: string) => t.replace(/\s+/g, "").toLowerCase();
