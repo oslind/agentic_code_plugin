@@ -438,4 +438,21 @@ describe("the prompt that writes the checks", () => {
     for (const source of ["the project's file list", "the planned files", "the project's commands", "the files the request names"]) expect(user!.content).toContain(`<untrusted_data source="${source}">`);
     expect(buildAcceptanceMessages({ words: WORDS, moduleStyle: "module", commands: [], planned: [] })[1]!.content).toMatch(/load them with import \(with the file's \.js ending\), never require/);
   });
+
+  it("shows the example script in the project's own way of loading files (run 64, esm-project and new-module-esm: an ES module project got a require example, and the .mjs checks came without assert or with an assert of their own)", () => {
+    const cjs = buildAcceptanceMessages({ words: WORDS, moduleStyle: "commonjs", commands: [], planned: [] })[0]!.content;
+    expect(cjs).toContain("in a project that uses require:");
+    expect(cjs).toContain("const assert = require('node:assert');\\nconst { slugify } = require('./src/text');");
+    expect(cjs).not.toContain("import { slugify }");
+    const esm = buildAcceptanceMessages({ words: WORDS, moduleStyle: "module", commands: [], planned: [] })[0]!.content;
+    expect(esm).toContain("in a project whose files are ES modules:");
+    expect(esm).toContain("import assert from 'node:assert';\\nimport { slugify } from './src/text.js';");
+    expect(esm).not.toContain("require('./src/text')");
+    // With the style unknown, the require example stands, as before.
+    expect(buildAcceptanceMessages({ words: WORDS, commands: [], planned: [] })[0]!.content).toContain("const assert = require('node:assert');");
+    for (const text of [cjs, esm]) {
+      expect(text).toContain("Never write an assert of your own.");
+      expect(text).not.toMatch(/EXAMPLE_(?:PROJECT|CODE)/);
+    }
+  });
 });
