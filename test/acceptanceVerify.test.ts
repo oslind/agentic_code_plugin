@@ -150,6 +150,14 @@ describe("a check written from the request, at verification", () => {
     expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, failedOutputs: [failure] }).missing).toEqual([]);
     expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, acceptance: [empty, ran(2, true, { what: "node test.js passes", command: "node test.js", code: undefined, files: ["test.js"], before: failure })] }).missing).toEqual([]);
     expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, checks: [{ name: "tests", passed: true, output: "6 passed, 0 failed", durationMs: 1, oldFailures: [failure] } as CheckResult] }).missing).toEqual([]);
+    // Run 65: the sub-agent's new test called average([10, 10, 10]), 15 → 10 with the drafts, and no failure had named those values. The
+    // same function the asked fix changed is changed for every input: the second diff is the same fix, and its 10 in test.js is what it gives.
+    const other = { what: "average([10, 10, 10])", before: "15", now: "10" };
+    const two = guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, behaviour: [fix, other], failedOutputs: [failure], unsourced: [{ path: "test.js", numbers: ["10"], lines: ["+  'average of three elements': () => assert.strictEqual(average([10, 10, 10]), 10),"] }] });
+    expect(two.missing).toEqual([]);
+    // Another function's change is not the fix.
+    const median = { what: "median([1, 3, 5])", before: "3", now: "5" };
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, behaviour: [fix, median], failedOutputs: [failure] }).missing).toEqual([expect.stringMatching(/^Not tied to the request: median\(\[1, 3, 5\]\)/)]);
     // Accounted for is not covered: without a check that asserts the value, the bar stays off green for it.
     const v = guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, failedOutputs: [failure] });
     expect(v.behaviour).toEqual([{ ...fix, covered: false }]);

@@ -889,7 +889,13 @@ function guardByRules(
   // again, not a second fact (run 64: `node src/index.js night` printed 17 once targetTemp('night') gave 17).
   // A change that is the fix the user asked for, by the failure it fixes (fixOfFailure), is accounted for too.
   const seenFailures = [...(ctx.acceptance ?? []).map((a) => a.before), ...ctx.checks.flatMap((c) => (c.failedBefore === "before" ? [c.output] : c.oldFailures ?? [])), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.failedCommands ?? []).flatMap((c) => [c.before ?? "", c.asBefore ? c.output : ""]), ...(ctx.failedOutputs ?? [])].filter((f) => f.length > 0);
-  const unaccounted = unaccountedDiffs((ctx.behaviour ?? []).filter((x) => !coveredByCheck(x, ctx.acceptance)), parts, missing).filter((x) => !fixOfFailure(x, ctx.userMessages, seenFailures));
+  // The fix seen with another input is the same fix: run 65, fix-and-add-test, the failing test compared average([18, 20,
+  // 22]) as 30 with 20, and the sub-agent's new test called average([10, 10, 10]), 15 → 10 with the drafts, which no
+  // failure had named. A function the asked fix changed is changed for every input.
+  const untied = unaccountedDiffs((ctx.behaviour ?? []).filter((x) => !coveredByCheck(x, ctx.acceptance)), parts, missing);
+  const fnOf = (x: BehaviourDiff) => /^([A-Za-z_$][\w$]*)\(/.exec(x.what)?.[1];
+  const fixedFns = new Set(untied.filter((x) => fixOfFailure(x, ctx.userMessages, seenFailures)).map(fnOf));
+  const unaccounted = untied.filter((x) => !fixedFns.has(fnOf(x)));
   const accounted = (ctx.behaviour ?? []).filter((x) => !unaccounted.includes(x));
   const unasked = unaccounted.filter((x) => !explainedBy(x, accounted));
   // A number the code gives for a call tied to the request (an accounted difference's new value) comes from the request
