@@ -625,7 +625,20 @@ export function notInDrafts(found: string, drafts: string, outputs: string[] = [
   const strip = (t: string) => t.replace(/^\+\s*/, "").replace(/^[{}();,\s]+|[{}();,\s]+$/g, "");
   const have = squeeze([drafts.split("\n").filter((l) => !/^-(?!-)/.test(l.trim())).map((l) => l.replace(/^\s*\+\s?/, "")).join("\n"), ...outputs].join("\n"));
   // A quote mark that closes the whole quote is not part of the line.
-  const there = (piece: string) => squeeze(piece).length < 8 || have.includes(squeeze(piece)) || have.includes(squeeze(piece.replace(/["'`]+$/, "")));
+  const whole = (piece: string) => squeeze(piece).length < 8 || have.includes(squeeze(piece)) || have.includes(squeeze(piece.replace(/["'`]+$/, "")));
+  // Run 65, rename-then-run-tests: two code lines joined with prose, "function fahrenheitToCelsius(f) {...} and
+  // module.exports = { fahrenheitToCelsius };", and the second piece was looked for with its "and". Plain words in
+  // front of a line that is there, whole, are prose; the line itself must still be in the drafts.
+  const afterProse = (piece: string) => {
+    const words = piece.trim().split(/\s+/);
+    for (let i = 1; i <= Math.min(4, words.length - 1); i++) {
+      if (!/^[A-Za-z]+[,:;]?$/.test(words[i - 1]!)) return false;
+      const rest = strip(words.slice(i).join(" "));
+      if (squeeze(rest).length >= 8 && whole(rest)) return true;
+    }
+    return false;
+  };
+  const there = (piece: string) => whole(piece) || afterProse(piece);
   const inParts = (piece: string) => {
     const parts = piece.split(/\s+\+\s+/).map(strip).filter((p) => squeeze(p).length >= 8);
     return parts.length > 1 && parts.every(there);
