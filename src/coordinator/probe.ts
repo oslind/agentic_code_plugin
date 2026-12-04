@@ -177,7 +177,8 @@ export interface ProbeFile {
  * every literal argument list the project or the user's words call it with. A function that exists only with the
  * drafts is new: there is nothing to compare it with, so it is left out, except the new name of a rename the user
  * asked for (`said`), which renamedCalls pairs with the old one. `sources` are the project's texts to read calls
- * from (its files before the run and the drafts); calls in the user's own words (`said`) count too.
+ * from (its files before the run, the drafts and the checks written from the user's words); calls in the user's own
+ * words (`said`) count too, and so does each string a one-parameter function's module compares with.
  */
 export function probeCalls(files: ProbeFile[], sources: string[], said?: string, maxPerFile = 12): ProbeCall[] {
   const out: ProbeCall[] = [];
@@ -193,7 +194,12 @@ export function probeCalls(files: ProbeFile[], sources: string[], said?: string,
       const callers = name === "*" ? [...new Set(sources.flatMap((s) => [...s.matchAll(new RegExp(`(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*require\\s*\\(\\s*['"][./]*(?:[\\w-]+/)*${stem.replace(/[$]/g, "\\$")}(?:\\.(?:c|m)?js)?['"]\\s*\\)`, "g"))].map((m) => m[1]!)))] : [name];
       const params = name === "*" ? undefined : (declaredParams(f.now, name) ?? declaredParams(f.before ?? "", name));
       const fromWords = said ? callers.flatMap((c) => literalArgs([said], c)).filter((a) => a !== "" || !params) : [];
-      const argLists = [...new Set([...callers.flatMap((c) => literalArgs(sources, c)), ...fromWords])];
+      // A function of one parameter is also called with each string its module compares with (`mode === 'away'`), as
+      // the program is run with them (programVariants). Run 65, parallel-changes: the drafts gave targetTemp an 'away'
+      // mode, `node src/index.js away` printed 16 and was a fact of its own with no call behind it, since nothing in
+      // the project or the user's words called targetTemp('away'); the fix-up chasing it broke index.js.
+      const compared = params === 1 ? comparedStrings([f.before ?? "", f.now]).filter((v) => !v.includes("'")).map((v) => `'${v}'`) : [];
+      const argLists = [...new Set([...callers.flatMap((c) => literalArgs(sources, c)), ...fromWords, ...compared])];
       for (const args of argLists) {
         if (count >= maxPerFile) break;
         out.push({ id: `c${++n}`, file: f.path, name, args });
