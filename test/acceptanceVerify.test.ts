@@ -6,7 +6,7 @@ import { eventToEntry } from "../src/chat/eventFeed";
 import { withNotVerifiedNotice } from "../src/chat/runLoop";
 import { buildRunSummaryMessages } from "../src/chat/synthesis";
 import { unmetSignature } from "../src/chat/verifier";
-import { askedPlace, buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixOfFailure, fixUpNotes, guardVerification, misplacedLine, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck, renameChecks } from "../src/coordinator/verify";
+import { askedPlace, asksForFix, buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixOfFailure, fixUpNotes, guardVerification, misplacedLine, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck, renameChecks } from "../src/coordinator/verify";
 import { OVERSIGHT } from "../src/userSettings";
 import { offTargetTasks } from "../src/coordinator/plan";
 
@@ -72,6 +72,26 @@ describe("a check written from the request, at verification", () => {
     const callOnly = ran(3, true, { what: "fahrenheitToCelsius(70) is about 21", code: "const assert = require('assert');\nconst { fahrenheitToCelsius } = require('./src/convert');\nassert(Math.round(fahrenheitToCelsius(70)) === 21);\n", files: ["src/convert.js"] });
     expect(coveredByCheck(rounded, [callOnly])).toBe(false);
     expect(coveredByCheck(rounded, [{ ...callOnly, code: "const { fahrenheitToCelsius } = require('./src/convert');\nassert.strictEqual(fahrenheitToCelsius(70), 21.1);\n" }])).toBe(true);
+  });
+
+  it("run 66, fix-and-add-test: the failure the request asks to fix is read from the project's check on the project without the drafts", () => {
+    const words = ["Fix average() in src/stats.js so the 'average of three' test passes, and add a test for average([]) returning 0."];
+    expect(asksForFix(words[0]!)).toBe(true);
+    expect(asksForFix("Fix average() in src/stats.js.")).toBe(true);
+    expect(asksForFix("Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used.")).toBe(false);
+    expect(asksForFix("Add median(readings) to src/stats.js and use it in src/index.js.")).toBe(false);
+    expect(asksForFix(undefined)).toBe(false);
+    const fix = { what: "average([18, 20, 22])", before: "30", now: "20", file: "src/stats.js" };
+    const tests: CheckResult = { name: "tests", passed: true, output: "ok   average of three\n6 passed, 0 failed", durationMs: 1, fixedBefore: "FAIL average of three: Expected values to be strictly equal:\n\n30 !== 20\n\n4 passed, 1 failed" };
+    const parts = [{ asked: "Fix average() in src/stats.js so the 'average of three' test passes", found: "+   return readings.reduce((a, b) => a + b, 0) / readings.length;", met: true }, { asked: "add a test for average([]) returning 0", found: "+   'average of empty array': () => assert.strictEqual(average([]), 0),", met: true }];
+    const drafts = "## src/stats.js\n+   return readings.reduce((a, b) => a + b, 0) / readings.length;\n## test.js\n+   'average of empty array': () => assert.strictEqual(average([]), 0),";
+    const base = { checks: [tests], tasks: [{ ...done, files: ["src/stats.js", "test.js"] }], drafts, behaviour: [fix], userMessages: words };
+    const v = guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, base);
+    expect(v.missing).toEqual([]);
+    expect(v.verified).toBe(true);
+    // Without the check's output from before the drafts (run 66 as it ran), the asked fix stands untied.
+    const blind = guardVerification({ verdict: "done", verified: "", missing: [], parts }, { ...base, checks: [{ ...tests, fixedBefore: undefined }] });
+    expect(blind.missing).toEqual([expect.stringMatching(/^Not tied to the request: average\(\[18, 20, 22\]\): without the drafts 30, with the drafts 20\. The function is in src\/stats.js\./)]);
   });
 
   it("run 65, new-module-used-twice: the words put the printed line second, the program printed it first, and no reading makes that as asked", () => {

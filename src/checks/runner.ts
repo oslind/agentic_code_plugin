@@ -59,6 +59,12 @@ export interface CheckResult {
   /** For a "new" failure that also has old ones: the failure lines the drafts added, and those that were there before. */
   newFailures?: string[];
   oldFailures?: string[];
+  /**
+   * Set by verification for a check that passes with the drafts when fixing a failure is the request: its output on
+   * the project without the drafts, where it failed. The failure the request is about, with the values its test
+   * compared, which the drafts' change is then measured against (fixOfFailure).
+   */
+  fixedBefore?: string;
 }
 
 /** Names of environment variables that usually hold credentials. */

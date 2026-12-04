@@ -24,7 +24,7 @@ import { commandEventData } from "../worker/worker";
 import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } from "../coordinator/review";
 import { filesMentioning } from "../context/outline";
 import { conventionFilesOf, conventionsText } from "../skills/catalog";
-import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, renameChecks, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
+import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, asksForFix, renameChecks, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
 import { behaviourDiffs, newCalls, newResults, PROBE_FILE, probeCalls, ProbeFile, probeScript, programDiffs, programVariants, parseProbeOutput, renamedCalls } from "../coordinator/probe";
 import { unsourcedNumbers } from "../coordinator/sourced";
 import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, partsLeftOut, Proposal, proposeAcceptance, runsCheckScript, uselessBefore } from "../coordinator/acceptance";
@@ -693,9 +693,50 @@ export class Verifier {
           command: { line: command, output: String(data.output ?? "") },
         });
       }
-      // When fixing a failure is the request itself, a check that still fails the old way is exactly what is missing.
-      if (asksToFixFailures(said)) return results;
+      // When fixing a failure is the request itself, a check that still fails the old way is exactly what is missing,
+      // and a check that passes now shows the failure it fixed on the project without the drafts (failuresBeforeTheFix).
+      if (asksForFix(said)) return await this.failuresBeforeTheFix(root, workspaceRoot, runId, checks, results, signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted));
       return await this.compareChecksWithProject(root, workspaceRoot, runId, checks, results, signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted));
+    } finally {
+      await scratch.remove().catch(() => undefined);
+    }
+  }
+
+  /**
+   * When fixing a failure is the request, each check that passes with the drafts runs once on the project as it was
+   * before the run (the same approval), and the output it failed with there is kept as the failure the request is
+   * about. Run 66, fix-and-add-test: "Fix average() in src/stats.js…", the project's test compared 30 with 20 before
+   * the work and passed with the drafts, no command failed during the work, so no failure named the values and the
+   * asked fix (average([18, 20, 22]): 30 → 20) stood as "Not tied to the request" through two fix-up rounds. In run
+   * 65 the same request was tied only because a sub-agent happened to run the tests before its edit.
+   */
+  private async failuresBeforeTheFix(
+    root: string,
+    workspaceRoot: string,
+    runId: string,
+    checks: CheckConfig[],
+    results: CheckResult[],
+    signal: AbortSignal,
+    approve: (check: CheckConfig) => Promise<boolean>,
+  ): Promise<CheckResult[]> {
+    const passed = results.filter((r) => r.passed && !r.skipped);
+    if (!passed.length) return results;
+    const run = await this.tasks.load(runId);
+    if (!run.changes?.length) return results;
+    const scratch = new ScratchCopy(root, [`verify-base-${runId.slice(0, 8)}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
+    try {
+      const again = checks.filter((k) => passed.some((r) => r.name === k.name));
+      const base = await runOnCopy(again, () => scratch.sync(beforeTheRun(run.changes ?? [])), signal, approve, this.host.terminal?.(workspaceRoot));
+      const fixed = base.filter((b) => !b.passed && !b.skipped && !b.timedOut && !b.notFound);
+      if (fixed.length) this.host.log("info", `Failed without the drafts and passes with them, the failure the request asks to fix: ${fixed.map((b) => `"${b.name}"`).join(", ")}.`);
+      return results.map((r) => {
+        const b = fixed.find((x) => x.name === r.name);
+        return b && passed.includes(r) ? { ...r, fixedBefore: b.output.slice(-1500) } : r;
+      });
+    } catch (err) {
+      signal.throwIfAborted();
+      this.host.log("warn", `Could not run the passing checks on the project without the drafts: ${(err as Error).message}`);
+      return results;
     } finally {
       await scratch.remove().catch(() => undefined);
     }

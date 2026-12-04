@@ -44,7 +44,7 @@ async function setup(draft: string) {
     allowedFor: () => new Set(["node test.js", "node index.js"]),
     append: async (_c: string, e: { tag?: string; text: string }) => void appended.push(e),
   } as unknown as ChatSession;
-  return { verifier: new Verifier(session), root, runId: run.id, appended };
+  return { verifier: new Verifier(session), root, runId: run.id, appended, tasks };
 }
 
 // What a sub-agent saw halfway through: its draft had broken a.js too.
@@ -90,6 +90,40 @@ describe("a failure that names a file by its whole path (run 54, project-skill-u
     expect(r!.passed).toBe(false);
     expect(r!.failedBefore).toBe("before");
     expect(JSON.stringify([r, appended])).not.toMatch(/verify-|agentic-scratch/);
+  });
+});
+
+describe("a saved check that passes with the drafts when fixing a failure is the request (run 66, fix-and-add-test)", () => {
+  // test.js asks a.v to be 1 and a.w to be 2; the project's a.js has v: 1 and w: 3, so the test fails before the drafts.
+  const FIXED_TEST = "const a = require('./a');\nlet failed = 0;\nif (a.v !== 1) { console.log('FAIL a.v is 1'); failed++; }\nif (a.w !== 2) { console.log('FAIL a.w is 2'); failed++; }\nprocess.exit(failed ? 1 : 0);\n";
+  async function project(draft: string) {
+    const made = await setup(draft);
+    await fs.writeFile(path.join(made.root, "test.js"), FIXED_TEST);
+    await fs.writeFile(path.join(made.root, "a.js"), "module.exports = { v: 1, w: 3 };\n");
+    const run = await made.tasks.load(made.runId);
+    run.changes = [{ path: "a.js", taskId: "t1", original: "module.exports = { v: 1, w: 3 };\n", proposed: draft, status: "pending" }];
+    await made.tasks.save(run);
+    return made;
+  }
+  const check = [{ name: "tests", command: "node test.js" }];
+  it("keeps the output the check failed with on the project without the drafts, as the failure the request is about", async () => {
+    const { verifier, root, runId } = await project("module.exports = { v: 1, w: 2 };\n");
+    const [r] = await verifier.runVerifyChecks("c", root, runId, check, new AbortController().signal, "Fix a.w in a.js so the test passes.");
+    expect(r!.passed).toBe(true);
+    expect(r!.fixedBefore).toMatch(/FAIL a\.w is 2/);
+    expect(JSON.stringify(r)).not.toMatch(/verify-|agentic-scratch/);
+  });
+  it("runs nothing more when the request asks for no fix, or when the check failed before the drafts too", async () => {
+    const { verifier, root, runId } = await project("module.exports = { v: 1, w: 2 };\n");
+    const [r] = await verifier.runVerifyChecks("c", root, runId, check, new AbortController().signal, "Set a.w to 2 in a.js.");
+    expect(r!.passed).toBe(true);
+    expect(r!.fixedBefore).toBeUndefined();
+    // A check that passes in both copies fixed nothing.
+    const same = await project("module.exports = { v: 1, w: 3, x: 1 };\n");
+    await fs.writeFile(path.join(same.root, "test.js"), "console.log('ok');\n");
+    const [p] = await same.verifier.runVerifyChecks("c", same.root, same.runId, check, new AbortController().signal, "Fix a.x in a.js so the test passes.");
+    expect(p!.passed).toBe(true);
+    expect(p!.fixedBefore).toBeUndefined();
   });
 });
 

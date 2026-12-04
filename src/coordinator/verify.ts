@@ -813,6 +813,19 @@ function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftO
 /** A probed value without the quotes JSON puts around a string. */
 const bareValue = (t: string) => t.trim().replace(/^(['"`])(.*)\1$/s, "$2");
 
+const FIX_WORDS = "fix|fixes|repair|debug|correct|fixa|laga|rätta|åtgärda";
+
+/**
+ * Whether the user's words ask for a fix: of failures (asksToFixFailures), or of a named function ("Fix average()
+ * in src/stats.js"). What fixOfFailure needs a seen failure for, so the verifier runs the project's checks on the
+ * project without the drafts when this holds (run 66, fix-and-add-test: the project's test failed before the work and
+ * passed with the drafts, no command failed during the work, and the asked fix stood as "Not tied to the request").
+ */
+export function asksForFix(words: string | undefined): boolean {
+  if (!words) return false;
+  return asksToFixFailures(words) || new RegExp(`\\b(?:${FIX_WORDS})\\b[^.!?\\n]*(?<![\\w$])[A-Za-z_$][\\w$]*\\(`, "i").test(words);
+}
+
 /**
  * A change that turns a failure's actual value into the value the failing test expected, when fixing failures is what
  * the user asked (asksToFixFailures, or a fix that names the function): the asked fix, seen in the code. The failure
@@ -831,7 +844,7 @@ export function fixOfFailure(d: BehaviourDiff, words: string[] | undefined, fail
   if (!words?.length || d.now.startsWith("threw: ") || d.before.startsWith("threw: ")) return false;
   const said = words.join("\n");
   const name = /^([A-Za-z_$][\w$]*)\(/.exec(d.what)?.[1];
-  const named = name !== undefined && new RegExp(`\\b(?:fix|fixes|repair|debug|correct|fixa|laga|rätta|åtgärda)\\b[^.!?\\n]*(?<![\\w$])${name.replace(/[$]/g, "\\$")}(?![\\w$])`, "i").test(said);
+  const named = name !== undefined && new RegExp(`\\b(?:${FIX_WORDS})\\b[^.!?\\n]*(?<![\\w$])${name.replace(/[$]/g, "\\$")}(?![\\w$])`, "i").test(said);
   if (!asksToFixFailures(said) && !named) return false;
   const before = bareValue(d.before);
   const now = bareValue(d.now);
@@ -954,7 +967,7 @@ function guardByRules(
   // A program's output change that a tied or covered call's change for the same input explains is that change seen
   // again, not a second fact (run 64: `node src/index.js night` printed 17 once targetTemp('night') gave 17).
   // A change that is the fix the user asked for, by the failure it fixes (fixOfFailure), is accounted for too.
-  const seenFailures = [...(ctx.acceptance ?? []).map((a) => a.before), ...ctx.checks.flatMap((c) => (c.failedBefore === "before" ? [c.output] : c.oldFailures ?? [])), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.failedCommands ?? []).flatMap((c) => [c.before ?? "", c.asBefore ? c.output : ""]), ...(ctx.failedOutputs ?? [])].filter((f) => f.length > 0);
+  const seenFailures = [...(ctx.acceptance ?? []).map((a) => a.before), ...ctx.checks.flatMap((c) => [...(c.failedBefore === "before" ? [c.output] : c.oldFailures ?? []), ...(c.fixedBefore ? [c.fixedBefore] : [])]), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.failedCommands ?? []).flatMap((c) => [c.before ?? "", c.asBefore ? c.output : ""]), ...(ctx.failedOutputs ?? [])].filter((f) => f.length > 0);
   // The fix seen with another input is the same fix: run 65, fix-and-add-test, the failing test compared average([18, 20,
   // 22]) as 30 with 20, and the sub-agent's new test called average([10, 10, 10]), 15 → 10 with the drafts, which no
   // failure had named. A function the asked fix changed is changed for every input.
