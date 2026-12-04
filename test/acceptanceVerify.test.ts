@@ -154,6 +154,24 @@ describe("a check written from the request, at verification", () => {
     expect(guardVerification({ verdict: "done", verified: "", missing: [], parts: [{ asked: "Rename toCelsius to fahrenheitToCelsius", found: "src/convert.js exports fahrenheitToCelsius", met: true }] }, { ...base, userMessages: ["Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used."], failedOutputs: [failure] }).missing).toEqual([expect.stringMatching(/^Not tied to the request: average/)]);
   });
 
+  it("run 64, old-test-pins-value: a number the code gives for a call tied to the request is not from nowhere", () => {
+    const call = { what: "targetTemp('night')", before: "18", now: "17" };
+    const run = { what: "`node src/index.js night` prints", before: "Target: 18 C (21.1 C is 70 F)", now: "Target: 17 C (21.1 C is 70 F)" };
+    const unsourced = [{ path: "test.js", numbers: ["17"], lines: ["+  'night is 3 lower': () => assert.strictEqual(targetTemp('night'), 17),"] }];
+    const night = ran(1, true, { what: "targetTemp('night') returns 17", code: "const assert = require('assert');\nconst { targetTemp } = require('./src/thermostat');\nassert.strictEqual(targetTemp('night'), 17);\n", files: ["src/thermostat.js"] });
+    const parts = [{ asked: "Make night mode lower the target by 4 degrees instead of 3", found: "src/thermostat.js: DEFAULT_TARGET - 4 for night; test.js expects the new night value", met: true }];
+    // 17 is 21 - 4: in neither the words nor the files. The check written from the request asserts it, so the call is accounted for, and the test's 17 is what that call gives.
+    const v = guardVerification({ verdict: "done", verified: "night lowers by 4; the old test was updated.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js", "test.js"] }], drafts: DRAFTS, acceptance: [night], behaviour: [call, run], unsourced });
+    expect(v.missing).toEqual([]);
+    expect(claimOf(v).level).toBe("verified");
+    // With nothing tying the call (no check on it, no value in the parts), both the change and the number stay unaccounted for.
+    const loose = guardVerification({ verdict: "done", verified: "night lowers by 4.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js", "test.js"] }], drafts: DRAFTS, acceptance: [ran(2, true, { what: "the module loads", code: "require('./src/thermostat');", files: ["src/thermostat.js"] })], behaviour: [call, run], unsourced });
+    expect(loose.missing).toEqual([expect.stringMatching(/^Not tied to the request: targetTemp\('night'\)/), expect.stringMatching(/^Not tied to the request: `node src\/index.js night` prints/), expect.stringMatching(/^Not from the request or the project: test.js adds the number 17/)]);
+    // A number no accounted call gives is still from nowhere.
+    const other = guardVerification({ verdict: "done", verified: "night lowers by 4.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js", "test.js"] }], drafts: DRAFTS, acceptance: [night], behaviour: [call, run], unsourced: [{ path: "test.js", numbers: ["25"], lines: ["+  'away': () => assert.strictEqual(targetTemp('away'), 25),"] }] });
+    expect(other.missing).toEqual([expect.stringMatching(/^Not from the request or the project: test.js adds the number 25/)]);
+  });
+
   it("runs 61 to 63, no-new-packages: what a new function gives is covered only by a passing check that asserts the value; a reader that copied it has still read it", () => {
     const give = { what: "newId()", now: '"d087d19cc3c04ee186e61e75"' };
     const typeOnly = ran(1, true, { what: "src/id.js exports newId() returning a string", command: "node .agentic-check-1.cjs", code: "const assert = require('assert');\nconst id = require('./src/id');\nassert(typeof id.newId() === 'string');\n", files: ["src/id.js"] });

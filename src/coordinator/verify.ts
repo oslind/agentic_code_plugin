@@ -796,6 +796,9 @@ function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftO
   };
 }
 
+/** A probed value without the quotes JSON puts around a string. */
+const bareValue = (t: string) => t.trim().replace(/^(['"`])(.*)\1$/s, "$2");
+
 /**
  * A change that turns a failure's actual value into the value the failing test expected, when fixing failures is what
  * the user asked (asksToFixFailures, or a fix that names the function): the asked fix, seen in the code. The failure
@@ -816,9 +819,8 @@ export function fixOfFailure(d: BehaviourDiff, words: string[] | undefined, fail
   const name = /^([A-Za-z_$][\w$]*)\(/.exec(d.what)?.[1];
   const named = name !== undefined && new RegExp(`\\b(?:fix|fixes|repair|debug|correct|fixa|laga|rätta|åtgärda)\\b[^.!?\\n]*(?<![\\w$])${name.replace(/[$]/g, "\\$")}(?![\\w$])`, "i").test(said);
   if (!asksToFixFailures(said) && !named) return false;
-  const bare = (t: string) => t.trim().replace(/^(['"`])(.*)\1$/s, "$2");
-  const before = bare(d.before);
-  const now = bare(d.now);
+  const before = bareValue(d.before);
+  const now = bareValue(d.now);
   if (!before || !now || before === now) return false;
   return failures.some((f) => comparedValues(f).some((v) => v.actual === before && v.expected === now));
 }
@@ -890,7 +892,14 @@ function guardByRules(
   const unaccounted = unaccountedDiffs((ctx.behaviour ?? []).filter((x) => !coveredByCheck(x, ctx.acceptance)), parts, missing).filter((x) => !fixOfFailure(x, ctx.userMessages, seenFailures));
   const accounted = (ctx.behaviour ?? []).filter((x) => !unaccounted.includes(x));
   const unasked = unaccounted.filter((x) => !explainedBy(x, accounted));
-  const madeUp = unaccountedNumbers(ctx.unsourced ?? [], parts, missing);
+  // A number the code gives for a call tied to the request (an accounted difference's new value) comes from the request
+  // through the code, not from nowhere. Run 64, old-test-pins-value: "lower the target by 4 degrees instead of 3" made
+  // targetTemp('night') 17, the check written from the request asserted it, and the test's 17 (21 - 4, written in
+  // neither the words nor the files) was held against right work as "not from the request or the project".
+  const given = new Set(accounted.map((x) => bareValue(x.now)).filter((v) => /^-?\d+(?:\.\d+)?$/.test(v)).flatMap((v) => [v, String(Number(v))]));
+  const madeUp = unaccountedNumbers(ctx.unsourced ?? [], parts, missing)
+    .map((u) => ({ ...u, numbers: u.numbers.filter((n) => !given.has(n) && !given.has(String(Number(n)))) }))
+    .filter((u) => u.numbers.length > 0);
   const forced: string[] = [
     ...unmetChecks.map((a) => `Make check ${a.id} pass (${one(a.what, 160)}): \`${a.command.slice(0, 100)}\`${a.files.length ? `, which is about ${a.files.slice(0, 3).join(", ")},` : ""} still fails on all drafts together: ${unmetWhy(a)}. The check was written from the user's request; change the code, not the check.`),
     ...draftProblemsOf(ctx.drafts ?? ""),
