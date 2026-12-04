@@ -419,9 +419,11 @@ export function programDiffs(runs: { line: string; before?: { passed: boolean; o
  * A program's output change that a function's change for the same input accounts for. Run 64, question-then-answer:
  * the user asked for night to lower the target by 4 instead of 3, `targetTemp('night')` went 18 → 17 and so did what
  * `node src/index.js night` prints; the verifier tied the call to the request and not the run, and two fix-up rounds
- * chased the run (parallel-changes, `away` → 16, the same). The run's arguments must be the call's arguments, the
- * lines gone must hold the call's old value and the lines added its new one, as whole words. A change with no such
- * call behind it (run 58: night printed the day target) stays a fact of its own.
+ * chased the run (parallel-changes, `away` → 16, the same). The run's arguments must be the call's arguments, and the
+ * lines added must be the lines gone with the call's old value replaced by its new one, as whole words, and nothing
+ * else changed: run 64, parallel-changes, a fix-up made `node src/index.js away` print "Target: 16 C (289.15 K)", the
+ * asked 16 and an unasked Kelvin display, which the call's change does not explain. A change with no such call behind
+ * it (run 58: night printed the day target) stays a fact of its own.
  */
 export function explainedBy(program: BehaviourDiff, byCalls: BehaviourDiff[]): BehaviourDiff | undefined {
   const line = /^`(.+)` prints$/.exec(program.what)?.[1];
@@ -433,13 +435,17 @@ export function explainedBy(program: BehaviourDiff, byCalls: BehaviourDiff[]): B
   const gone = was.filter((l) => !is.includes(l)).join("\n");
   const added = is.filter((l) => !was.includes(l)).join("\n");
   if (!gone || !added) return undefined;
-  const holds = (text: string, value: string) => value.length > 0 && !value.startsWith("threw: ") && new RegExp(`(?<![\\w.])${value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.])`).test(text);
+  const squeeze = (t: string) => t.replace(/\s+/g, " ").trim();
+  const usable = (value: string) => value.length > 0 && !value.startsWith("threw: ");
+  const swapped = (text: string, from: string, to: string) => text.replace(new RegExp(`(?<![\\w.])${from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.])`, "g"), to);
   return byCalls.find((f) => {
     const call = /^([A-Za-z_$][\w$]*)\((.*?)\)(?: \(was .*\))?$/.exec(f.what);
     if (!call) return false;
     const callArgs = call[2]!.split(",").map((a) => bare(a)).filter(Boolean);
     const sameInput = args.length ? args.every((a) => callArgs.includes(a)) : callArgs.length === 0;
-    return sameInput && holds(gone, bare(f.before)) && holds(added, bare(f.now));
+    const from = bare(f.before);
+    const to = bare(f.now);
+    return sameInput && usable(from) && usable(to) && from !== to && squeeze(swapped(gone, from, to)) === squeeze(added);
   });
 }
 

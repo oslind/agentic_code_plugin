@@ -103,6 +103,10 @@ describe("a check written from the request, at verification", () => {
     expect(explainedBy({ ...run, now: "Target: 21.0 °C (21.1 F is 70 F)" }, [])).toBeUndefined();
     expect(explainedBy({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 22 C" }, [{ what: "targetTemp()", before: "21", now: "22" }])).toBeDefined();
     expect(explainedBy({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 22 C" }, [call])).toBeUndefined();
+    // Run 64, parallel-changes: a fix-up made the away run print the asked 16 and an unasked Kelvin display. The call explains the 16, not the rest.
+    const away = { what: "targetTemp('away')", before: "21", now: "16" };
+    expect(explainedBy({ what: "`node src/index.js away` prints", before: "Target: 21 C (21.1 C is 70 F)", now: "Target: 16 C (21.1 C is 70 F)" }, [away])).toBe(away);
+    expect(explainedBy({ what: "`node src/index.js away` prints", before: "Target: 21 C (21.1 C is 70 F)", now: "Target: 16 C (289.15 K)" }, [away])).toBeUndefined();
     const night = ran(1, true, { what: "targetTemp('night') returns 17", code: "const assert = require('assert');\nconst { targetTemp } = require('./src/thermostat');\nassert.strictEqual(targetTemp('night'), 17);\n", files: ["src/thermostat.js"] });
     const parts = [{ asked: "Make night lower the target by 4 degrees instead of 3", found: "targetTemp('night') gives 17 with the drafts (was 18)", met: true }];
     const v = guardVerification({ verdict: "done", verified: "night lowers by 4.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js"] }], drafts: DRAFTS, acceptance: [night], behaviour: [call, run] });
