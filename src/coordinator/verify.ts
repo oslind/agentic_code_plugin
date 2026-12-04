@@ -218,7 +218,7 @@ export interface Verification {
  * passes on all drafts together. Empty for work that is not verified, and for work only a model read.
  */
 export function verifiedByRunning(v: Pick<Verification, "verified" | "acceptance"> | undefined): AcceptanceRun[] {
-  return v?.verified ? (v.acceptance ?? []).filter((a) => a.passed) : [];
+  return v?.verified ? (v.acceptance ?? []).filter((a) => a.passed && !a.unusable) : [];
 }
 
 /**
@@ -374,7 +374,7 @@ export function checkTail(c: CheckResult, max = 1500): string {
 /** How the work was verified, in plain words, from facts only. */
 export function checkEvidence(checks: CheckResult[], acceptance: AcceptanceRun[] = []): string {
   const own = acceptance.length
-    ? `I ran ${acceptance.length === 1 ? "the check" : `the ${acceptance.length} checks`} written from your request before the work started, on a copy of the project with all drafts together (not sandboxed: a check runs as you): ${acceptance.map((a) => `check ${a.id} ${a.passed ? "passes now and failed before the work" : a.unusable ? `could not be used (${a.unusable})` : "still fails"}`).join(", ")}.`
+    ? `I ran ${acceptance.length === 1 ? "the check" : `the ${acceptance.length} checks`} written from your request before the work started, on a copy of the project with all drafts together (not sandboxed: a check runs as you): ${acceptance.map((a) => `check ${a.id} ${a.unusable ? `could not be used (${a.unusable})` : a.passed ? "passes now and failed before the work" : "still fails"}`).join(", ")}.`
     : "";
   if (checks.length === 0) return own ? `${own} No other checks are set up for this project.` : "No checks are set up for this project, so nothing was run; I read the drafts against your request.";
   const parts = checks.map((c) => `${checkName(c.name)} ${checkStatus(c)}`);
@@ -412,7 +412,7 @@ export function buildVerifyMessages(ctx: VerifyContext, contextWindow: number): 
 
   const evidence: string[] = [];
   // What was run goes first: it is the one thing here that nobody had to read right.
-  const ran = (ctx.acceptance ?? []).filter((a) => a.passed);
+  const ran = (ctx.acceptance ?? []).filter((a) => a.passed && !a.unusable);
   if (ran.length) {
     const shown = ran.map((a) => `check ${a.id} (failed before the work, passes on all drafts together): ${a.what}\n$ ${a.command}${a.prints ? `\nIts output contains: ${a.prints}` : ""}${a.code ? `\n${a.code.trim()}` : ""}`).join("\n\n");
     evidence.push(
@@ -727,6 +727,31 @@ export function guardVerification(
 }
 
 /**
+ * A rename changes no value. A passing check that asks the renamed function for a value its old name did not give
+ * for the same input asks for a change the request did not, and a sub-agent will bend the code to pass it: run 64,
+ * rename-everywhere, check 2 asserted fahrenheitToCelsius(70) is 21.1 (index.js's one-decimal display of 21.111…),
+ * the rename task rounded the formula, and the check then covered the probe's fact. Runs 57, 61 and 63 saw the same
+ * rounding on the two other rename scenarios. Such a check is unusable: its part is read only, it covers nothing,
+ * and it is not chased when it fails after the value is put back.
+ */
+export function renameChecks(acceptance: AcceptanceRun[], behaviour: BehaviourDiff[] | undefined): AcceptanceRun[] {
+  const squeeze = (t: string) => t.replace(/\s+/g, "");
+  const bare = (t: string) => squeeze(t.replace(/^"(.*)"$/s, "$1"));
+  const renames = (behaviour ?? []).flatMap((d) => {
+    const m = /^([A-Za-z_$][\w$]*)\((.*?)\) \(was ([A-Za-z_$][\w$]*)\((.*?)\)\)$/.exec(d.what);
+    return m && !d.now.startsWith("threw: ") ? [{ to: m[1]!, args: m[2]!, from: m[3]!, before: d.before, now: d.now }] : [];
+  });
+  if (!renames.length) return acceptance;
+  return acceptance.map((a) => {
+    if (!a.passed || a.unusable || a.code === undefined) return a;
+    const script = a.code;
+    const code = squeeze(script);
+    const r = renames.find((x) => new RegExp(`(?<![\\w$])${x.to.replace(/[$]/g, "\\$")}\\s*\\(`).test(script) && code.includes(`${x.to}(${squeeze(x.args)})`) && bare(x.now).length > 0 && code.includes(bare(x.now)));
+    return r ? { ...a, unusable: `it asks ${r.to}(${r.args}) for ${r.now}, which ${r.from}(${r.args}) gave as ${r.before}: a rename changes no value` } : a;
+  });
+}
+
+/**
  * Whether a passing acceptance check shows a difference the probe found: its script names the function and the
  * argument text, or its command is the program line, and what it expects holds the new result (the new value, or the
  * program's whole new output). Only then was the new behaviour shown right by a check written
@@ -734,7 +759,7 @@ export function guardVerification(
  */
 export function coveredByCheck(d: BehaviourDiff, acceptance: AcceptanceRun[] | undefined): boolean {
   const squeeze = (t: string) => t.replace(/\s+/g, "");
-  const passing = (acceptance ?? []).filter((a) => a.passed);
+  const passing = (acceptance ?? []).filter((a) => a.passed && !a.unusable);
   // What the check asked for, in its expected text and its script. A check shows a change only when that holds the
   // new result itself: run 63, new-module-used-twice, check 2 ran `node src/index.js` and asked for "Mode:", the
   // label was printed first instead of second, the check covered the whole output and the bar went green. A
@@ -797,7 +822,7 @@ function guardByRules(
   // quoting "+  'average of empty array': …", a line from an earlier round that was no longer in the drafts. A line
   // quoted as added ("+ …") must be in the drafts; a part whose quote is not there is not met.
   // A passing acceptance check counts as an output: a part may be shown by the check's own line.
-  const outputs = [...ctx.checks.map((c) => c.output), ...(ctx.failedCommands ?? []).map((c) => c.output), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.programRuns ?? []).map((r) => r.now), ...(ctx.acceptance ?? []).filter((a) => a.passed).map((a) => `${a.what}\n${a.command}\n${a.code ?? ""}\n${a.output}`)];
+  const outputs = [...ctx.checks.map((c) => c.output), ...(ctx.failedCommands ?? []).map((c) => c.output), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.programRuns ?? []).map((r) => r.now), ...(ctx.acceptance ?? []).filter((a) => a.passed && !a.unusable).map((a) => `${a.what}\n${a.command}\n${a.code ?? ""}\n${a.output}`)];
   const misquoted = parts.filter((p) => p.met && notInDrafts(p.found, ctx.drafts ?? "", outputs).length > 0);
   // Run 20, rename-then-run-tests: "run the tests to check nothing broke" was marked not met with "4 passed, 1 failed",
   // and the one failure was there before the request. With no new failure by rule, a part that is unmet only because
@@ -871,7 +896,7 @@ function guardByRules(
   // longer outvotes a review. A run does: when a check written from the request failed before the work and passes
   // now for every file the task drafted, the review is overruled, and the user is told. Otherwise the objection is
   // missing work, as it was before run 20.
-  const ranFor = new Set((ctx.acceptance ?? []).filter((a) => a.passed).flatMap((a) => a.files));
+  const ranFor = new Set((ctx.acceptance ?? []).filter((a) => a.passed && !a.unusable).flatMap((a) => a.files));
   const overruled = shown && forced.length === 0 ? rejected.filter((t) => !!t.files?.length && t.files.every((f) => ranFor.has(f))) : [];
   const reviewNote = overruled.length ? ` A review did not accept the drafts of ${overruled.map((t) => `"${one(t.title, 80)}"`).join(", ")}, but a check that failed before the work passes for every file ${overruled.length === 1 ? "that task" : "those tasks"} drafted, and every part of your request is shown in the drafts, so nothing was sent back for it.` : "";
   forced.push(...rejected.filter((t) => !overruled.includes(t)).map((t) => `Finish "${t.title}": its review did not accept its drafts${t.notAccepted ? `: ${t.notAccepted.replace(/\s+/g, " ").slice(0, 200)}` : "."}`));

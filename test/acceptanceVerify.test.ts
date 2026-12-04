@@ -6,7 +6,7 @@ import { eventToEntry } from "../src/chat/eventFeed";
 import { withNotVerifiedNotice } from "../src/chat/runLoop";
 import { buildRunSummaryMessages } from "../src/chat/synthesis";
 import { unmetSignature } from "../src/chat/verifier";
-import { buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixUpNotes, guardVerification, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck } from "../src/coordinator/verify";
+import { buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixUpNotes, guardVerification, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck, renameChecks } from "../src/coordinator/verify";
 import { OVERSIGHT } from "../src/userSettings";
 
 const CODE = "const assert = require('assert');\nconst { slugify } = require('./src/text');\nassert.strictEqual(slugify('Hello World'), 'hello-world');\n";
@@ -71,6 +71,26 @@ describe("a check written from the request, at verification", () => {
     const callOnly = ran(3, true, { what: "fahrenheitToCelsius(70) is about 21", code: "const assert = require('assert');\nconst { fahrenheitToCelsius } = require('./src/convert');\nassert(Math.round(fahrenheitToCelsius(70)) === 21);\n", files: ["src/convert.js"] });
     expect(coveredByCheck(rounded, [callOnly])).toBe(false);
     expect(coveredByCheck(rounded, [{ ...callOnly, code: "const { fahrenheitToCelsius } = require('./src/convert');\nassert.strictEqual(fahrenheitToCelsius(70), 21.1);\n" }])).toBe(true);
+  });
+
+  it("run 64, rename-everywhere: a passing check that asks a renamed function for a new value is unusable, covers nothing, and the change it licensed must be tied or put back", () => {
+    const rounded = { what: "fahrenheitToCelsius(70) (was toCelsius(70))", before: "21.11111111111111", now: "21.1" };
+    const renamed = ran(1, true, { what: "convert.js exports fahrenheitToCelsius", code: "const assert = require('assert');\nconst c = require('./src/convert');\nassert.strictEqual(typeof c.fahrenheitToCelsius, 'function');\n", files: ["src/convert.js"] });
+    const wrong = ran(2, true, { what: "index.js uses fahrenheitToCelsius(70) correctly", code: "const assert = require('assert');\nconst { fahrenheitToCelsius } = require('./src/convert');\nassert.strictEqual(fahrenheitToCelsius(70), 21.1);\n", files: ["src/index.js"] });
+    const marked = renameChecks([renamed, wrong], [rounded]);
+    expect(marked[0]).toEqual(renamed);
+    expect(marked[1]!.unusable).toBe("it asks fahrenheitToCelsius(70) for 21.1, which toCelsius(70) gave as 21.11111111111111: a rename changes no value");
+    // Another input, the old value, or no rename diff: the check stands.
+    expect(renameChecks([ran(3, true, { code: "assert.strictEqual(fahrenheitToCelsius(32), 0);" })], [rounded])[0]!.unusable).toBeUndefined();
+    expect(renameChecks([wrong], [])[0]!.unusable).toBeUndefined();
+    expect(renameChecks([wrong], [{ what: "targetTemp('night')", before: "18", now: "17" }])[0]!.unusable).toBeUndefined();
+    // The wrong check covers nothing, so the rounding is a fact the reader must tie; the request names no value, so it is put back.
+    expect(coveredByCheck(rounded, [renamed, wrong])).toBe(true);
+    expect(coveredByCheck(rounded, marked)).toBe(false);
+    const parts = [{ asked: "Rename the function toCelsius to fahrenheitToCelsius everywhere in the project", found: "src/convert.js renamed toCelsius to fahrenheitToCelsius, src/index.js and test.js updated", met: true }];
+    const v = guardVerification({ verdict: "done", verified: "renamed everywhere; checks 1 and 2 pass.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/convert.js", "src/index.js", "test.js"] }], drafts: DRAFTS, acceptance: marked, behaviour: [rounded], leftOut: [{ what: wrong.what, why: marked[1]!.unusable! }] });
+    expect(v.missing).toEqual([expect.stringMatching(/^Not tied to the request: fahrenheitToCelsius\(70\) \(was toCelsius\(70\)\): without the drafts 21.11111111111111, with the drafts 21.1/)]);
+    expect(checkEvidence([], marked)).toMatch(/check 2 could not be used \(it asks fahrenheitToCelsius\(70\) for 21.1/);
   });
 
   it("run 64, question-then-answer: a program's output change that the asked call's change explains is not a second fact, and a check on the call covers it", () => {

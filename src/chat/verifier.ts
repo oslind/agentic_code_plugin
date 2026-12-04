@@ -24,7 +24,7 @@ import { commandEventData } from "../worker/worker";
 import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } from "../coordinator/review";
 import { filesMentioning } from "../context/outline";
 import { conventionFilesOf, conventionsText } from "../skills/catalog";
-import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
+import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, renameChecks, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
 import { behaviourDiffs, newCalls, newResults, PROBE_FILE, probeCalls, ProbeFile, probeScript, programDiffs, programVariants, parseProbeOutput, renamedCalls } from "../coordinator/probe";
 import { unsourcedNumbers } from "../coordinator/sourced";
 import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, partsLeftOut, Proposal, proposeAcceptance, runsCheckScript, uselessBefore } from "../coordinator/acceptance";
@@ -356,7 +356,7 @@ export class Verifier {
     const c = await this.conversations.load(conversationId);
     const results = await this.runVerifyChecks(conversationId, workspaceRoot, runId, checks, signal, userMessagesOf(runScope(c.entries, runId)).join("\n"));
     signal.throwIfAborted();
-    const acceptance = await this.runAcceptance(conversationId, workspaceRoot, runId, signal);
+    const ranChecks = await this.runAcceptance(conversationId, workspaceRoot, runId, signal);
     signal.throwIfAborted();
     const run = await this.tasks.load(runId);
     // The latest review of each task: one that ended "not accepted" (sent back as often as allowed) holds "done".
@@ -391,6 +391,17 @@ export class Verifier {
     const newest = wholeRun(run.changes ?? []);
     const said = userMessagesOf(runScope(c.entries, runId)).join("\n");
     const catalog = await this.host.skills?.(workspaceRoot).catch(() => undefined);
+    // What the code does differently with the drafts, found by calling it (coordinator/probe.ts), and the numbers
+    // the drafts add from nowhere (coordinator/sourced.ts). Runs 57 and 58: six wrong results passed a reading.
+    const probed = await this.behaviourOf(conversationId, workspaceRoot, runId, run, newest, said, signal);
+    // A passing check that asks a renamed function for a new value asked for what a rename does not change (run 64,
+    // rename-everywhere): it is set aside for this round and the ones after, and its part is read only.
+    const acceptance = renameChecks(ranChecks, probed.behaviour);
+    const setAside = acceptance.filter((a, i) => a.unusable && !ranChecks[i]?.unusable);
+    if (setAside.length) {
+      this.host.log("info", `${setAside.length === 1 ? "A check" : `${setAside.length} checks`} written from the request cannot be used: ${setAside.map((a) => `check ${a.id} ${a.unusable}`).join("; ")}.`);
+      await this.tasks.setAcceptance(runId, (run.acceptance ?? []).filter((a) => !setAside.some((x) => x.id === a.id)), [...(run.acceptanceLeftOut ?? []), ...setAside.map((a) => ({ what: a.what, why: a.unusable! }))]);
+    }
     const ctx = {
       userMessages: userMessagesOf(runScope(c.entries, runId)),
       request: run.request,
@@ -409,12 +420,10 @@ export class Verifier {
       // a slip of the keyboard, failed on the missing script in both copies and was counted against the drafts).
       ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)).filter((f) => !runsCheckScript(f.line) && !(run.acceptance ?? []).some((a) => sameLine(a.command, f.line))), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
       ...(acceptance.length ? { acceptance } : {}),
-      // What the code does differently with the drafts, found by calling it (coordinator/probe.ts), and the numbers
-      // the drafts add from nowhere (coordinator/sourced.ts). Runs 57 and 58: six wrong results passed a reading.
-      ...(await this.behaviourOf(conversationId, workspaceRoot, runId, run, newest, said, signal)),
+      ...probed,
       // What the checks that ran say nothing about: a drafted file none of the passing ones is about, and a check
       // that was written for the request and could not be used. A result with either is not verified as a whole.
-      ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && a.files.includes(path))), leftOut: [...(run.acceptanceLeftOut ?? []), ...acceptance.filter((a) => a.unusable).map((a) => ({ what: a.what, why: a.unusable! }))] } : {}),
+      ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && !a.unusable && a.files.includes(path))), leftOut: [...(run.acceptanceLeftOut ?? []), ...acceptance.filter((a) => a.unusable).map((a) => ({ what: a.what, why: a.unusable! }))] } : {}),
       // And the project's trusted conventions, which the drafts have to follow and no check written from the user's
       // words is about (run 49, project-skill-trusted).
       ...(acceptance.length && newest.size ? { conventionFiles: conventionFilesOf(catalog) } : {}),
