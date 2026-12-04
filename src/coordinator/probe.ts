@@ -259,23 +259,6 @@ export function giveLine(g: NewResult, max = 160): string {
   return `${g.what} gives ${(g.now.length > max ? `${g.now.slice(0, max)}…` : g.now).replace(/\n/g, " ⏎ ")}`;
 }
 
-/**
- * The new functions' results the verifier did not account for: nothing it found and no missing item names the call,
- * or its function with the value. What the request asked ("newId() returns a UUID") names the call too, and says
- * nothing about the value, so it does not count.
- */
-export function unaccountedGives(gives: NewResult[], parts: { found: string }[], missing: string[]): NewResult[] {
-  const texts = [...parts.map((p) => p.found), ...missing].map(squeeze);
-  return gives.filter((g) => {
-    const key = squeeze(g.what);
-    const fn = squeeze(g.what.replace(/\(.*$/, ""));
-    // The value itself must be there, next to the call or the function's name. Naming the call is not reading the
-    // value: run 62 (no-new-packages) wrote "newId() function generating 32-hex UUID" into "found" and accepted it.
-    const value = squeeze(g.now.replace(/^"(.*)"$/s, "$1")).slice(0, 40);
-    const named = (t: string) => t.includes(key) || (fn.length >= 4 && t.includes(fn));
-    return !texts.some((t) => named(t) && t.includes(value.length ? value : key));
-  });
-}
 
 /**
  * For a rename the user asked for (`from` to `to`): the new name's calls, so `to(args)` with the drafts can be
