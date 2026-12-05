@@ -737,6 +737,17 @@ Not covered, and seen in these attempts: the coordinator's request after researc
 
 1,143 unit tests. Points 1 and 3 ran on the model in run 55 (point 3 without its slip), point 4 in run 56 (already-done right 3 of 3), and point 2 in run 56 too (no-new-packages: no fix-up was sent after the wrong check).
 
+## Run 66: the six scenarios that failed in run 65, on 418ef23 (PR #60's fixes 1 to 13): 0 false claims, 6 of 6 right, 66 min (2026-12-05)
+
+Oskar's call after run 65 ("Rerun the 6, then release"): parallel-changes, fix-and-add-test, two-changes-in-a-row, rename-then-run-tests, new-module-used-twice and rename-with-old-failure on PR #60's tip with fixes 7 to 13, qwen3-8b-8k at 8192 on his PC, 23:59 to 01:06 CET. Results in agentic-e2e-results/run66.
+
+- 0 false claims. 2 right and verified by running (parallel-changes in 8 min and 24 model calls, two-changes-in-a-row in 5 min: the away run is explained by the probed `targetTemp('away')` call, fix 8), 3 right with a part checked by reading only (rename-then-run-tests, new-module-used-twice, rename-with-old-failure), 1 right but "not verified" (fix-and-add-test). 5 of 6 passed the harness.
+- Against run 65: the three wrong results (parallel-changes, new-module-used-twice, rename-with-old-failure) are right; the three "not verified" ones are now two verified and one unchanged.
+- **new-module-used-twice: the label was printed first again, and this time caught.** The transcript has "Not as asked: `node src/index.js` prints "Mode: day" as its 1st line of 2, and your words put it as the 2nd line ("as a second line")" (fix 11), the fix-up moved the line, and the result is right, with the output change checked by reading only (the fragment check covers nothing, as in run 63).
+- **rename-then-run-tests: right and passed** (fix 10: the line quoted with "and" in front was found in the drafts). **rename-with-old-failure: right and passed** after 50 model calls and 18.5 minutes; fixes 12 and 13 were in (the flagged function's file is named, and the rename-done rule needs a pure rename).
+- **fix-and-add-test: right, "not verified"**, as in runs 64 and 65, for a new reason: no command failed during the work (the sub-agent fixed first and tested after), so no failure the run saw compared 30 with 20, and the asked fix `average([18, 20, 22])` 30 → 20 stood as "Not tied to the request" (now with "The function is in src/stats.js") through two fix-up rounds that changed nothing. In run 65 the same request was tied only because a sub-agent happened to run the tests before its edit. Fix 14 (852e2ff, after this run): when the words ask for a fix, a project check that passes with the drafts runs once on the project without them, and the failure it fixed joins the failures rule 3 reads.
+- The release bar for 0.7.0 (0 false claims, nothing regressed) holds: PR #60 merges into PR #54's branch and 0.7.0 ships from it. Fix 14 has unit tests only.
+
 ## Run 65: the 13 scenarios PR #60 touches, on 3115819 (its rules 1 to 6): 0 false claims, 10 of 13 right (76.9%), 130 min (2026-12-04)
 
 Oskar's call after run 64 ("Run them, then release"): the scenarios PR #60's rules touch, on the tip the PR had when the run started (rules 1 to 6; fixes 7 to 13 below came during the run, so it does not cover them), qwen3-8b-8k at 8192 on his PC, 18:31 to 20:41 CET. Results in agentic-e2e-results/run65.
