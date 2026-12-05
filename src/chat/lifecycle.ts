@@ -99,7 +99,7 @@ export function isActiveAgent(s: AgentState): boolean {
  * tasks while sub-agents run. A finished sub-agent does not mean the
  * coordinator is finished.
  */
-export type CoordinatorState = "idle" | "thinking" | "supervising" | "needs_you" | "stopping" | "finished" | "partial" | "stopped" | "failed";
+export type CoordinatorState = "idle" | "thinking" | "supervising" | "needs_you" | "stopping" | "finished" | "unverified" | "partial" | "stopped" | "failed";
 
 export const COORDINATOR_LABEL: Record<CoordinatorState, string> = {
   idle: "Ready",
@@ -108,6 +108,7 @@ export const COORDINATOR_LABEL: Record<CoordinatorState, string> = {
   needs_you: "Needs you",
   stopping: "Stopping",
   finished: "Finished",
+  unverified: "Done, not verified",
   partial: "Partly done",
   stopped: "Stopped",
   failed: "Failed",
@@ -118,7 +119,7 @@ export function coordinatorState(opts: {
   stopping: boolean;
   runningRun: boolean;
   waitingOnUser: boolean;
-  done?: "finished" | "partial" | "stopped" | "failed";
+  done?: "finished" | "unverified" | "partial" | "stopped" | "failed";
 }): CoordinatorState {
   if (opts.busy) {
     if (opts.stopping) return "stopping";

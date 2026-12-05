@@ -97,9 +97,15 @@ export interface ChatViewState {
   live?: Record<string, LiveItem>;
 }
 
-/** The bar at the bottom of the chat once a prompt is dealt with: green when finished. */
+/**
+ * The bar at the bottom of the chat once a prompt is dealt with: green when finished.
+ *
+ * "unverified" is work that is done as far as the extension can tell, with nothing run that shows it: the drafts
+ * were only read, or a check covered only a part. It is never shown as green. Green after a change is kept for a
+ * check that failed before the work and passes after it (claimOf in coordinator/verify.ts).
+ */
 export interface DoneBar {
-  status: "finished" | "partial" | "stopped" | "failed";
+  status: "finished" | "unverified" | "partial" | "stopped" | "failed";
   text: string;
   /** When the prompt was dealt with. */
   time?: string;

@@ -17,6 +17,11 @@ import { SkillsView } from "../skills/service";
 export interface ChatHost {
   /** A provider built from the current settings, scoped to the conversation's folder. */
   provider(workspaceRoot?: string): ModelProvider;
+  /**
+   * The separate model that verifies the work and checks research answers, when the user configured one
+   * (agentic.verification.model). Undefined or unset: the working model does it.
+   */
+  verifierProvider?(workspaceRoot?: string): ModelProvider | undefined;
   /** Short description of the model in use, shown in the chat. */
   modelLabel(workspaceRoot?: string): string;
   /** The workspace folder a new conversation's agents are confined to. */
@@ -61,6 +66,11 @@ export interface ChatHost {
     verify?: boolean;
     /** Most fix-up rounds when verification finds work left (from agentic.delegation.oversight). */
     verifyRounds?: number;
+    /**
+     * Whether the coordinator writes acceptance checks from the request before the work starts and runs them
+     * ("Done when", coordinator/acceptance.ts). One more model call per request. Unset: off.
+     */
+    acceptance?: boolean;
   };
   /** Folders linked, not copied, into a scratch copy of the project, such as node_modules. */
   scratchLinkDirs?(workspaceRoot: string): string[];
@@ -105,7 +115,7 @@ export interface RunHooks {
   /** A sub-agent's question to the coordinator. The coordinator answers, or asks the user. */
   askCoordinator: (task: Task, question: string, signal: AbortSignal) => Promise<CoordinatorReply>;
   /** The coordinator reviews a sub-agent's result (its report and drafts as diffs) before it counts as done. */
-  reviewResult?: (task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip) => Promise<ReviewVerdict>;
+  reviewResult?: (task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[]) => Promise<ReviewVerdict>;
   inbox: (taskId: string) => InboxMessage[];
   /** Called once the run has started, with what the coordinator may do to its sub-agents while it supervises them. */
   attach?: (control: RunControl) => void;

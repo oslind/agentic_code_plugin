@@ -18,8 +18,8 @@ describe("checkToolCall", () => {
     expect(checkToolCall({ tool: "write_file", path: ".git/config", content: "" }, { ...ctx, fileScope: ["**"] }).verdict).toBe("deny");
     expect(verdict({ tool: "read_file", path: "src/auth/.env" })).toBe("deny");
   });
-  it("lets sub-agents propose changes to sensitive files; the review decides", () => {
-    expect(verdict({ tool: "write_file", path: "package.json", content: "{}" })).toBe("allow");
+  it("asks before a sub-agent drafts a sensitive file, since checks would run with it (Gemini audit HIGH-1)", () => {
+    expect(verdict({ tool: "write_file", path: "package.json", content: "{}" })).toBe("ask");
     expect(isSensitivePath("package.json")).toBe(true);
     for (const f of ["Makefile", "sub/CMakeLists.txt", "pyproject.toml", "setup.py", "tox.ini", "justfile", "Taskfile.yml", "build.gradle", "build.gradle.kts", "pom.xml", "Cargo.toml", "Dockerfile", "BUILD.bazel", "pkg/BUILD", "WORKSPACE", "MODULE.bazel", "defs.bzl", "SConstruct", "lib/SConscript", "Jenkinsfile", "azure-pipelines.yml"]) {
       expect(isSensitivePath(f), f).toBe(true);
@@ -60,5 +60,13 @@ describe("reopened sub-agents", () => {
     // Its file scope and the protected files still hold.
     expect(checkToolCall({ ...write, path: "README.md" }, { ...ctx, followUp: true }).verdict).toBe("deny");
     expect(checkToolCall({ ...write, path: "src/.env" }, { ...ctx, followUp: true }).verdict).toBe("deny");
+  });
+});
+
+describe("the scripts of a run's acceptance checks", () => {
+  it("can never be drafted by a sub-agent, whatever its files are", () => {
+    for (const f of [".agentic-check-1.cjs", ".agentic-check-2.mjs", ".agentic-check-3.py", "sub/.agentic-check-1.cjs"]) expect(isProtectedPath(f), f).toBe(true);
+    expect(isProtectedPath("agentic-check.js")).toBe(false);
+    expect(checkToolCall({ tool: "write_file", path: ".agentic-check-1.cjs", content: "process.exit(0)" }, { fileScope: ["**"], allowedChecks: [] }).verdict).toBe("deny");
   });
 });

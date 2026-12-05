@@ -218,8 +218,15 @@ export class ChatController {
    * Shows, accepts or rejects a pending change from the chat. Without a path,
    * accepts or rejects every pending change of that run's task (or the whole run).
    */
-  review(runId: string, action: ReviewAction, filePath?: string, taskId?: string, choice?: ConflictChoice): Promise<void> {
-    return this.drafts.review(runId, action, filePath, taskId, choice);
+  async review(runId: string, action: ReviewAction, filePath?: string, taskId?: string, choice?: ConflictChoice): Promise<void> {
+    try {
+      await this.drafts.review(runId, action, filePath, taskId, choice);
+    } finally {
+      // "Accepted …" and "Reverted …" are written to the chat from the store's log, in a queue of their own. Without
+      // this wait the review was over before its own line was in the chat, and whoever asked for the state right
+      // after saw the file changed and nothing said about it.
+      await this.s.settle();
+    }
   }
 
   /**
@@ -339,6 +346,12 @@ export class ChatController {
   async resumeRun(runId: string): Promise<void> {
     await this.ready;
     return this.runLoop.resumeRun(runId);
+  }
+
+  /** Retries a chat run's failed tasks (or the given ones) through the chat, with its review, budget and verification. */
+  async retryTasks(runId: string, taskIds?: string[]): Promise<void> {
+    await this.ready;
+    return this.runLoop.retryTasks(runId, taskIds);
   }
 
   /** Whether a run was started from a chat conversation. */
