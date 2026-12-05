@@ -46,6 +46,8 @@ export interface BehaviourDiff {
   now: string;
   /** Arguments the same program was run with that showed the same change (the same lines gone and added): one fact. */
   also?: string[];
+  /** For a call, the module the function is in: the file a fix-up for this change is about. */
+  file?: string;
 }
 
 const CODE_PATH = /\.(c|m)?js$/i;
@@ -177,7 +179,8 @@ export interface ProbeFile {
  * every literal argument list the project or the user's words call it with. A function that exists only with the
  * drafts is new: there is nothing to compare it with, so it is left out, except the new name of a rename the user
  * asked for (`said`), which renamedCalls pairs with the old one. `sources` are the project's texts to read calls
- * from (its files before the run and the drafts); calls in the user's own words (`said`) count too.
+ * from (its files before the run, the drafts and the checks written from the user's words); calls in the user's own
+ * words (`said`) count too, and so does each string a one-parameter function's module compares with.
  */
 export function probeCalls(files: ProbeFile[], sources: string[], said?: string, maxPerFile = 12): ProbeCall[] {
   const out: ProbeCall[] = [];
@@ -193,7 +196,12 @@ export function probeCalls(files: ProbeFile[], sources: string[], said?: string,
       const callers = name === "*" ? [...new Set(sources.flatMap((s) => [...s.matchAll(new RegExp(`(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*require\\s*\\(\\s*['"][./]*(?:[\\w-]+/)*${stem.replace(/[$]/g, "\\$")}(?:\\.(?:c|m)?js)?['"]\\s*\\)`, "g"))].map((m) => m[1]!)))] : [name];
       const params = name === "*" ? undefined : (declaredParams(f.now, name) ?? declaredParams(f.before ?? "", name));
       const fromWords = said ? callers.flatMap((c) => literalArgs([said], c)).filter((a) => a !== "" || !params) : [];
-      const argLists = [...new Set([...callers.flatMap((c) => literalArgs(sources, c)), ...fromWords])];
+      // A function of one parameter is also called with each string its module compares with (`mode === 'away'`), as
+      // the program is run with them (programVariants). Run 65, parallel-changes: the drafts gave targetTemp an 'away'
+      // mode, `node src/index.js away` printed 16 and was a fact of its own with no call behind it, since nothing in
+      // the project or the user's words called targetTemp('away'); the fix-up chasing it broke index.js.
+      const compared = params === 1 ? comparedStrings([f.before ?? "", f.now]).filter((v) => !v.includes("'")).map((v) => `'${v}'`) : [];
+      const argLists = [...new Set([...callers.flatMap((c) => literalArgs(sources, c)), ...fromWords, ...compared])];
       for (const args of argLists) {
         if (count >= maxPerFile) break;
         out.push({ id: `c${++n}`, file: f.path, name, args });
@@ -360,12 +368,12 @@ export function behaviourDiffs(calls: ProbeCall[], before: ProbeResult[], now: P
     if (paired.has(c.id)) continue;
     const was = shown(b.get(c.id));
     const is = shown(n.get(c.id));
-    if (differs(was, is)) out.push({ what: callLabel(c), before: was, now: is! });
+    if (differs(was, is)) out.push({ what: callLabel(c), before: was, now: is!, file: c.file });
   }
   for (const p of renamed) {
     const was = shown(b.get(p.from.id));
     const is = shown(n.get(p.to.id));
-    if (differs(was, is)) out.push({ what: `${callLabel(p.to)} (was ${callLabel(p.from)})`, before: was, now: is! });
+    if (differs(was, is)) out.push({ what: `${callLabel(p.to)} (was ${callLabel(p.from)})`, before: was, now: is!, file: p.to.file });
   }
   return out;
 }
@@ -415,6 +423,40 @@ export function programDiffs(runs: { line: string; before?: { passed: boolean; o
   return sameChangeOnce(out);
 }
 
+/**
+ * A program's output change that a function's change for the same input accounts for. Run 64, question-then-answer:
+ * the user asked for night to lower the target by 4 instead of 3, `targetTemp('night')` went 18 → 17 and so did what
+ * `node src/index.js night` prints; the verifier tied the call to the request and not the run, and two fix-up rounds
+ * chased the run (parallel-changes, `away` → 16, the same). The run's arguments must be the call's arguments, and the
+ * lines added must be the lines gone with the call's old value replaced by its new one, as whole words, and nothing
+ * else changed: run 64, parallel-changes, a fix-up made `node src/index.js away` print "Target: 16 C (289.15 K)", the
+ * asked 16 and an unasked Kelvin display, which the call's change does not explain. A change with no such call behind
+ * it (run 58: night printed the day target) stays a fact of its own.
+ */
+export function explainedBy(program: BehaviourDiff, byCalls: BehaviourDiff[]): BehaviourDiff | undefined {
+  const line = /^`(.+)` prints$/.exec(program.what)?.[1];
+  if (!line) return undefined;
+  const bare = (t: string) => t.trim().replace(/^(['"`])(.*)\1$/s, "$2");
+  const args = line.split(/\s+/).slice(2).map(bare);
+  const was = program.before.split("\n");
+  const is = program.now.split("\n");
+  const gone = was.filter((l) => !is.includes(l)).join("\n");
+  const added = is.filter((l) => !was.includes(l)).join("\n");
+  if (!gone || !added) return undefined;
+  const squeeze = (t: string) => t.replace(/\s+/g, " ").trim();
+  const usable = (value: string) => value.length > 0 && !value.startsWith("threw: ");
+  const swapped = (text: string, from: string, to: string) => text.replace(new RegExp(`(?<![\\w.])${from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.])`, "g"), to);
+  return byCalls.find((f) => {
+    const call = /^([A-Za-z_$][\w$]*)\((.*?)\)(?: \(was .*\))?$/.exec(f.what);
+    if (!call) return false;
+    const callArgs = call[2]!.split(",").map((a) => bare(a)).filter(Boolean);
+    const sameInput = args.length ? args.every((a) => callArgs.includes(a)) : callArgs.length === 0;
+    const from = bare(f.before);
+    const to = bare(f.now);
+    return sameInput && usable(from) && usable(to) && from !== to && squeeze(swapped(gone, from, to)) === squeeze(added);
+  });
+}
+
 /** The lines `now` has that `before` lacks and the other way round, in order: what a change did, whatever else was printed. */
 function changeOf(d: BehaviourDiff): string {
   const a = d.before.split("\n");
@@ -434,10 +476,66 @@ export function sameChangeOnce(diffs: BehaviourDiff[]): BehaviourDiff[] {
   for (const d of diffs) {
     const m = /^`(node\s+\S+)(?:\s+(.+))?` prints$/.exec(d.what);
     const base = m?.[2] ? out.find((o) => o.what === `\`${m[1]}\` prints`) : undefined;
-    if (base && m?.[2] && changeOf(base) === changeOf(d)) (base.also ??= []).push(m[2]);
+    if (base && m?.[2] && (changeOf(base) === changeOf(d) || sameChangeFor(base, d))) (base.also ??= []).push(m[2]);
     else out.push({ ...d });
   }
   return out;
+}
+
+/**
+ * The same change seen with another input: the lines gone differ only where the two runs printed values that depend
+ * on the input (21 and 18, the day and night targets), and the lines added differ only by those same values (21.0 °C
+ * and 18.0 °C). Run 64, new-module-used: "Use formatTemp in src/index.js to print the target" changed every mode's
+ * line the same way; the night run was its own fact nobody tied (the request names no mode), and a fix-up "put back"
+ * the night output by breaking the argument, so the final code printed the day target for night.
+ * Not when the lines added are the same although the lines gone differed (run 58: night printed the day target): the
+ * value that depended on the input is gone, and that is a change of its own.
+ */
+export function sameChangeFor(base: BehaviourDiff, d: BehaviourDiff): boolean {
+  const lines = (x: BehaviourDiff) => {
+    const a = x.before.split("\n");
+    const b = x.now.split("\n");
+    return { gone: a.filter((l) => !b.includes(l)).map((l) => l.trim().split(/\s+/)), added: b.filter((l) => !a.includes(l)).map((l) => l.trim().split(/\s+/)) };
+  };
+  const p = lines(base);
+  const q = lines(d);
+  if (!p.gone.length || p.gone.length !== q.gone.length || p.added.length !== q.added.length) return false;
+  // What the input changed before the drafts: the words where the two runs' gone lines differ ("day:" and "night:"
+  // are the words day and night), one value each.
+  const core = (t: string) => t.replace(/^[^\w°]+|[^\w°]+$/g, "");
+  const values = new Map<string, string>();
+  for (let i = 0; i < p.gone.length; i++) {
+    const a = p.gone[i]!;
+    const b = q.gone[i]!;
+    if (a.length !== b.length) return false;
+    for (let j = 0; j < a.length; j++) {
+      if (a[j] === b[j]) continue;
+      const from = core(a[j]!);
+      const to = core(b[j]!);
+      if (!from || !to || from === to || (values.has(from) && values.get(from) !== to)) return false;
+      values.set(from, to);
+    }
+  }
+  if (!values.size) return false;
+  const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const withInput = (token: string) => {
+    let out = token;
+    for (const [from, to] of values) out = out.replace(new RegExp(`(?<![\\w.°])${esc(from)}(?![\\w°])`, "g"), to);
+    return out;
+  };
+  // The lines added must differ exactly where those values show, each as the other input's value.
+  let shown = false;
+  for (let i = 0; i < p.added.length; i++) {
+    const a = p.added[i]!;
+    const b = q.added[i]!;
+    if (a.length !== b.length) return false;
+    for (let j = 0; j < a.length; j++) {
+      if (a[j] === b[j]) continue;
+      if (withInput(a[j]!) !== b[j]) return false;
+      shown = true;
+    }
+  }
+  return shown;
 }
 
 const squeeze = (t: string) => t.replace(/\s+/g, "").toLowerCase();

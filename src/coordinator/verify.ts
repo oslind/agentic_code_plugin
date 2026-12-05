@@ -1,4 +1,4 @@
-import { asksToFixFailures, failureLines, withAssertNotes } from "../checks/failures";
+import { asksToFixFailures, comparedValues, failureLines, withAssertNotes } from "../checks/failures";
 import { z } from "zod";
 import { CheckResult, checkStatus } from "../checks/runner";
 import { toPlainText } from "../checks/terminalText";
@@ -7,7 +7,8 @@ import { dataBlock, DATA_REMINDER, DATA_RULE } from "../context/untrusted";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { draftProblemsOf } from "../changes/moduleStyle";
 import { AcceptanceRun, unmetWhy } from "./acceptance";
-import { BehaviourDiff, diffLine, giveLine, NewResult, unaccountedDiffs } from "./probe";
+import { BehaviourDiff, diffLine, explainedBy, giveLine, NewResult, unaccountedDiffs } from "./probe";
+import { printingFiles, programFile, saysPrints } from "./expectedOutput";
 import { unaccountedNumbers, Unsourced, unsourcedLine } from "./sourced";
 import { ChatMessage, ModelProvider } from "../providers/types";
 
@@ -120,6 +121,12 @@ export interface VerifyContext {
   /** Failed commands that could not be compared with the project without the drafts (not approved, or nothing to compare). */
   uncomparedFailures?: { line: string; output: string }[];
   /**
+   * The end of the output of every command that failed during the run, as the chat shows it: a sub-agent's test run
+   * before or after its edits, a check of an earlier round. Untrusted. With the failures the other fields hold, these
+   * are where a fix request's failure is seen (fixOfFailure).
+   */
+  failedOutputs?: string[];
+  /**
    * Commands that ran without failing on all drafts together and printed something else than on the project
    * without the drafts (`before` is undefined when there was nothing to compare with). Their output is untrusted.
    */
@@ -218,7 +225,7 @@ export interface Verification {
  * passes on all drafts together. Empty for work that is not verified, and for work only a model read.
  */
 export function verifiedByRunning(v: Pick<Verification, "verified" | "acceptance"> | undefined): AcceptanceRun[] {
-  return v?.verified ? (v.acceptance ?? []).filter((a) => a.passed) : [];
+  return v?.verified ? (v.acceptance ?? []).filter((a) => a.passed && !a.unusable) : [];
 }
 
 /**
@@ -374,7 +381,7 @@ export function checkTail(c: CheckResult, max = 1500): string {
 /** How the work was verified, in plain words, from facts only. */
 export function checkEvidence(checks: CheckResult[], acceptance: AcceptanceRun[] = []): string {
   const own = acceptance.length
-    ? `I ran ${acceptance.length === 1 ? "the check" : `the ${acceptance.length} checks`} written from your request before the work started, on a copy of the project with all drafts together (not sandboxed: a check runs as you): ${acceptance.map((a) => `check ${a.id} ${a.passed ? "passes now and failed before the work" : a.unusable ? `could not be used (${a.unusable})` : "still fails"}`).join(", ")}.`
+    ? `I ran ${acceptance.length === 1 ? "the check" : `the ${acceptance.length} checks`} written from your request before the work started, on a copy of the project with all drafts together (not sandboxed: a check runs as you): ${acceptance.map((a) => `check ${a.id} ${a.unusable ? `could not be used (${a.unusable})` : a.passed ? "passes now and failed before the work" : "still fails"}`).join(", ")}.`
     : "";
   if (checks.length === 0) return own ? `${own} No other checks are set up for this project.` : "No checks are set up for this project, so nothing was run; I read the drafts against your request.";
   const parts = checks.map((c) => `${checkName(c.name)} ${checkStatus(c)}`);
@@ -412,7 +419,7 @@ export function buildVerifyMessages(ctx: VerifyContext, contextWindow: number): 
 
   const evidence: string[] = [];
   // What was run goes first: it is the one thing here that nobody had to read right.
-  const ran = (ctx.acceptance ?? []).filter((a) => a.passed);
+  const ran = (ctx.acceptance ?? []).filter((a) => a.passed && !a.unusable);
   if (ran.length) {
     const shown = ran.map((a) => `check ${a.id} (failed before the work, passes on all drafts together): ${a.what}\n$ ${a.command}${a.prints ? `\nIts output contains: ${a.prints}` : ""}${a.code ? `\n${a.code.trim()}` : ""}`).join("\n\n");
     evidence.push(
@@ -619,7 +626,20 @@ export function notInDrafts(found: string, drafts: string, outputs: string[] = [
   const strip = (t: string) => t.replace(/^\+\s*/, "").replace(/^[{}();,\s]+|[{}();,\s]+$/g, "");
   const have = squeeze([drafts.split("\n").filter((l) => !/^-(?!-)/.test(l.trim())).map((l) => l.replace(/^\s*\+\s?/, "")).join("\n"), ...outputs].join("\n"));
   // A quote mark that closes the whole quote is not part of the line.
-  const there = (piece: string) => squeeze(piece).length < 8 || have.includes(squeeze(piece)) || have.includes(squeeze(piece.replace(/["'`]+$/, "")));
+  const whole = (piece: string) => squeeze(piece).length < 8 || have.includes(squeeze(piece)) || have.includes(squeeze(piece.replace(/["'`]+$/, "")));
+  // Run 65, rename-then-run-tests: two code lines joined with prose, "function fahrenheitToCelsius(f) {...} and
+  // module.exports = { fahrenheitToCelsius };", and the second piece was looked for with its "and". Plain words in
+  // front of a line that is there, whole, are prose; the line itself must still be in the drafts.
+  const afterProse = (piece: string) => {
+    const words = piece.trim().split(/\s+/);
+    for (let i = 1; i <= Math.min(4, words.length - 1); i++) {
+      if (!/^[A-Za-z]+[,:;]?$/.test(words[i - 1]!)) return false;
+      const rest = strip(words.slice(i).join(" "));
+      if (squeeze(rest).length >= 8 && whole(rest)) return true;
+    }
+    return false;
+  };
+  const there = (piece: string) => whole(piece) || afterProse(piece);
   const inParts = (piece: string) => {
     const parts = piece.split(/\s+\+\s+/).map(strip).filter((p) => squeeze(p).length >= 8);
     return parts.length > 1 && parts.every(there);
@@ -717,13 +737,38 @@ export function confirmedBy(sources: string[]): (found: string) => boolean {
 
 export function guardVerification(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "unchecked" | "leftOut" | "conventionFiles" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; before?: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[]; failedOutputs?: string[] },
 ): Omit<Verification, "thinking"> {
   // What a new function gives, and what the code does differently, count as covered only when a passing check shows
   // the value or the output itself (coveredByCheck). A reader that copied the value has still read it: run 61,
   // no-new-packages, read 24 hex characters as "a UUID"; run 62 read 32 as one; run 63, new-module-used-twice,
   // quoted "Mode: day" printed first and wrote "as second line". Reading does not make a bar green.
   return { ...coverageOf(ctx), ...guardByRules(d, ctx) };
+}
+
+/**
+ * A rename changes no value. A passing check that asks the renamed function for a value its old name did not give
+ * for the same input asks for a change the request did not, and a sub-agent will bend the code to pass it: run 64,
+ * rename-everywhere, check 2 asserted fahrenheitToCelsius(70) is 21.1 (index.js's one-decimal display of 21.111…),
+ * the rename task rounded the formula, and the check then covered the probe's fact. Runs 57, 61 and 63 saw the same
+ * rounding on the two other rename scenarios. Such a check is unusable: its part is read only, it covers nothing,
+ * and it is not chased when it fails after the value is put back.
+ */
+export function renameChecks(acceptance: AcceptanceRun[], behaviour: BehaviourDiff[] | undefined): AcceptanceRun[] {
+  const squeeze = (t: string) => t.replace(/\s+/g, "");
+  const bare = (t: string) => squeeze(t.replace(/^"(.*)"$/s, "$1"));
+  const renames = (behaviour ?? []).flatMap((d) => {
+    const m = /^([A-Za-z_$][\w$]*)\((.*?)\) \(was ([A-Za-z_$][\w$]*)\((.*?)\)\)$/.exec(d.what);
+    return m && !d.now.startsWith("threw: ") ? [{ to: m[1]!, args: m[2]!, from: m[3]!, before: d.before, now: d.now }] : [];
+  });
+  if (!renames.length) return acceptance;
+  return acceptance.map((a) => {
+    if (!a.passed || a.unusable || a.code === undefined) return a;
+    const script = a.code;
+    const code = squeeze(script);
+    const r = renames.find((x) => new RegExp(`(?<![\\w$])${x.to.replace(/[$]/g, "\\$")}\\s*\\(`).test(script) && code.includes(`${x.to}(${squeeze(x.args)})`) && bare(x.now).length > 0 && code.includes(bare(x.now)));
+    return r ? { ...a, unusable: `it asks ${r.to}(${r.args}) for ${r.now}, which ${r.from}(${r.args}) gave as ${r.before}: a rename changes no value` } : a;
+  });
 }
 
 /**
@@ -734,7 +779,7 @@ export function guardVerification(
  */
 export function coveredByCheck(d: BehaviourDiff, acceptance: AcceptanceRun[] | undefined): boolean {
   const squeeze = (t: string) => t.replace(/\s+/g, "");
-  const passing = (acceptance ?? []).filter((a) => a.passed);
+  const passing = (acceptance ?? []).filter((a) => a.passed && !a.unusable);
   // What the check asked for, in its expected text and its script. A check shows a change only when that holds the
   // new result itself: run 63, new-module-used-twice, check 2 ran `node src/index.js` and asked for "Mode:", the
   // label was printed first instead of second, the check covered the whole output and the bar went green. A
@@ -758,14 +803,110 @@ function coverageOf(ctx: Pick<VerifyContext, "acceptance" | "unchecked" | "leftO
     ...(ctx.unchecked?.length ? { unchecked: ctx.unchecked } : {}),
     ...(ctx.leftOut?.length ? { leftOut: ctx.leftOut } : {}),
     ...(ctx.conventionFiles?.length ? { conventionFiles: ctx.conventionFiles } : {}),
-    ...(ctx.behaviour?.length ? { behaviour: ctx.behaviour.map((d) => ({ ...d, covered: coveredByCheck(d, ctx.acceptance) })) } : {}),
+    ...(ctx.behaviour?.length
+      ? { behaviour: ctx.behaviour.map((d) => ({ ...d, covered: coveredByCheck(d, ctx.acceptance) || explainedBy(d, ctx.behaviour!.filter((f) => f !== d && coveredByCheck(f, ctx.acceptance))) !== undefined })) }
+      : {}),
     ...(ctx.gives?.length ? { gives: ctx.gives.map((g) => ({ ...g, covered: coveredByCheck({ what: g.what, before: "", now: g.now }, ctx.acceptance) })) } : {}),
   };
 }
 
+/** A probed value without the quotes JSON puts around a string. */
+const bareValue = (t: string) => t.trim().replace(/^(['"`])(.*)\1$/s, "$2");
+
+const FIX_WORDS = "fix|fixes|repair|debug|correct|fixa|laga|rätta|åtgärda";
+
+/**
+ * Whether the user's words ask for a fix: of failures (asksToFixFailures), or of a named function ("Fix average()
+ * in src/stats.js"). What fixOfFailure needs a seen failure for, so the verifier runs the project's checks on the
+ * project without the drafts when this holds (run 66, fix-and-add-test: the project's test failed before the work and
+ * passed with the drafts, no command failed during the work, and the asked fix stood as "Not tied to the request").
+ */
+export function asksForFix(words: string | undefined): boolean {
+  if (!words) return false;
+  return asksToFixFailures(words) || new RegExp(`\\b(?:${FIX_WORDS})\\b[^.!?\\n]*(?<![\\w$])[A-Za-z_$][\\w$]*\\(`, "i").test(words);
+}
+
+/**
+ * A change that turns a failure's actual value into the value the failing test expected, when fixing failures is what
+ * the user asked (asksToFixFailures, or a fix that names the function): the asked fix, seen in the code. The failure
+ * is the user's words for the value. Run 64, fix-and-add-test: "Fix average() in src/stats.js, and add a test…", the
+ * project's test wanted 20 and got 30 before the run, the drafts give 20, and three verifications quoted the fix as
+ * code ("+ return sum / readings.length") with no value, so "average([18, 20, 22]): without the drafts 30, with the
+ * drafts 20" was tied to nothing and two fix-up rounds had nothing to change on right work.
+ * Only a failure whose actual value is what the code gave without the drafts counts: a failure the drafts caused
+ * names the values the other way round (the code gives the new value, the test still wants the old one), and a test
+ * that merely fails the same way as before names neither. The failures looked at are the ones the run saw: a check
+ * written from the request on the project before the run, the project's checks that failed before, and every
+ * command that failed during the run. Not a request that does not ask for a fix: there an old failure is not the
+ * work (old-failure-not-asked), and a change that happens to fix it stays untied.
+ */
+export function fixOfFailure(d: BehaviourDiff, words: string[] | undefined, failures: string[]): boolean {
+  if (!words?.length || d.now.startsWith("threw: ") || d.before.startsWith("threw: ")) return false;
+  const said = words.join("\n");
+  const name = /^([A-Za-z_$][\w$]*)\(/.exec(d.what)?.[1];
+  const named = name !== undefined && new RegExp(`\\b(?:${FIX_WORDS})\\b[^.!?\\n]*(?<![\\w$])${name.replace(/[$]/g, "\\$")}(?![\\w$])`, "i").test(said);
+  if (!asksToFixFailures(said) && !named) return false;
+  const before = bareValue(d.before);
+  const now = bareValue(d.now);
+  if (!before || !now || before === now) return false;
+  return failures.some((f) => comparedValues(f).some((v) => v.actual === before && v.expected === now));
+}
+
+const nth = (n: number) => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "th" : n % 10 === 1 ? "st" : n % 10 === 2 ? "nd" : n % 10 === 3 ? "rd" : "th"}`;
+
+const PLACE_WORDS: Record<string, number | "last"> = { first: 1, "1st": 1, första: 1, second: 2, "2nd": 2, andra: 2, third: 3, "3rd": 3, tredje: 3, fourth: 4, "4th": 4, fjärde: 4, fifth: 5, "5th": 5, femte: 5, last: "last", sista: "last" };
+
+/**
+ * The one place the user's words give a printed line ("as a second line", "on the last line", "som sista rad"), in a
+ * sentence that says something is printed. None when the words give no place, or more than one.
+ */
+export function askedPlace(words: string): { n: number | "last"; said: string } | undefined {
+  const found: { n: number | "last"; said: string }[] = [];
+  for (const sentence of words.split(/(?<=[.!?])\s+|\n+/)) {
+    if (!saysPrints(sentence)) continue;
+    for (const m of sentence.matchAll(/\b(?:as|on|in|at|som|på)\s+(?:(?:a|an|the|its|en|den|dess)\s+)?(first|second|third|fourth|fifth|last|1st|2nd|3rd|4th|5th|\d+(?:st|nd|rd|th)|första|andra|tredje|fjärde|femte|sista)\s+(?:line|row|rad(?:en)?)\b/gi)) {
+      const key = m[1]!.toLowerCase();
+      const n = PLACE_WORDS[key] ?? Number(/^\d+/.exec(key)?.[0]);
+      if (n === "last" || (Number.isInteger(n) && n >= 1)) found.push({ n, said: m[0]! });
+    }
+  }
+  if (!found.length || found.some((f) => f.n !== found[0]!.n)) return undefined;
+  return found[0];
+}
+
+/**
+ * Where the user's words put a printed line, against where the program printed it. Runs 58, 62, 63 and 65,
+ * new-module-used-twice: "Print label() as a second line in src/index.js; keep the line it prints now", the drafts
+ * printed the new line first and the old line second, the check written from the request asked only that "Mode:"
+ * appears (a fragment, so it covers nothing), and the reader quoted the output and wrote "as second line" with the
+ * part met. The probe has the output as a whole, so the place of the one added line is a fact of the run, and a
+ * line in another place than the words give is not as asked, whatever was read. Only when the words give one place
+ * in a sentence about printing, the program runs the file the words name (when they name one), and exactly one line
+ * was added; anything less certain is left to the reader.
+ */
+export function misplacedLine(d: BehaviourDiff, words: string[] | undefined): string | undefined {
+  const program = /^`(.+)` prints$/.exec(d.what)?.[1];
+  if (!program || !words?.length || d.now.startsWith("threw: ") || d.before.startsWith("threw: ")) return undefined;
+  const said = words.join("\n");
+  const place = askedPlace(said);
+  if (!place) return undefined;
+  const named = printingFiles(said);
+  const file = programFile(program);
+  if (named.length && (!file || !named.some((n) => file === n || file.endsWith(`/${n}`) || n.endsWith(`/${file}`)))) return undefined;
+  const before = d.before.split("\n");
+  const now = d.now.split("\n");
+  const added = now.map((line, i) => ({ line, i })).filter((x) => !before.includes(x.line));
+  if (added.length !== 1) return undefined;
+  const at = added[0]!.i + 1;
+  const want = place.n === "last" ? now.length : place.n;
+  if (at === want) return undefined;
+  const asked = place.n === "last" ? "as the last line" : `as the ${nth(place.n)} line`;
+  return `Not as asked: \`${program}\` prints ${JSON.stringify(added[0]!.line.trim().slice(0, 80))} as its ${nth(at)} line of ${now.length}, and your words put it ${asked} ("${place.said}"). Move that line there; keep every line the program printed before, in its place.`;
+}
+
 function guardByRules(
   d: Omit<VerifyDecision, "parts"> & { parts?: VerifyDecision["parts"] },
-  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[] },
+  ctx: Pick<VerifyContext, "checks" | "tasks" | "programRuns" | "noDrafts" | "unchangedFiles" | "acceptance" | "behaviour" | "gives" | "unsourced"> & { drafts?: string; userMessages?: string[]; request?: string; failedCommands?: { line: string; output: string; before?: string; asBefore?: boolean }[]; preexistingFailures?: { line: string; output: string }[]; failedOutputs?: string[] },
 ): Omit<Verification, "thinking"> {
   // A check written from the request that still fails on the drafts: missing work whatever anyone read. One that
   // failed inside its own code (unusable) is nobody's missing work: that part is checked by reading only.
@@ -795,7 +936,7 @@ function guardByRules(
   // quoting "+  'average of empty array': …", a line from an earlier round that was no longer in the drafts. A line
   // quoted as added ("+ …") must be in the drafts; a part whose quote is not there is not met.
   // A passing acceptance check counts as an output: a part may be shown by the check's own line.
-  const outputs = [...ctx.checks.map((c) => c.output), ...(ctx.failedCommands ?? []).map((c) => c.output), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.programRuns ?? []).map((r) => r.now), ...(ctx.acceptance ?? []).filter((a) => a.passed).map((a) => `${a.what}\n${a.command}\n${a.code ?? ""}\n${a.output}`)];
+  const outputs = [...ctx.checks.map((c) => c.output), ...(ctx.failedCommands ?? []).map((c) => c.output), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.programRuns ?? []).map((r) => r.now), ...(ctx.acceptance ?? []).filter((a) => a.passed && !a.unusable).map((a) => `${a.what}\n${a.command}\n${a.code ?? ""}\n${a.output}`)];
   const misquoted = parts.filter((p) => p.met && notInDrafts(p.found, ctx.drafts ?? "", outputs).length > 0);
   // Run 20, rename-then-run-tests: "run the tests to check nothing broke" was marked not met with "4 passed, 1 failed",
   // and the one failure was there before the request. With no new failure by rule, a part that is unmet only because
@@ -823,11 +964,34 @@ function guardByRules(
   // fails closed, like a check that fails, and a fix-up puts the old behaviour back or the user hears of it.
   // A difference a passing check exercises was shown right by a run (the check is written from the user's words), so
   // it needs no reading. The rest the verifier must tie to the request, or it stands as unasked.
-  const unasked = unaccountedDiffs((ctx.behaviour ?? []).filter((x) => !coveredByCheck(x, ctx.acceptance)), parts, missing);
-  const madeUp = unaccountedNumbers(ctx.unsourced ?? [], parts, missing);
+  // A program's output change that a tied or covered call's change for the same input explains is that change seen
+  // again, not a second fact (run 64: `node src/index.js night` printed 17 once targetTemp('night') gave 17).
+  // A change that is the fix the user asked for, by the failure it fixes (fixOfFailure), is accounted for too.
+  const seenFailures = [...(ctx.acceptance ?? []).map((a) => a.before), ...ctx.checks.flatMap((c) => [...(c.failedBefore === "before" ? [c.output] : c.oldFailures ?? []), ...(c.fixedBefore ? [c.fixedBefore] : [])]), ...(ctx.preexistingFailures ?? []).map((c) => c.output), ...(ctx.failedCommands ?? []).flatMap((c) => [c.before ?? "", c.asBefore ? c.output : ""]), ...(ctx.failedOutputs ?? [])].filter((f) => f.length > 0);
+  // The fix seen with another input is the same fix: run 65, fix-and-add-test, the failing test compared average([18, 20,
+  // 22]) as 30 with 20, and the sub-agent's new test called average([10, 10, 10]), 15 → 10 with the drafts, which no
+  // failure had named. A function the asked fix changed is changed for every input.
+  const untied = unaccountedDiffs((ctx.behaviour ?? []).filter((x) => !coveredByCheck(x, ctx.acceptance)), parts, missing);
+  const fnOf = (x: BehaviourDiff) => /^([A-Za-z_$][\w$]*)\(/.exec(x.what)?.[1];
+  const fixedFns = new Set(untied.filter((x) => fixOfFailure(x, ctx.userMessages, seenFailures)).map(fnOf));
+  const unaccounted = untied.filter((x) => !fixedFns.has(fnOf(x)));
+  const accounted = (ctx.behaviour ?? []).filter((x) => !unaccounted.includes(x));
+  const unasked = unaccounted.filter((x) => !explainedBy(x, accounted));
+  // A number the code gives for a call tied to the request (an accounted difference's new value) comes from the request
+  // through the code, not from nowhere. Run 64, old-test-pins-value: "lower the target by 4 degrees instead of 3" made
+  // targetTemp('night') 17, the check written from the request asserted it, and the test's 17 (21 - 4, written in
+  // neither the words nor the files) was held against right work as "not from the request or the project".
+  const given = new Set(accounted.map((x) => bareValue(x.now)).filter((v) => /^-?\d+(?:\.\d+)?$/.test(v)).flatMap((v) => [v, String(Number(v))]));
+  const madeUp = unaccountedNumbers(ctx.unsourced ?? [], parts, missing)
+    .map((u) => ({ ...u, numbers: u.numbers.filter((n) => !given.has(n) && !given.has(String(Number(n)))) }))
+    .filter((u) => u.numbers.length > 0);
+  // Where the words put a printed line, against where the program printed it (misplacedLine): a fact of the run,
+  // whatever the reader tied the output to.
+  const misplaced = (ctx.behaviour ?? []).flatMap((x) => { const m = misplacedLine(x, ctx.userMessages); return m ? [m] : []; });
   const forced: string[] = [
     ...unmetChecks.map((a) => `Make check ${a.id} pass (${one(a.what, 160)}): \`${a.command.slice(0, 100)}\`${a.files.length ? `, which is about ${a.files.slice(0, 3).join(", ")},` : ""} still fails on all drafts together: ${unmetWhy(a)}. The check was written from the user's request; change the code, not the check.`),
     ...draftProblemsOf(ctx.drafts ?? ""),
+    ...misplaced,
     ...(d.verdict === "done" ? unmetKept : []),
     ...failed.map((c) =>
       c.newFailures?.length
@@ -838,7 +1002,10 @@ function guardByRules(
     ...unfinished.map((t) => `Finish "${t.title}", which did not complete${t.unfinished ? `: ${t.unfinished.replace(/\s+/g, " ").slice(0, 200)}` : "."}`),
     // Last, as the newest facts: what the probe found and nobody tied to the request. The fix-up is told to check
     // before it changes anything, since a model's reading that left a line out is the only word against the change.
-    ...unasked.slice(0, 3).map((x) => `Not tied to the request: ${diffLine(x, 120)}. Nothing in the user's words was found to ask for this. If the request does ask for it, keep it and say which words do; otherwise put back what the code did without the drafts, keeping every change the request does ask for.`),
+    // The item names the function's file: run 65, rename-with-old-failure, the rounding in fahrenheitToCelsius was
+    // caught, the fix-up plan's one task was for the old average failure, and a task for a file the missing work does
+    // not name is left out (offTargetTasks), so nothing was put back.
+    ...unasked.slice(0, 3).map((x) => `Not tied to the request: ${diffLine(x, 120)}.${x.file ? ` The function is in ${x.file}.` : ""} Nothing in the user's words was found to ask for this. If the request does ask for it, keep it and say which words do; otherwise put back what the code did without the drafts, keeping every change the request does ask for.`),
     ...madeUp.slice(0, 2).map((u) => `Not from the request or the project: ${u.path} adds ${u.numbers.length === 1 ? "the number" : "the numbers"} ${u.numbers.join(", ")} (${u.lines.slice(0, 2).join(" | ").slice(0, 160)}). A value must come from the project's files or the user's words: read the files the value is about and use what they hold, or say which words of the request give it.`),
   ];
   // Run 20, rename-everywhere: three verdicts were "done" with every part met and shown in the drafts, and each was
@@ -865,7 +1032,7 @@ function guardByRules(
   // longer outvotes a review. A run does: when a check written from the request failed before the work and passes
   // now for every file the task drafted, the review is overruled, and the user is told. Otherwise the objection is
   // missing work, as it was before run 20.
-  const ranFor = new Set((ctx.acceptance ?? []).filter((a) => a.passed).flatMap((a) => a.files));
+  const ranFor = new Set((ctx.acceptance ?? []).filter((a) => a.passed && !a.unusable).flatMap((a) => a.files));
   const overruled = shown && forced.length === 0 ? rejected.filter((t) => !!t.files?.length && t.files.every((f) => ranFor.has(f))) : [];
   const reviewNote = overruled.length ? ` A review did not accept the drafts of ${overruled.map((t) => `"${one(t.title, 80)}"`).join(", ")}, but a check that failed before the work passes for every file ${overruled.length === 1 ? "that task" : "those tasks"} drafted, and every part of your request is shown in the drafts, so nothing was sent back for it.` : "";
   forced.push(...rejected.filter((t) => !overruled.includes(t)).map((t) => `Finish "${t.title}": its review did not accept its drafts${t.notAccepted ? `: ${t.notAccepted.replace(/\s+/g, " ").slice(0, 200)}` : "."}`));
@@ -876,7 +1043,7 @@ function guardByRules(
     return { verified: false, evidence, summary, missing: [], thought: d.thought, manualReview: true, adjusted: "It said done, but no file was changed and it showed nothing that already meets the request, so the work is not verified." };
   }
   if (forced.length) {
-    const adjusted = d.verdict === "done" ? `It said done, but ${ctx.noDrafts && unmetKept.length && !failed.length ? "no file was changed and nothing in the project shows the request already met" : unmetChecks.length ? "a check written from your request still fails on the drafts" : unasked.length ? "the code does something differently with the drafts that nothing ties to your request" : madeUp.length ? "the drafts add a number that is in neither your request nor the project" : d.verdict === "done" && unmetKept.length && !failed.length ? "it marked a part of your request as not met" : failed.length ? "a check failed" : caused.length ? (caused.every((c) => c.asBefore) ? "a command still fails the way it did before the request" : "a command fails because of the drafts") : unfinished.length ? "a task did not finish" : rejected.length ? "a task's review did not accept its drafts" : "a draft cannot load"}, so it is not.` : undefined;
+    const adjusted = d.verdict === "done" ? `It said done, but ${ctx.noDrafts && unmetKept.length && !failed.length ? "no file was changed and nothing in the project shows the request already met" : unmetChecks.length ? "a check written from your request still fails on the drafts" : misplaced.length ? "the program prints the new line in another place than your words put it" : unasked.length ? "the code does something differently with the drafts that nothing ties to your request" : madeUp.length ? "the drafts add a number that is in neither your request nor the project" : d.verdict === "done" && unmetKept.length && !failed.length ? "it marked a part of your request as not met" : failed.length ? "a check failed" : caused.length ? (caused.every((c) => c.asBefore) ? "a command still fails the way it did before the request" : "a command fails because of the drafts") : unfinished.length ? "a task did not finish" : rejected.length ? "a task's review did not accept its drafts" : "a draft cannot load"}, so it is not.` : undefined;
     // Nothing else is forced (no review that did not accept, no unfinished task, no failed check or command, no
     // part marked unmet), and a review read and accepted the result of every task that drafted a file: only checks
     // whose fix rounds are spent stand against "done". Without a review nobody has read the drafts, and the

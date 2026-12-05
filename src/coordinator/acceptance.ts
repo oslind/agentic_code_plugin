@@ -61,11 +61,26 @@ const SYSTEM = `You write acceptance checks for a request to a coding assistant,
 - Check only what the user asked for, and what is new: a check that already passes now shows nothing.
 - For a new function or file, use the name and the path the user gave, and load it the way the project's other files are loaded.
 - If nothing the user asked for can be shown by running something (documentation, comments, a rename with no new behaviour, a question), return no checks.
+- A JavaScript script starts with the line that loads Node's assert: \`const assert = require('node:assert');\` in a project that uses require, \`import assert from 'node:assert';\` in a project of ES modules. Never write an assert of your own.
 
-Example, for the request "Add slugify(title) to src/text.js: it lowercases and puts '-' between words, so slugify('Hello World') is 'hello-world'. Print the slug of the title in src/cli.js." in a project that uses require:
-{"checks":[{"what":"slugify('Hello World') returns 'hello-world'","kind":"script","language":"javascript","code":"const assert = require('assert');\\nconst { slugify } = require('./src/text');\\nassert.strictEqual(slugify('Hello World'), 'hello-world');\\n","command":"","prints":""},{"what":"node src/cli.js prints the slug hello-world","kind":"command","language":"","code":"","command":"node src/cli.js","prints":"hello-world"}]}
+Example, for the request "Add slugify(title) to src/text.js: it lowercases and puts '-' between words, so slugify('Hello World') is 'hello-world'. Print the slug of the title in src/cli.js." in a project EXAMPLE_PROJECT:
+{"checks":[{"what":"slugify('Hello World') returns 'hello-world'","kind":"script","language":"javascript","code":"EXAMPLE_CODE","command":"","prints":""},{"what":"node src/cli.js prints the slug hello-world","kind":"command","language":"","code":"","command":"node src/cli.js","prints":"hello-world"}]}
 
 ${DATA_RULE}`;
+
+/**
+ * The system prompt with its example script in the project's own way of loading files. Runs 49, 51 and 64 (esm-project,
+ * new-module-esm): shown a require example for an ES module project, qwen3:8b left the assert line out of its .mjs script
+ * or wrote an assert object of its own (`const assert = Object.assign({}, …)` with a method assert does not have), and
+ * the check could not be used, so right work ended "not verified" with nothing left to fix.
+ */
+export function systemFor(moduleStyle: AcceptanceInput["moduleStyle"]): string {
+  const esm = moduleStyle === "module";
+  return SYSTEM.replace("EXAMPLE_PROJECT", esm ? "whose files are ES modules" : "that uses require").replace(
+    "EXAMPLE_CODE",
+    esm ? "import assert from 'node:assert';\\nimport { slugify } from './src/text.js';\\nassert.strictEqual(slugify('Hello World'), 'hello-world');\\n" : "const assert = require('node:assert');\\nconst { slugify } = require('./src/text');\\nassert.strictEqual(slugify('Hello World'), 'hello-world');\\n",
+  );
+}
 
 export interface AcceptanceInput {
   /** The user's own messages for this request. Trusted. */
@@ -91,7 +106,7 @@ export function buildAcceptanceMessages(input: AcceptanceInput): ChatMessage[] {
   if (input.namedFiles?.trim()) parts.push(`The files the request names, as they are now:\n${dataBlock("the files the request names", input.namedFiles.trim().slice(0, 6000))}`);
   parts.push(`${DATA_REMINDER} Write the checks as JSON only.`);
   return [
-    { role: "system", content: SYSTEM },
+    { role: "system", content: systemFor(input.moduleStyle) },
     { role: "user", content: parts.join("\n\n") },
   ];
 }
@@ -205,8 +220,11 @@ export function withLineBreaks(code: string): string {
  */
 export function withAssert(code: string): string {
   const out = code.replace(/^([ \t]*)import\s*\{\s*assert\s*\}\s*from\s*(['"])(?:node:)?assert(?:\/strict)?\2[ \t]*;?/m, "$1import assert from 'node:assert';");
-  const uses = /(?<![\w$.])assert\s*[.(]/.test(out);
-  const loads = /\b(?:const|let|var)\s+assert\b|\b(?:const|let|var)\s*\{[^}]*\bassert\b[^}]*\}|\bimport\s+assert\b|\bimport\s*\*\s*as\s+assert\b|\bimport\s*\{[^}]*\bassert\b[^}]*\}|\bfunction\s+assert\b/.test(out);
+  // Read without its comments: run 64, esm-project, "console.log(multiply); // Should log a function" above a line
+  // starting with assert read as `function assert`, and the script ran without assert.
+  const plain = out.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, "");
+  const uses = /(?<![\w$.])assert\s*[.(]/.test(plain);
+  const loads = /\b(?:const|let|var)\s+assert\b|\b(?:const|let|var)\s*\{[^}]*\bassert\b[^}]*\}|\bimport\s+assert\b|\bimport\s*\*\s*as\s+assert\b|\bimport\s*\{[^}]*\bassert\b[^}]*\}|\bfunction\s+assert\b/.test(plain);
   if (!uses || loads) return out;
   // By what the code itself uses, as scriptFile() decides its ending.
   const esm = /^\s*(?:import\s[^(]|export\s)/m.test(out);

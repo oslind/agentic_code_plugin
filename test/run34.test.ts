@@ -50,6 +50,11 @@ describe("run 34: a copied code line without a '+' must be in the drafts", () =>
     expect(notInDrafts("The function returns celsius times nine fifths plus 32", drafts)).toEqual([]);
     // A code line copied from a program's output counts as being there.
     expect(notInDrafts("const x = 5;", drafts, ["const x = 5;"])).toEqual([]);
+    // Run 65, rename-then-run-tests: two lines joined with prose; the words in front are not part of the line. A line that is not
+    // there stays missing with or without them.
+    expect(notInDrafts("src/convert.js: function toFahrenheit(celsius) {...} and module.exports = { toCelsius, toKelvin, toFahrenheit };", drafts)).toEqual([]);
+    expect(notInDrafts("and then module.exports = { toCelsius, toKelvin, toFahrenheit };", drafts)).toEqual([]);
+    expect(notInDrafts("and module.exports = { toCelsius, toKelvin, toCelsiusAgain };", drafts)).toEqual(["and module.exports = { toCelsius, toKelvin, toCelsiusAgain"]);
   });
 
   it("the verdict 'done' with that quote is not verified", () => {

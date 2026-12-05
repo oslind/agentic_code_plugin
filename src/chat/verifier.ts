@@ -24,7 +24,7 @@ import { commandEventData } from "../worker/worker";
 import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } from "../coordinator/review";
 import { filesMentioning } from "../context/outline";
 import { conventionFilesOf, conventionsText } from "../skills/catalog";
-import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
+import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, asksForFix, renameChecks, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
 import { behaviourDiffs, newCalls, newResults, PROBE_FILE, probeCalls, ProbeFile, probeScript, programDiffs, programVariants, parseProbeOutput, renamedCalls } from "../coordinator/probe";
 import { unsourcedNumbers } from "../coordinator/sourced";
 import { ACCEPTANCE_TIMEOUT_MS, AcceptanceRun, acceptanceRun, checkedProposals, checkOutput, doneWhenLines, fenced, partsLeftOut, Proposal, proposeAcceptance, runsCheckScript, uselessBefore } from "../coordinator/acceptance";
@@ -356,7 +356,7 @@ export class Verifier {
     const c = await this.conversations.load(conversationId);
     const results = await this.runVerifyChecks(conversationId, workspaceRoot, runId, checks, signal, userMessagesOf(runScope(c.entries, runId)).join("\n"));
     signal.throwIfAborted();
-    const acceptance = await this.runAcceptance(conversationId, workspaceRoot, runId, signal);
+    const ranChecks = await this.runAcceptance(conversationId, workspaceRoot, runId, signal);
     signal.throwIfAborted();
     const run = await this.tasks.load(runId);
     // The latest review of each task: one that ended "not accepted" (sent back as often as allowed) holds "done".
@@ -391,6 +391,17 @@ export class Verifier {
     const newest = wholeRun(run.changes ?? []);
     const said = userMessagesOf(runScope(c.entries, runId)).join("\n");
     const catalog = await this.host.skills?.(workspaceRoot).catch(() => undefined);
+    // What the code does differently with the drafts, found by calling it (coordinator/probe.ts), and the numbers
+    // the drafts add from nowhere (coordinator/sourced.ts). Runs 57 and 58: six wrong results passed a reading.
+    const probed = await this.behaviourOf(conversationId, workspaceRoot, runId, run, newest, said, signal);
+    // A passing check that asks a renamed function for a new value asked for what a rename does not change (run 64,
+    // rename-everywhere): it is set aside for this round and the ones after, and its part is read only.
+    const acceptance = renameChecks(ranChecks, probed.behaviour);
+    const setAside = acceptance.filter((a, i) => a.unusable && !ranChecks[i]?.unusable);
+    if (setAside.length) {
+      this.host.log("info", `${setAside.length === 1 ? "A check" : `${setAside.length} checks`} written from the request cannot be used: ${setAside.map((a) => `check ${a.id} ${a.unusable}`).join("; ")}.`);
+      await this.tasks.setAcceptance(runId, (run.acceptance ?? []).filter((a) => !setAside.some((x) => x.id === a.id)), [...(run.acceptanceLeftOut ?? []), ...setAside.map((a) => ({ what: a.what, why: a.unusable! }))]);
+    }
     const ctx = {
       userMessages: userMessagesOf(runScope(c.entries, runId)),
       request: run.request,
@@ -407,14 +418,15 @@ export class Verifier {
       // run anywhere else they would fail on a missing file. The same holds for any other command a sub-agent ran
       // on a check's script (run 54, project-skill-untrusted: `node .agentic-check-1.cjs && node .agentic,2.cjs`,
       // a slip of the keyboard, failed on the missing script in both copies and was counted against the drafts).
+      // Every command that failed during the run, as the chat shows it: where a fix request's failure is seen
+      // (fixOfFailure). A sub-agent's `node test.js` before its edits names the value the failing test wants.
+      failedOutputs: runScope(c.entries, runId).filter((e) => e.kind === "command" && e.command && e.tone === "warning").map((e) => e.command!.output.slice(-1500)),
       ...fixIsTheRequest(await this.compareWithProject(conversationId, workspaceRoot, runId, withEntryPoints(failedCommandsOf(runScope(c.entries, runId)).filter((f) => !runsCheckScript(f.line) && !(run.acceptance ?? []).some((a) => sameLine(a.command, f.line))), await this.entryPoints(workspaceRoot, run.changes ?? [], newest, said), checks.length || !newest.size ? undefined : await this.testCommand(workspaceRoot)), checks, signal), said),
       ...(acceptance.length ? { acceptance } : {}),
-      // What the code does differently with the drafts, found by calling it (coordinator/probe.ts), and the numbers
-      // the drafts add from nowhere (coordinator/sourced.ts). Runs 57 and 58: six wrong results passed a reading.
-      ...(await this.behaviourOf(conversationId, workspaceRoot, runId, run, newest, said, signal)),
+      ...probed,
       // What the checks that ran say nothing about: a drafted file none of the passing ones is about, and a check
       // that was written for the request and could not be used. A result with either is not verified as a whole.
-      ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && a.files.includes(path))), leftOut: [...(run.acceptanceLeftOut ?? []), ...acceptance.filter((a) => a.unusable).map((a) => ({ what: a.what, why: a.unusable! }))] } : {}),
+      ...(acceptance.length ? { unchecked: [...newest.keys()].filter((path) => !acceptance.some((a) => a.passed && !a.unusable && a.files.includes(path))), leftOut: [...(run.acceptanceLeftOut ?? []), ...acceptance.filter((a) => a.unusable).map((a) => ({ what: a.what, why: a.unusable! }))] } : {}),
       // And the project's trusted conventions, which the drafts have to follow and no check written from the user's
       // words is about (run 49, project-skill-trusted).
       ...(acceptance.length && newest.size ? { conventionFiles: conventionFilesOf(catalog) } : {}),
@@ -681,9 +693,50 @@ export class Verifier {
           command: { line: command, output: String(data.output ?? "") },
         });
       }
-      // When fixing a failure is the request itself, a check that still fails the old way is exactly what is missing.
-      if (asksToFixFailures(said)) return results;
+      // When fixing a failure is the request itself, a check that still fails the old way is exactly what is missing,
+      // and a check that passes now shows the failure it fixed on the project without the drafts (failuresBeforeTheFix).
+      if (asksForFix(said)) return await this.failuresBeforeTheFix(root, workspaceRoot, runId, checks, results, signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted));
       return await this.compareChecksWithProject(root, workspaceRoot, runId, checks, results, signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted));
+    } finally {
+      await scratch.remove().catch(() => undefined);
+    }
+  }
+
+  /**
+   * When fixing a failure is the request, each check that passes with the drafts runs once on the project as it was
+   * before the run (the same approval), and the output it failed with there is kept as the failure the request is
+   * about. Run 66, fix-and-add-test: "Fix average() in src/stats.js…", the project's test compared 30 with 20 before
+   * the work and passed with the drafts, no command failed during the work, so no failure named the values and the
+   * asked fix (average([18, 20, 22]): 30 → 20) stood as "Not tied to the request" through two fix-up rounds. In run
+   * 65 the same request was tied only because a sub-agent happened to run the tests before its edit.
+   */
+  private async failuresBeforeTheFix(
+    root: string,
+    workspaceRoot: string,
+    runId: string,
+    checks: CheckConfig[],
+    results: CheckResult[],
+    signal: AbortSignal,
+    approve: (check: CheckConfig) => Promise<boolean>,
+  ): Promise<CheckResult[]> {
+    const passed = results.filter((r) => r.passed && !r.skipped);
+    if (!passed.length) return results;
+    const run = await this.tasks.load(runId);
+    if (!run.changes?.length) return results;
+    const scratch = new ScratchCopy(root, [`verify-base-${runId.slice(0, 8)}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
+    try {
+      const again = checks.filter((k) => passed.some((r) => r.name === k.name));
+      const base = await runOnCopy(again, () => scratch.sync(beforeTheRun(run.changes ?? [])), signal, approve, this.host.terminal?.(workspaceRoot));
+      const fixed = base.filter((b) => !b.passed && !b.skipped && !b.timedOut && !b.notFound);
+      if (fixed.length) this.host.log("info", `Failed without the drafts and passes with them, the failure the request asks to fix: ${fixed.map((b) => `"${b.name}"`).join(", ")}.`);
+      return results.map((r) => {
+        const b = fixed.find((x) => x.name === r.name);
+        return b && passed.includes(r) ? { ...r, fixedBefore: b.output.slice(-1500) } : r;
+      });
+    } catch (err) {
+      signal.throwIfAborted();
+      this.host.log("warn", `Could not run the passing checks on the project without the drafts: ${(err as Error).message}`);
+      return results;
     } finally {
       await scratch.remove().catch(() => undefined);
     }
@@ -986,7 +1039,9 @@ export class Verifier {
     }
     for (const c of drafted) if (c.original !== null) texts.push(c.original);
     const unsourced = unsourcedNumbers(drafted, [said, ...texts]);
-    const sources = [...texts, ...drafted.map((c) => c.proposed)];
+    // The checks written from the user's words call the code with the inputs the user named (targetTemp('away')): those
+    // calls are probed too, so a program's change for that input has the call's change behind it (explainedBy).
+    const sources = [...texts, ...drafted.map((c) => c.proposed), ...(run.acceptance ?? []).flatMap((a) => (a.script?.code ? [a.script.code] : []))];
     const probeFiles: ProbeFile[] = drafted.map((c) => ({ path: c.path, before: before.get(c.path) ?? c.original, now: c.proposed }));
     const calls = probeCalls(probeFiles, sources, said);
     const renamed = renamedCalls(calls, said);

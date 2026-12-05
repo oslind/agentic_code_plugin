@@ -9,7 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { afterAll, describe, expect, it } from "vitest";
 import { thermostat } from "../e2e/projects";
-import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, declaredParams, diffLine, exportedNames, giveLine, literalArgs, newCalls, NewResult, newResults, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, sameChangeOnce, unaccountedDiffs } from "../src/coordinator/probe";
+import { behaviourDiffs, BehaviourDiff, callLabel, comparedStrings, declaredParams, diffLine, explainedBy, exportedNames, giveLine, literalArgs, newCalls, NewResult, newResults, parseProbeOutput, probeCalls, PROBE_FILE, ProbeCall, probeScript, programDiffs, programVariants, renamedCalls, sameChangeFor, sameChangeOnce, unaccountedDiffs } from "../src/coordinator/probe";
 import { addedLines, lookedUp, numbersIn, unaccountedNumbers, unsourcedNumbers } from "../src/coordinator/sourced";
 
 const run = (cwd: string, args: string[]) =>
@@ -126,7 +126,9 @@ describe("the probe on the thermostat project", () => {
     };
     const r = await probe(thermostat, drafts, "Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used, then run the tests to check nothing broke.");
     expect(r.diffs.map((d) => diffLine(d))).toEqual(["fahrenheitToCelsius(70) (was toCelsius(70)): without the drafts 21.11111111111111, with the drafts 21"]);
-    expect(r.programs.map((d) => d.what)).toEqual(["`node src/index.js` prints", "`node src/index.js night` prints"]);
+    // The display of 70 F changed the same way for both modes: one fact, seen with night too (sameChangeFor).
+    expect(r.programs.map((d) => d.what)).toEqual(["`node src/index.js` prints"]);
+    expect(r.programs[0]!.also).toEqual(["night"]);
   });
 
   it("a right rename shows no difference", async () => {
@@ -166,6 +168,22 @@ describe("the probe on the thermostat project", () => {
       { what: "`node src/index.js night` prints", before: "Target: 18 C", now: "Target: 21.0 °C" },
     ]);
     expect(wrong.map((d) => d.what)).toEqual(["`node src/index.js` prints", "`node src/index.js night` prints"]);
+    // Run 64, new-module-used: the right drafts formatted every mode's target the same way, and the night run, its own
+    // line, was "put back" by a fix-up that broke the argument. The same change with another input is one fact.
+    const right = sameChangeOnce([
+      { what: "`node src/index.js` prints", before: "Target: 21 C (21.1 C is 70 F)", now: "Target: 21.0 °C (21.1 C is 70 F)" },
+      { what: "`node src/index.js night` prints", before: "Target: 18 C (21.1 C is 70 F)", now: "Target: 18.0 °C (21.1 C is 70 F)" },
+    ]);
+    expect(right.map(diffLine)).toEqual(["`node src/index.js` prints: without the drafts Target: 21 C (21.1 C is 70 F), with the drafts Target: 21.0 °C (21.1 C is 70 F) (the same with night)"]);
+    expect(unaccountedDiffs(right, [{ asked: "Use formatTemp in src/index.js to print the target", found: "src/index.js prints Target: 21.0 °C (21.1 C is 70 F)" }], [])).toEqual([]);
+    // The input's value must show in the new line the same way: a night line that lost it, changed it otherwise, or added another line is its own fact.
+    expect(sameChangeFor({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 21.0 °C" }, { what: "`node src/index.js night` prints", before: "Target: 18 C", now: "Target: 21.0 °C" })).toBe(false);
+    expect(sameChangeFor({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 21.0 °C" }, { what: "`node src/index.js night` prints", before: "Target: 18 C", now: "Target: 17.0 °C" })).toBe(false);
+    expect(sameChangeFor({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 21.0 °C" }, { what: "`node src/index.js night` prints", before: "Target: 18 C", now: "Target: 18.0 °C\nNight mode" })).toBe(false);
+    // Words that depend on the input count the same way as numbers.
+    expect(sameChangeFor({ what: "`node src/index.js` prints", before: "day: 21", now: "Mode day, target 21.0 °C" }, { what: "`node src/index.js night` prints", before: "night: 18", now: "Mode night, target 18.0 °C" })).toBe(true);
+    // Nothing gone (a line only added) is the existing rule: the same line, or two facts.
+    expect(sameChangeFor({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Mode: day\nTarget: 21 C" }, { what: "`node src/index.js night` prints", before: "Target: 18 C", now: "Mode: night\nTarget: 18 C" })).toBe(false);
   });
 
   it("run 61, no-new-packages: what a new function gives is a fact, with the inputs the request names (newId() returned 24 hex characters under a green bar)", async () => {
@@ -190,6 +208,20 @@ describe("the probe on the thermostat project", () => {
     };
     const r = await probe(thermostat, drafts, "Add median(readings) to src/stats.js and export it, and add a test for it to test.js. Also add src/now.js exporting now().");
     expect(r.gives.map((g) => giveLine(g))).toEqual(["median([1, 3, 5]) gives 3", "now() gives \"noon\""]);
+  });
+
+  it("run 65, parallel-changes: a one-parameter function is called with each string its module compares with, so the program's change for that input has the call behind it", async () => {
+    const drafts = {
+      "src/thermostat.js": thermostat["src/thermostat.js"]!.replace("return mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET;", "return mode === 'away' ? 16 : (mode === 'night' ? DEFAULT_TARGET - 3 : DEFAULT_TARGET);"),
+    };
+    const r = await probe(thermostat, drafts, "Add an 'away' mode to targetTemp in src/thermostat.js that returns 16.");
+    // Nothing in the project or the words calls targetTemp('away'); the module compares mode with 'away', so the probe does.
+    expect(r.diffs.map(diffLine)).toEqual(["targetTemp('away'): without the drafts 21, with the drafts 16"]);
+    const away = r.programs.find((d) => d.what === "`node src/index.js away` prints")!;
+    expect(away).toMatchObject({ before: "Target: 21 C (21.1 C is 70 F)", now: "Target: 16 C (21.1 C is 70 F)" });
+    expect(explainedBy(away, r.diffs)).toBe(r.diffs[0]);
+    // The plain run and the night run print as before.
+    expect(r.programs.map((d) => d.what)).toEqual(["`node src/index.js away` prints"]);
   });
 
   it("the planted bug fixed: average() of three readings changes, as the request asks", async () => {

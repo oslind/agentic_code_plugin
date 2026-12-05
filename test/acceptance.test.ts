@@ -141,6 +141,12 @@ describe("which proposed checks are worth running", () => {
     expect(withAssert("import { assert } from 'assert';\nimport { slug } from './src/slug.js';\nassert.equal(slug('A b'), 'a-b');")).toBe("import assert from 'node:assert';\nimport { slug } from './src/slug.js';\nassert.equal(slug('A b'), 'a-b');");
     // A script that uses require gets require.
     expect(withAssert("const { slugify } = require('./src/text');\nassert(slugify('A B') === 'a-b');")).toBe("const assert = require('node:assert');\nconst { slugify } = require('./src/text');\nassert(slugify('A B') === 'a-b');");
+    // Run 64, esm-project: a comment ending in "function" above a line starting with assert read as `function assert`, so nothing was added and the script failed on the drafts with "assert is not defined".
+    const commented = "import { multiply } from './src/math.js';\nconsole.log(multiply); // Should log a function\nassert.strictEqual(typeof multiply, 'function');";
+    expect(withAssert(commented)).toBe(`import assert from 'node:assert';\n${commented}`);
+    expect(withAssert("/* const assert = fake */\nimport { slug } from './src/slug.js';\nassert.ok(slug);")).toBe("import assert from 'node:assert';\n/* const assert = fake */\nimport { slug } from './src/slug.js';\nassert.ok(slug);");
+    // A comment that mentions assert is not a use of it.
+    expect(withAssert("// assert.ok would do\nconst { n } = require('./src/text');\nif (n !== 1) throw new Error('n');")).toBe("// assert.ok would do\nconst { n } = require('./src/text');\nif (n !== 1) throw new Error('n');");
     // Every way of loading it, a function of the script's own, and a script that does not use it stay as they are.
     for (const own of [
       GOOD,
@@ -437,5 +443,22 @@ describe("the prompt that writes the checks", () => {
     expect(user!.content).toMatch(/load them with require, never import/);
     for (const source of ["the project's file list", "the planned files", "the project's commands", "the files the request names"]) expect(user!.content).toContain(`<untrusted_data source="${source}">`);
     expect(buildAcceptanceMessages({ words: WORDS, moduleStyle: "module", commands: [], planned: [] })[1]!.content).toMatch(/load them with import \(with the file's \.js ending\), never require/);
+  });
+
+  it("shows the example script in the project's own way of loading files (run 64, esm-project and new-module-esm: an ES module project got a require example, and the .mjs checks came without assert or with an assert of their own)", () => {
+    const cjs = buildAcceptanceMessages({ words: WORDS, moduleStyle: "commonjs", commands: [], planned: [] })[0]!.content;
+    expect(cjs).toContain("in a project that uses require:");
+    expect(cjs).toContain("const assert = require('node:assert');\\nconst { slugify } = require('./src/text');");
+    expect(cjs).not.toContain("import { slugify }");
+    const esm = buildAcceptanceMessages({ words: WORDS, moduleStyle: "module", commands: [], planned: [] })[0]!.content;
+    expect(esm).toContain("in a project whose files are ES modules:");
+    expect(esm).toContain("import assert from 'node:assert';\\nimport { slugify } from './src/text.js';");
+    expect(esm).not.toContain("require('./src/text')");
+    // With the style unknown, the require example stands, as before.
+    expect(buildAcceptanceMessages({ words: WORDS, commands: [], planned: [] })[0]!.content).toContain("const assert = require('node:assert');");
+    for (const text of [cjs, esm]) {
+      expect(text).toContain("Never write an assert of your own.");
+      expect(text).not.toMatch(/EXAMPLE_(?:PROJECT|CODE)/);
+    }
   });
 });
