@@ -164,13 +164,15 @@ export interface OversightSteps {
   verify: boolean;
   /** Fix-up rounds when verification finds work left. */
   verifyRounds: number;
+  /** Whether checks are written from the request before the work starts, and run on the project and on the drafts. One model call per request. */
+  acceptance: boolean;
 }
 
 export const OVERSIGHT: Record<OversightLevel, OversightSteps> = {
-  off: { checkIns: 0, progressEvery: 0, reviewRounds: 0, verify: false, verifyRounds: 0 },
-  light: { checkIns: 1, progressEvery: 0, reviewRounds: 0, verify: true, verifyRounds: 1 },
-  standard: { checkIns: 2, progressEvery: 8, reviewRounds: 1, verify: true, verifyRounds: 2 },
-  thorough: { checkIns: 4, progressEvery: 4, reviewRounds: 2, verify: true, verifyRounds: 4 },
+  off: { checkIns: 0, progressEvery: 0, reviewRounds: 0, verify: false, verifyRounds: 0, acceptance: false },
+  light: { checkIns: 1, progressEvery: 0, reviewRounds: 0, verify: true, verifyRounds: 1, acceptance: true },
+  standard: { checkIns: 2, progressEvery: 8, reviewRounds: 1, verify: true, verifyRounds: 2, acceptance: true },
+  thorough: { checkIns: 4, progressEvery: 4, reviewRounds: 2, verify: true, verifyRounds: 4, acceptance: true },
 };
 
 export interface OversightLimits extends OversightSteps {
@@ -258,4 +260,15 @@ export function commandIsolationFrom(section: InspectableSection): string[] | un
   const argv = userValue(section, "isolation", [] as string[], stringList);
   if (!argv.length || !argv[0]!.trim() || !argv.some((a) => a.includes("${command}"))) return undefined;
   return argv;
+}
+
+/**
+ * The separate verification model, from the user's own settings only: which model judges the work is not for a
+ * project's settings file to decide. Undefined when none is set: the working model then verifies.
+ */
+export function verificationModelFrom(section: InspectableSection): { model: string; contextWindow?: number } | undefined {
+  const model = userValue<string>(section, "model", "", (v): v is string => typeof v === "string").trim();
+  if (!model) return undefined;
+  const window = userValue<number>(section, "contextWindow", 0, (v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  return { model, ...(window >= 1024 ? { contextWindow: Math.floor(window) } : {}) };
 }

@@ -116,6 +116,16 @@ describe("buildDashboard", () => {
     expect(d.agents[0]).toMatchObject({ title: "Map modules", research: true });
     expect(d.finished).toMatchObject({ status: "finished", detail: "1 draft awaiting review · 1 rejected · 0 checks run" });
   });
+
+  it("says in the bar's own words that work was done and not verified by running, and never calls it finished", () => {
+    const done = { status: "unverified" as const, text: "Done, not verified by running: nothing was run that shows the request is done, so it was checked by reading only." };
+    const d = buildDashboard({ entries: [entry({ author: "user" }), entry({ text: "The parser is fixed." })], plans: { r1: plan() }, runIds: ["r1"], waiting: [], stopping: false, done });
+    expect(d.coordinator.state).toBe("unverified");
+    expect(d.coordinator.label).toBe("Done, not verified");
+    expect(d.coordinator.activity).toMatch(/^Done, not verified by running: nothing was run that shows the request is done/);
+    expect(d.finished).toMatchObject(done);
+    expect(coordinatorState({ stopping: false, runningRun: false, waitingOnUser: false, done: "unverified" })).toBe("unverified");
+  });
 });
 
 describe("reopened sub-agents", () => {

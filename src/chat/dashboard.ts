@@ -254,6 +254,8 @@ export function buildDashboard(input: DashboardInput): DashboardView {
     needs_you: `Waiting for you: ${plural(waitingEntries.length, "request")} to answer`,
     stopping: "Stopping every sub-agent. Drafts are kept for review.",
     finished: oneLine(lastCoordinator?.thought || lastCoordinator?.text) || "Done with your request",
+    // The bar's own words say what was and was not run (claimOf), so nothing here can say more than they do.
+    unverified: oneLine(input.done?.text) || "Done, not verified by running",
     partial: "Done, but some tasks did not complete",
     stopped: "Stopped by you",
     failed: "Something went wrong. See the activity below.",

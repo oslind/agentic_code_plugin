@@ -49,6 +49,16 @@ export interface Run {
   /** File changes the sub-agents propose. Nothing is written to the project until one is accepted. */
   changes?: PendingChange[];
   /**
+   * "Done when": the checks written from the user's request before the work started, each of which failed on the
+   * project as it was (coordinator/acceptance.ts). Empty when none could be made; undefined when they are off.
+   */
+  acceptance?: AcceptanceCheck[];
+  /**
+   * Checks that were written for the request and could not be used, with why: parts of the request that nothing is
+   * run for. Model-written text, so untrusted in prompts. A result with any of these is not verified as a whole.
+   */
+  acceptanceLeftOut?: { what: string; why: string }[];
+  /**
    * The VS Code extension host running this run right now. Set while its
    * sub-agents work and cleared when they stop, so a run left with this set
    * by a process that no longer exists was cut off by a restart.
@@ -57,6 +67,26 @@ export interface Run {
   createdAt: string;
   updatedAt: string;
   tasks: Task[];
+}
+
+/**
+ * One acceptance check of a run: a command the extension runs in a copy of the project, which failed there before
+ * the run and must pass on the drafts. Its text was proposed by a model, so it is untrusted in later prompts.
+ */
+export interface AcceptanceCheck {
+  id: number;
+  /** What it shows once the request is done. */
+  what: string;
+  /** The command line, run from the project's root folder in a copy of the project. */
+  command: string;
+  /** A test script the command runs. It is written into copies of the project only, never into the project. */
+  script?: { file: string; code: string };
+  /** The project's files it is about (its script loads them, or its command runs one), as paths in the project. */
+  files: string[];
+  /** Text the command's output must contain, copied from the user's words. */
+  prints?: string;
+  /** The end of its output on the project before the run, where it failed. */
+  before: string;
 }
 
 /**

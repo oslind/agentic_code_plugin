@@ -1,5 +1,28 @@
+import { untrustedSection } from "../context/untrusted";
 import { Run, Task } from "../state/types";
 import { ChatEntry } from "./types";
+
+/**
+ * The entries without the reports a sub-agent wrote before its latest one. A sub-agent that is sent back reports
+ * again, and its earlier report is then no longer what it says: the rule that looks up quoted source lines tells a
+ * researcher to "take the finding out of your report", and the finding lived on in the earlier version. Run 55,
+ * already-done: the planner's notes, the reviews' notes and verification's findings held a researcher's report
+ * twice, in both versions.
+ */
+export function latestReports(entries: ChatEntry[]): ChatEntry[] {
+  const later = new Set<string>();
+  const kept: ChatEntry[] = [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]!;
+    if (e.kind === "report" && e.author !== "coordinator" && e.author !== "user" && e.runId && e.taskId) {
+      const key = `${e.runId}\n${e.taskId}`;
+      if (later.has(key)) continue;
+      later.add(key);
+    }
+    kept.unshift(e);
+  }
+  return kept;
+}
 
 /**
  * What the coordinator has learned in this conversation, for planning and for
@@ -8,7 +31,8 @@ import { ChatEntry } from "./types";
  * for local models. Every line is labelled with its source. It is untrusted:
  * pass it on only through untrustedSection(), never as instructions.
  */
-export function learnedSoFar(entries: ChatEntry[], maxChars = 3000): string | undefined {
+export function learnedSoFar(all: ChatEntry[], maxChars = 3000): string | undefined {
+  const entries = latestReports(all);
   const lines: string[] = [];
   let used = 0;
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -32,6 +56,23 @@ export function learnedSoFar(entries: ChatEntry[], maxChars = 3000): string | un
   return lines.length ? lines.join("\n") : undefined;
 }
 
+
+/**
+ * What research found for one request, before its plan was made: the answers combined from research reports, and
+ * the researchers' own reports, oldest first. Untrusted, like learnedSoFar. Reports that come after the plan are
+ * from sub-agents that changed files: verification gets those with their tasks.
+ */
+export function researchFindings(scope: ChatEntry[], maxChars = 2000): string | undefined {
+  const lines = researchEntries(scope).map((e) => `- ${e.text.replace(/\s+/g, " ").slice(0, 800)}`);
+  return lines.join("\n").slice(0, maxChars) || undefined;
+}
+
+/** The research reports and answers before a run's plan, as written (line breaks kept, for their citations). */
+export function researchEntries(scope: ChatEntry[]): ChatEntry[] {
+  const plan = scope.findIndex((e) => e.kind === "plan");
+  const before = latestReports(plan < 0 ? scope : scope.slice(0, plan));
+  return before.filter((e) => (e.kind === "report" && e.author !== "coordinator" && e.author !== "user") || (e.author === "coordinator" && e.tag === "from research"));
+}
 
 const isPrompt = (e: ChatEntry) => e.author === "user" && e.kind !== "direct";
 
@@ -77,6 +118,19 @@ export function userRequestOf(run: Pick<Run, "id" | "userRequest">, entries: Cha
   return run.userRequest?.trim() || undefined;
 }
 
+/**
+ * The user's own words when they are the whole request: the only message the
+ * user has written in the conversation. Then nothing earlier needs resolving
+ * ("do that", "the second one"), and a model's rewrite can only change or add
+ * to what was asked. Undefined for a later message, where the rewrite carries
+ * what the earlier turns settled.
+ */
+export function ownRequest(userMessages: string[], userRequest: string | undefined): string | undefined {
+  const said = userMessages.map((m) => m.trim()).filter(Boolean);
+  const own = userRequest?.trim();
+  return own && said.length === 1 && said[0] === own ? own.slice(0, 3000) : undefined;
+}
+
 /** The user's own messages to the coordinator, oldest first. Direct messages to sub-agents are left out. */
 export function userMessagesOf(entries: ChatEntry[]): string[] {
   return entries.filter(isPrompt).map((e) => e.text);
@@ -112,10 +166,12 @@ export function earlierWork(task: Task, entries: ChatEntry[], runId: string, max
     .map((e) => (e.author === "user" ? `- The user said: ${e.text}` : `- ${e.tag ? `${e.tag}: ` : ""}${e.thought || e.text}`).replace(/\s+/g, " ").slice(0, 300));
   let shown = steps.join("\n");
   if (shown.length > maxChars) shown = `[… earlier steps left out]\n${shown.slice(-maxChars)}`;
-  return [
+  const body = [
     task.summary ? `Your report when you finished:\n${task.summary}` : task.error ? `Your task ended with: ${task.error}` : "",
     shown ? `Your steps:\n${shown}` : "",
   ]
     .filter(Boolean)
     .join("\n\n");
+  // Fenced (Gemini audit MED-3): the report and steps were written by a model that read project files.
+  return body ? untrustedSection("What you did earlier, as the chat shows it:", "your earlier report and steps", body) : "";
 }
