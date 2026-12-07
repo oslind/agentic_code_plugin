@@ -1,11 +1,75 @@
 import { closeOpenFences, DATA_TAG, safeFileName } from "./untrusted";
 
+/** Characters per token until the server's own counts say otherwise: a safe overestimate for Qwen-family models. */
+export const DEFAULT_CHARS_PER_TOKEN = 3.5;
+/** Fewest counted prompts of one model before its own rate replaces the default. */
+const MIN_SAMPLES = 8;
+/** Only the newest counts of a model are kept, so the rate follows what is sent now. */
+const MAX_SAMPLES = 50;
+/** A shorter prompt is mostly the chat template's own tokens, and says little about the text. */
+const MIN_SAMPLE_CHARS = 4000;
+/** No tokenizer reads code or prose this fast: a count this low means the server read only part of the prompt. */
+export const CUT_PROMPT_RATE = 6;
+
+const counted = new Map<string, number[]>();
+let charsPerToken = DEFAULT_CHARS_PER_TOKEN;
+
+/** Characters per token as estimateTokens counts them now. */
+export function tokenRate(): number {
+  return charsPerToken;
+}
+
 /**
- * Rough token estimate. Real tokenizers vary by model; for code and English
- * about 3.5 characters per token is a safe overestimate for Qwen-family models.
+ * Takes in what the server counted for a prompt (usage.prompt_tokens), so the estimate follows the model in
+ * use instead of a fixed guess. Comparison run 2026-12-07: qwen3:8b read about 4.2 characters per token where
+ * 3.5 was assumed, so a sixth of an 8k window was never used, while 35 requests were larger than the window
+ * and the server dropped part of them without a word. The rate is the low tenth of a model's newest counts
+ * (most prompts are then estimated a little too large, never too small), and the lowest across the models in
+ * use. Returns "cut" when the count is so low for the text that the server cannot have read all of it; such a
+ * count is never used.
+ */
+export function recordTokenCount(model: string, chars: number, promptTokens: number | undefined): "cut" | undefined {
+  if (!(typeof promptTokens === "number" && promptTokens > 0) || chars < MIN_SAMPLE_CHARS) return undefined;
+  const rate = chars / promptTokens;
+  if (rate > CUT_PROMPT_RATE) return "cut";
+  // Between a plausible rate and a cut prompt nothing is certain, and below one character per token the count is not of this text.
+  if (rate > 5 || rate < 1) return undefined;
+  const list = counted.get(model) ?? [];
+  list.push(rate);
+  if (list.length > MAX_SAMPLES) list.shift();
+  counted.set(model, list);
+  const rates = [...counted.values()].filter((l) => l.length >= MIN_SAMPLES).map((l) => [...l].sort((a, b) => a - b)[Math.floor(l.length * 0.1)]!);
+  charsPerToken = rates.length ? Math.min(4.5, Math.max(1, Math.min(...rates))) : DEFAULT_CHARS_PER_TOKEN;
+  return undefined;
+}
+
+/** Forgets every count, back to the default rate. For tests, and when the model settings change. */
+export function resetTokenCounts(): void {
+  counted.clear();
+  charsPerToken = DEFAULT_CHARS_PER_TOKEN;
+}
+
+/**
+ * Token estimate. Real tokenizers vary by model: the rate starts at 3.5 characters per token and follows
+ * the server's own counts once it has enough of them (recordTokenCount).
  */
 export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 3.5);
+  return Math.ceil(text.length / charsPerToken);
+}
+
+/** Share of the context window the fixed start of a sub-agent's conversation (its rules and its task message) may take. */
+export const HEAD_SHARE = 0.4;
+/** Share of the context window one tool result (a file read, a search, a command's output) may take. */
+export const RESULT_SHARE = 0.16;
+
+/**
+ * Tokens a sub-agent's conversation leaves free for the reply: a quarter of the window, at most the 4096 that
+ * windows of 16k and up always had. Comparison run 2026-12-07, 8k window: a fixed 4096 left half the window
+ * for the conversation, which its fixed start alone filled, so notes were written 78 times in 319 steps.
+ * Replies that had room were 601 tokens at the median and 2168 at the 95th percentile.
+ */
+export function stepReplyReserve(contextWindow: number): number {
+  return Math.min(4096, Math.max(1024, Math.floor((contextWindow > 0 ? contextWindow : 0) / 4)));
 }
 
 export interface ContextSection {
@@ -76,7 +140,7 @@ export function fitToBudget(sections: ContextSection[], budgetTokens: number): F
 const MARKER = "\n[... truncated to fit the context window]";
 
 export function truncateToTokens(text: string, tokens: number): string | undefined {
-  const maxChars = Math.floor(tokens * 3.5) - MARKER.length;
+  const maxChars = Math.floor(tokens * charsPerToken) - MARKER.length;
   if (maxChars < 80) return undefined;
   if (text.length <= maxChars) return text;
   const slice = text.slice(0, maxChars);

@@ -2,6 +2,7 @@ import { UserRules } from "../context/userRules";
 import { CommandSink } from "../checks/commandTerminal";
 import { ApproveCommand, CheckConfig, CheckResult, runCheck } from "../checks/runner";
 import { toPlainText } from "../checks/terminalText";
+import { ContextSection, estimateTokens, fitToBudget, HEAD_SHARE, RESULT_SHARE, stepReplyReserve } from "../context/budget";
 import { DATA_REMINDER, neutralize, restoreNeutralized, toolDataBlock } from "../context/untrusted";
 import { answerForSubAgent, coordinatorNote, MAX_COORDINATOR_QUESTIONS } from "../coordinator/consult";
 import { MAX_REVIEW_ROUNDS, reviewFeedback, ReviewSkip, ReviewVerdict } from "../coordinator/review";
@@ -19,7 +20,7 @@ export { isConventionSkill };
 import { Skill, SkillRole } from "../skills/skill";
 import { compactHistory } from "./history";
 import { compactSteps, planStepCompaction } from "./stepSummary";
-import { executeTool, realBreaks } from "./tools";
+import { executeTool, realBreaks, resultChars } from "./tools";
 import { prepareContext } from "./prepare";
 import { AgentRole, isPlainCheckName, isTestCommand, markForgedNotes, notAvailable, offeredTools, offeredTurnSchema, roleAllows, roleOf, UNMET_NOTE } from "./roles";
 
@@ -35,6 +36,19 @@ export interface CoordinatorReply {
   text: string;
 }
 
+/**
+ * One part of the notes in a sub-agent's first message (what the coordinator knows, an earlier attempt, its
+ * checks). When the model's context window is too small for all of them, the parts with the lowest priority
+ * are cut or left out first; the task itself always goes in whole.
+ */
+export interface ContextNote {
+  /** What the part is, in a few plain words: named in the log when it is cut or left out. */
+  name: string;
+  text: string;
+  /** Higher is kept first. The task's skills count as 30, the list of other skills as 35. */
+  priority: number;
+}
+
 export interface WorkerOptions {
   provider: ModelProvider;
   /** The project as this sub-agent sees it. Writes stay pending until the user accepts them. */
@@ -44,8 +58,8 @@ export interface WorkerOptions {
   /** The extension's terminal, where commands are shown as they run. */
   terminal?: CommandSink;
   task: Task;
-  /** Extra notes for the first message, such as what a failed earlier attempt did. */
-  context?: string;
+  /** Extra notes for the first message, such as what a failed earlier attempt did. As parts, each can give way on its own. */
+  context?: string | ContextNote[];
   checks: CheckConfig[];
   /** Rules read from the user's own message (userRules.ts): files not to change, the only files to change, no new packages. */
   userRules?: UserRules;
@@ -55,6 +69,12 @@ export interface WorkerOptions {
    * anything since its last write.
    */
   testCommand?: string;
+  /**
+   * The project's own test command as the extension found it (detectChecks: one of its own fixed strings, never
+   * project text), shown as the example of run_command. Comparison run 2026-12-07: the example was always
+   * "npm test", and sub-agents ran it in a Python project. Unset: the example names no command.
+   */
+  exampleCommand?: string;
   maxTurns?: number;
   signal?: AbortSignal;
   /** Asks the user about a call the policy flags. Resolves true to allow it. */
@@ -144,8 +164,6 @@ export class WorkerError extends Error {
 /** The sub-agent used every step it had without finishing. */
 export class OutOfStepsError extends WorkerError {}
 
-const REPLY_RESERVE = 4096;
-
 /** A report that says something was changed. */
 /** Commands that change files: sed -i, perl -i, redirects into a file, mv, cp, rm, tee, patch, git apply. */
 const WRITES_FILES = /\b(?:sed|perl)\s+(?:-\w*\s+)*-i\b|\bsed\s+-i|(?:^|[^>2&])>>?\s*[\w./-]|\b(?:mv|cp|rm|tee|patch|truncate|touch)\b|\bgit\s+apply\b/;
@@ -201,7 +219,10 @@ function toolLines(lines: [ToolCall["tool"], string][], tools: Set<ToolCall["too
 /** Every tool a researcher can have, for callers that build the prompt without a worker. */
 const ALL_RESEARCH_TOOLS = new Set<ToolCall["tool"]>(["list_files", "read_file", "read_files", "search", "run_command", "ask_coordinator", "finish"]);
 
-export function researchPrompt(withSkills = false, tools: Set<ToolCall["tool"]> = ALL_RESEARCH_TOOLS): string {
+/** The command in run_command's example: the project's own test command when known, else no command at all. */
+const exampleOf = (command: string | undefined) => JSON.stringify(command?.trim() || "...");
+
+export function researchPrompt(withSkills = false, tools: Set<ToolCall["tool"]> = ALL_RESEARCH_TOOLS, exampleCommand?: string): string {
   return `You are a research agent. You investigate one question about a project by reading its files and, when it helps, running commands. You cannot change files.
 
 Each reply is one JSON object: {"thought": "...", "call": {"tool": "...", ...}}. Make exactly one tool call per reply.
@@ -213,7 +234,7 @@ ${toolLines(
     ["read_file", `- {"tool":"read_file","path":"README.md","startLine":1,"endLine":200}`],
     ["read_files", `- {"tool":"read_files","paths":["src/a.js","src/b.js","src/c.js"]}  (reads up to 20 files in one call; use it when you have several files to check)`],
     ["search", `- {"tool":"search","query":"functionName"}  (searches the whole project, tests and root files included; add "glob":"src/**" only to narrow it)`],
-    ["run_command", `- {"tool":"run_command","command":"npm test","reason":"see whether the tests pass"}  (runs in a terminal the user watches; output comes back to you)`],
+    ["run_command", `- {"tool":"run_command","command":${exampleOf(exampleCommand)},"reason":"see whether the tests pass"}  (runs in a terminal the user watches; output comes back to you)`],
     ["ask_coordinator", `- {"tool":"ask_coordinator","question":"..."}  (ask the coordinator, who knows the user's messages and what other researchers found)`],
   ],
   tools,
@@ -242,7 +263,7 @@ Test task rules (every file of this task is a test file):
 - Before you finish, run the tests with run_command or run_check after your last change, and say in your summary how many passed and failed, from that output.
 - Never change a test's expected value or inputs just to make it pass, unless your task asks for that. If a test fails because the code it tests is wrong and that code is not in your files, keep the test, finish, and name the file and the failing test in your summary.`;
 
-export function systemPrompt(task: Task, checks: CheckConfig[], withSkills = false, tools: Set<ToolCall["tool"]> = ALL_CODER_TOOLS, role: AgentRole = "editor"): string {
+export function systemPrompt(task: Task, checks: CheckConfig[], withSkills = false, tools: Set<ToolCall["tool"]> = ALL_CODER_TOOLS, role: AgentRole = "editor", exampleCommand?: string): string {
   return `You are a coding agent working on one task in a project. Work step by step.
 
 Each reply is one JSON object: {"thought": "...", "call": {"tool": "...", ...}}. Make exactly one tool call per reply.
@@ -258,7 +279,7 @@ ${toolLines(
     ["insert_lines", `- {"tool":"insert_lines","path":"src/a.ts","line":1,"text":"'use strict';"}  (inserts lines before a line number, 1 = the very top; no text to match)`],
     // Only plain check names reach the prompt: a project's settings can name a check anything (F7).
     ["run_check", `- {"tool":"run_check","name":"${checks.find((c) => isPlainCheckName(c.name))?.name ?? "test"}"}  (available: ${checks.filter((c) => isPlainCheckName(c.name)).map((c) => c.name).join(", ") || "none"})`],
-    ["run_command", `- {"tool":"run_command","command":"npm test","reason":"see whether my change works"}  (runs a command in a terminal the user watches; output comes back to you)`],
+    ["run_command", `- {"tool":"run_command","command":${exampleOf(exampleCommand)},"reason":"see whether my change works"}  (runs a command in a terminal the user watches; output comes back to you)`],
     ["request_check", `- {"tool":"request_check","name":"pytest","command":"python -m pytest tests/test_api.py -q","reason":"runs the tests for the code I changed"}  (adds a command that verifies your task, also when it is checked at the end)`],
     ["ask_coordinator", `- {"tool":"ask_coordinator","question":"..."}  (ask the coordinator, who planned this work: what the user said, what research found, what other sub-agents do)`],
     ["ask_user", `- {"tool":"ask_user","question":"..."}  (only for a decision only the user can make)`],
@@ -346,39 +367,79 @@ export class Worker {
     this.role = roleOf(opts.task, opts.readOnly);
     this.tools = offeredTools(this.role, { askUser: !!opts.askUser, askCoordinator: !!opts.askCoordinator, skills: withSkills });
     this.sendSchema = offeredTurnSchema(this.tools);
-    const system = opts.readOnly ? researchPrompt(withSkills, this.tools) : systemPrompt(opts.task, opts.checks, withSkills, this.tools, this.role);
+    const rules = opts.readOnly ? researchPrompt(withSkills, this.tools, opts.exampleCommand) : systemPrompt(opts.task, opts.checks, withSkills, this.tools, this.role, opts.exampleCommand);
+    const system = opts.followUp ? `${rules}\n\n${FOLLOW_UP_RULES}` : rules;
     const earlier = (opts.history ?? []).filter((m) => m.role !== "system");
     // A resumed or reopened sub-agent already has what it read in its conversation.
     this.prepared = earlier.length > 0 || !!opts.followUp;
-    const skillNote = earlier.length ? "" : this.skillSection(opts.task.skills ?? []);
-    this.messages = [
-      { role: "system", content: opts.followUp ? `${system}\n\n${FOLLOW_UP_RULES}` : system },
-      ...(earlier.length
-        ? earlier
-        : [{ role: "user" as const, content: `Task: ${opts.task.title}\n\n${opts.task.instructions}${opts.context ? `\n\n${opts.context}` : ""}${skillNote ? `\n\n${skillNote}` : ""}${opts.askCoordinator ? `\n\n${KICKOFF}` : ""}` }]),
-    ];
+    this.messages = [{ role: "system", content: system }, ...(earlier.length ? earlier : [{ role: "user" as const, content: this.firstMessage(estimateTokens(system)) }])];
+  }
+
+  /** The reply's room and the conversation's, from the model's window as it is known now (it can be read from the server after the first call). */
+  private room(): { reserve: number; budget: number; result: number | undefined } {
+    const window = this.opts.provider.contextWindow;
+    if (!(window > 0)) return { reserve: stepReplyReserve(0), budget: Number.MAX_SAFE_INTEGER, result: undefined };
+    const reserve = stepReplyReserve(window);
+    return { reserve, budget: Math.max(1024, window - reserve), result: Math.floor(window * RESULT_SHARE) };
+  }
+
+  /**
+   * The first message: the task, the notes it was given, its skills. The rules and this message stay in every
+   * request of the sub-agent, so together they get a fixed share of the window (HEAD_SHARE) and the notes give
+   * way by priority when that is too small. Comparison run 2026-12-07 (8k window): this message was up to
+   * 17,000 characters (an earlier attempt's draft, the coordinator's findings, skills), half the window before
+   * the first step, and with one file read the request no longer fitted the model.
+   */
+  private firstMessage(rulesTokens: number): string {
+    const { task, context } = this.opts;
+    const notes: ContextNote[] = typeof context === "string" ? [{ name: "notes", text: context, priority: 50 }] : (context ?? []);
+    const window = this.opts.provider.contextWindow;
+    const room = window > 0 ? Math.floor(window * HEAD_SHARE) - rulesTokens - 8 : Number.MAX_SAFE_INTEGER;
+    const build = (giveSkills: boolean) => {
+      const skills = this.skillParts(giveSkills ? (task.skills ?? []) : undefined);
+      const sections: ContextSection[] = [
+        { name: "task", text: `Task: ${task.title}\n\n${task.instructions}`, priority: 100, required: true },
+        ...notes.filter((n) => n.text.trim()).map((n) => ({ name: n.name, text: n.text, priority: n.priority })),
+        ...(skills.givenText ? [{ name: "skills", text: skills.givenText, priority: 30 }] : []),
+        ...(skills.index ? [{ name: "the list of skills", text: skills.index, priority: 35 }] : []),
+        ...(this.opts.askCoordinator ? [{ name: "kickoff", text: KICKOFF, priority: 100, required: true }] : []),
+      ];
+      return { skills, fitted: fitToBudget(sections, room) };
+    };
+    let built = build(true);
+    // A skill is given whole or not at all: one that does not fit is listed instead, and load_skill reads it in full.
+    const skillsLeftOut = built.fitted.dropped.includes("skills") || built.fitted.truncated.includes("skills");
+    if (skillsLeftOut) built = build(false);
+    for (const s of built.skills.given) {
+      this.loadedSkills.add(s.name);
+      this.opts.log("skill", s.name, { name: s.name, source: s.source, given: true });
+    }
+    const leftOut = [...built.fitted.dropped, ...(skillsLeftOut ? ["skills"] : [])];
+    if (leftOut.length || built.fitted.truncated.length) {
+      const said = [leftOut.length ? `left out: ${leftOut.join(", ")}` : "", built.fitted.truncated.length ? `shortened: ${built.fitted.truncated.join(", ")}` : ""].filter(Boolean).join("; ");
+      this.opts.log("context_fitted", `To fit the model's context window of ${window} tokens, its first message was made smaller (${said})`, { window, leftOut, shortened: built.fitted.truncated });
+    }
+    return built.fitted.text;
   }
 
   /**
    * The skills part of the first message: the full text of the task's own
-   * skills, then a one-line list of the others it can load.
+   * skills, then a one-line list of the others it can load. Without `names`,
+   * no skill is given in full and all are listed.
    */
-  private skillSection(names: string[]): string {
-    if (!this.skills.length) return "";
-    const picked = names.map((n) => this.skills.find((s) => s.name === n)).filter((s): s is Skill => !!s);
+  private skillParts(names: string[] | undefined): { given: Skill[]; givenText: string; index: string } {
+    if (!this.skills.length) return { given: [], givenText: "", index: "" };
+    const picked = (names ?? []).map((n) => this.skills.find((s) => s.name === n)).filter((s): s is Skill => !!s);
     // The project's own conventions (AGENTS.md, .clinerules), once the user trusted them, apply to every
     // task like they do in other agents. The planner picking skills by topic left them out (e2e run on qwen3:8b).
-    const conventions = this.skills.filter((s) => isConventionSkill(s) && !picked.includes(s));
+    const conventions = names ? this.skills.filter((s) => isConventionSkill(s) && !picked.includes(s)) : [];
     const given = [...picked, ...conventions];
-    for (const s of given) {
-      this.loadedSkills.add(s.name);
-      this.opts.log("skill", s.name, { name: s.name, source: s.source, given: true });
-    }
-    const rest = this.skills.filter((s) => !this.loadedSkills.has(s.name));
-    const parts: string[] = [];
-    if (given.length) parts.push(`Skills for this task (follow them where they fit). ${SKILL_RULE}\n\n${given.map(skillText).join("\n\n")}`);
-    if (rest.length) parts.push(`${given.length ? "Other skills" : "Skills"} you can load with load_skill:\n${skillIndex(rest)}`);
-    return parts.join("\n\n");
+    const rest = this.skills.filter((s) => !given.includes(s));
+    return {
+      given,
+      givenText: given.length ? `Skills for this task (follow them where they fit). ${SKILL_RULE}\n\n${given.map(skillText).join("\n\n")}` : "",
+      index: rest.length ? `${given.length ? "Other skills" : "Skills"} you can load with load_skill:\n${skillIndex(rest)}` : "",
+    };
   }
 
   /** What load_skill returns. */
@@ -400,7 +461,9 @@ export class Worker {
   private async prepare(): Promise<void> {
     this.prepared = true;
     try {
-      const p = await prepareContext(this.role, this.opts.task, this.opts.sandbox, this.opts.provider.contextWindow);
+      // At most half of what the rules and the task leave free, so the first steps have room too.
+      const head = this.messages.reduce((n, m) => n + estimateTokens(m.content) + 4, 0);
+      const p = await prepareContext(this.role, this.opts.task, this.opts.sandbox, this.opts.provider.contextWindow, Math.floor((this.room().budget - head) / 2));
       if (!p.message) return;
       this.messages.push({ role: "user", content: p.message });
       this.opts.log("prepared", `Read before the first step: ${p.files.join(", ") || "the file list"}`, { role: this.role, files: p.files });
@@ -449,11 +512,11 @@ export class Worker {
    */
   private async compactOlderSteps(): Promise<void> {
     if (this.messages.length < this.retryCompactAt) return;
-    const budget = this.opts.provider.contextWindow - REPLY_RESERVE;
+    const { budget, reserve } = this.room();
     const plan = planStepCompaction(this.messages, budget);
     if (!plan) return;
     try {
-      const r = await compactSteps(this.opts.provider, this.messages, plan, budget, REPLY_RESERVE, this.opts.signal);
+      const r = await compactSteps(this.opts.provider, this.messages, plan, budget, reserve, this.opts.signal);
       this.messages = r.messages;
       this.opts.log("steps_compacted", `Summarized ${r.summarized} earlier message(s) into notes`, { messages: r.summarized, notes: r.notes });
     } catch (err) {
@@ -538,7 +601,7 @@ export class Worker {
         });
       }
       if (this.opts.compactSteps) await this.compactOlderSteps();
-      const context = compactHistory(this.messages, provider.contextWindow - REPLY_RESERVE);
+      const context = compactHistory(this.messages, this.room().budget);
       let thinking: string | undefined;
       const turn = await callStructured({
         provider,
@@ -716,7 +779,7 @@ export class Worker {
       }
       if (turn.call.tool === "run_command") {
         // Approved above (by the user, or by the "Run commands" switch).
-        const res = await runCheck({ name: "command", command: turn.call.command }, await this.commandDir(), signal, 4000, this.opts.terminal);
+        const res = await runCheck({ name: "command", command: turn.call.command }, await this.commandDir(), signal, resultChars(this.room().result, 4000), this.opts.terminal);
         this.logCommand(turn.call.command, res);
         this.noteExecuted(turn.call.command, res);
         // Run 13, readme-typo: a researcher "fixed" README.md with sed -i in its copy, and the answer said it was fixed.
@@ -763,6 +826,7 @@ export class Worker {
           this.noteExecuted(command, res);
         },
         said: this.opts.task.instructions,
+        maxResultTokens: this.room().result,
       });
       // Logged after the read, with the lines it showed: coverage counts only reads that worked (audit of PR #54).
       if (outcome.read?.length) this.opts.log("files_read", outcome.read.map((r) => r.path).join(", "), { reads: outcome.read });

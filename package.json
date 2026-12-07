@@ -145,8 +145,9 @@
         },
         "agentic.model.contextWindow": {
           "type": "number",
-          "default": 32768,
-          "description": "Context window in tokens. Prompts are budgeted to fit inside it. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "default": 0,
+          "minimum": 0,
+          "markdownDescription": "Context window in tokens. Prompts are sized to fit inside it. `0` (the default): the window the model server runs the model with, read from the server (Ollama, LM Studio, llama.cpp, vLLM) and shown in the chat; 32768 when the server does not say. A number is your own upper limit: the smaller of it and the server's value is used, and the chat says so when they differ. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
           "scope": "machine"
         },
         "agentic.model.temperature": {

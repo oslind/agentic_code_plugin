@@ -57,9 +57,20 @@ describe("planning a sub-agent's step compaction", () => {
   });
 
   it("always keeps at least the last few messages, even when they alone are large", () => {
-    const msgs = [...conversation(6, 100), ...conversation(2, 40000).slice(2)];
+    const msgs = [...conversation(6, 2000), ...conversation(2, 40000).slice(2)];
     const plan = planStepCompaction(msgs, 10000)!;
     expect(msgs.length - plan.keepFrom).toBe(4);
+  });
+
+  it("writes no notes when they would not be much smaller than the steps they replace", () => {
+    // Comparison run 2026-12-07 (8k window): the task message filled most of the room, and 78 of 397 sub-agent
+    // calls wrote notes on a few short steps. The older steps here are a few hundred tokens, the notes' limit 1200.
+    const msgs = [...conversation(6, 100), ...conversation(2, 40000).slice(2)];
+    expect(planStepCompaction(msgs, 10000)).toBeUndefined();
+    // A long task message does not make short steps worth notes either.
+    const long = conversation(8, 300);
+    long[1] = { role: "user", content: `Task: Add a toggle\n\n${"x".repeat(30000)}` };
+    expect(planStepCompaction(long, 10000)).toBeUndefined();
   });
 });
 

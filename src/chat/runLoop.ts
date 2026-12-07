@@ -12,6 +12,7 @@ import { CutOff, describeCutOff, failedCommandsOf, ResearchReport, summarizeRun,
 import { compactConversation, compactionNote, planCompaction } from "./compaction";
 import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchPurpose, researchQuestions, researchRoundLimit } from "./coordinatorChat";
 import { WorkspaceSandbox } from "../tools/sandbox";
+import { detectChecks } from "../checks/detect";
 import { Worker } from "../worker/worker";
 import { AnswerCheck, claimOf, Verification, verifyRoundLimit } from "../coordinator/verify";
 import { changedFilesOf, describeOutcome } from "./outcome";
@@ -590,6 +591,12 @@ export class RunLoop {
     // Researchers' commands run in their own copy of the project, made when the first one runs.
     const scratches: ScratchCopy[] = [];
     const provider = this.host.provider(c.workspaceRoot);
+    // The project's own test command, found by the extension from the project's files: the example researchers are shown.
+    const exampleCommand = await sandbox
+      .listFiles("**", 2000)
+      .then((files) => detectChecks(files, (p) => sandbox.readFile(p).catch(() => undefined)))
+      .then((found) => found.find((x) => x.name === "test")?.command)
+      .catch(() => undefined);
     const queue = [...added];
     this.oversight.supervise(run.id, c.id, maxTurns);
     const workerLoop = async () => {
@@ -616,7 +623,12 @@ export class RunLoop {
             skills,
             terminal,
             checkDir: () => scratch.sync(new Map()),
-            context: [researchPurpose(task.instructions, asked), learned ? untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) : ""].filter(Boolean).join("\n\n") || undefined,
+            // The user's question stays whole; what earlier researchers found gives way first in a small context window.
+            context: [
+              { name: "the user's question", priority: 95, text: researchPurpose(task.instructions, asked) },
+              ...(learned ? [{ name: "what earlier researchers found", priority: 40, text: untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) }] : []),
+            ],
+            exampleCommand,
             // Only commands reach this: a researcher's empty file scope refuses every write.
             approve: async (_reason, call) => call.tool === "run_command" && (await this.approvals.approveAgentCommand(c.id, run.id, task!, call)),
             inbox: () => this.s.drainInbox(run.id, task!.id),

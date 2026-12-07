@@ -59,11 +59,15 @@ export async function prepareContext(
   task: Pick<Task, "fileScope" | "instructions">,
   sandbox: ProjectFiles,
   contextWindow: number,
+  /** Most tokens the advance reads may take besides their share of the window: what the conversation has free. */
+  room = Number.MAX_SAFE_INTEGER,
 ): Promise<Prepared> {
   const none: Prepared = { reads: [], files: [] };
   if (contextWindow < MIN_PREPARE_WINDOW) return none;
   // The framing (header, rule, reminder) and each fence's tags count against the same share.
-  let budget = Math.floor(contextWindow * PREPARE_SHARE) - estimateTokens(`${HEADER}\n${DATA_RULE}\n${DATA_REMINDER}`);
+  let budget = Math.min(Math.floor(contextWindow * PREPARE_SHARE), room) - estimateTokens(`${HEADER}\n${DATA_RULE}\n${DATA_REMINDER}`);
+  // The conversation has no room to spare: the sub-agent reads what it needs itself, a part at a time.
+  if (budget < 200) return none;
   const parts: string[] = [];
   const reads: FileRead[] = [];
   const files: string[] = [];

@@ -6,6 +6,7 @@ import { ProjectFiles, readIfThere } from "../tools/sandbox";
 import { ToolCall } from "../tools/protocol";
 import { isSecretPath } from "../tools/policy";
 import { DATA_REMINDER, neutralize, restoreNeutralized, safeFileName, toolDataBlock } from "../context/untrusted";
+import { tokenRate } from "../context/budget";
 import { renameLeftovers } from "../coordinator/review";
 
 const MAX_READ_LINES = 300;
@@ -31,6 +32,19 @@ export interface ToolContext {
   onCommand?: (command: string, result: CheckResult) => void;
   /** The task's instructions, for rule checks that compare a draft with what was asked. */
   said?: string;
+  /**
+   * Most tokens one result may take: a share of the model's context window. A read then shows the lines that
+   * fit and says where to read on. Comparison run 2026-12-07 (8k window): a read of 300 lines was up to 3.7k
+   * tokens, nearly half the window, whatever else the conversation held. Unset: only the fixed limits apply.
+   */
+  maxResultTokens?: number;
+}
+
+/** Characters a result's project text may take under `maxResultTokens`, or `fixed` when that is smaller or nothing is set. */
+export function resultChars(maxResultTokens: number | undefined, fixed: number): number {
+  if (!(maxResultTokens && maxResultTokens > 0)) return fixed;
+  // The fence, the header line and the note on where to read on take a little of the same room.
+  return Math.max(400, Math.min(fixed, Math.floor(maxResultTokens * tokenRate()) - 300));
 }
 
 /** The lines of a file a read actually showed the model, so coverage counts what was seen, not what was asked for. */
@@ -107,11 +121,19 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         // The last line of a cut file may be cut too.
         if (head.truncated && lines.length > 1) lines.pop();
         const start = Math.max(1, call.startLine ?? 1);
-        const end = Math.min(lines.length, call.endLine ?? start + MAX_READ_LINES - 1, start + MAX_READ_LINES - 1);
-        const body = lines
-          .slice(start - 1, end)
-          .map((l, i) => `${String(start + i).padStart(4)}| ${shownLine(l)}`)
-          .join("\n");
+        const wanted = Math.min(lines.length, call.endLine ?? start + MAX_READ_LINES - 1, start + MAX_READ_LINES - 1);
+        // As many of the lines asked for as fit the result's share of the context, and always the first one.
+        const room = resultChars(ctx.maxResultTokens, Number.MAX_SAFE_INTEGER);
+        const shown: string[] = [];
+        let used = 0;
+        for (let n = start; n <= wanted; n++) {
+          const line = `${String(n).padStart(4)}| ${shownLine(lines[n - 1]!)}`;
+          if (used + line.length > room && shown.length) break;
+          shown.push(line);
+          used += line.length + 1;
+        }
+        const end = start + shown.length - 1;
+        const body = shown.join("\n");
         const more = end < lines.length ? `\n[lines ${end + 1}-${lines.length} not shown; read again with startLine=${end + 1}]` : "";
         const big = head.truncated ? `\n[the file is ${Math.round(head.size / (1024 * 1024))} MB; only its first ${lines.length} lines can be read. Use search to find something further on]` : "";
         const read: FileRead[] = end >= start ? [{ path: call.path, from: start, to: end, total: lines.length, cut: head.truncated }] : [];
@@ -124,7 +146,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         // Benchmark pass 1, find-throwing: a researcher given 15 files spent a model call (about 30 s) on each.
         // One call reads them all, each cut to its share of a fixed budget so the reply stays small.
         const paths = call.paths.map((x) => x.trim()).filter(Boolean);
-        const share = Math.max(400, Math.floor(MAX_READ_FILES_CHARS / Math.max(1, paths.length)));
+        const share = Math.max(400, Math.floor(resultChars(ctx.maxResultTokens, MAX_READ_FILES_CHARS) / Math.max(1, paths.length)));
         const parts: Part[] = [];
         const read: FileRead[] = [];
         for (const p of paths) {
@@ -163,9 +185,10 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
               : "No files match.",
           };
         }
-        const more = files.length > MAX_LIST ? "\n[more files not shown; use a narrower glob]" : "";
         // Secret files are never readable; their names are left out too (second audit of PR #55).
-        return { ok: true, output: [{ source: "file names", data: files.slice(0, MAX_LIST).filter((f) => !isSecretPath(f)).map(safeFileName).join("\n") }, more] };
+        const names = fitLines(files.slice(0, MAX_LIST).filter((f) => !isSecretPath(f)).map(safeFileName), resultChars(ctx.maxResultTokens, Number.MAX_SAFE_INTEGER));
+        const more = files.length > MAX_LIST || names.left ? "\n[more files not shown; use a narrower glob]" : "";
+        return { ok: true, output: [{ source: "file names", data: names.lines.join("\n") }, more] };
       }
       case "search": {
         const files = await ctx.sandbox.listFiles(call.glob ?? "**", 5000);
@@ -196,7 +219,9 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
           });
         }
         const partial = stoppedEarly ? `\n[search stopped after reading ${MAX_SEARCH_TOTAL_BYTES / (1024 * 1024)} MB; use a narrower glob]` : "";
-        return { ok: true, output: hits.length ? [{ source: "search results", data: hits.join("\n") }, partial] : `No matches for '${call.query}'.${partial}` };
+        const fit = fitLines(hits, resultChars(ctx.maxResultTokens, Number.MAX_SAFE_INTEGER));
+        const cut = fit.left ? `\n[${fit.left} more matches not shown; add a "glob" or search for something more specific]` : "";
+        return { ok: true, output: hits.length ? [{ source: "search results", data: fit.lines.join("\n") }, `${cut}${partial}`] : `No matches for '${call.query}'.${partial}` };
       }
       case "write_file": {
         // Null only when no file is there: one that cannot be read whole must not be replaced unseen (Gemini audit, F-11).
@@ -272,7 +297,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
       case "run_check": {
         const check = ctx.checks.find((c) => c.name === call.name);
         if (!check) return { ok: false, output: `Unknown check '${call.name}'.` };
-        const res = await runCheck(check, ctx.checkDir ? await ctx.checkDir() : ctx.sandbox.root, ctx.signal, undefined, ctx.terminal);
+        const res = await runCheck(check, ctx.checkDir ? await ctx.checkDir() : ctx.sandbox.root, ctx.signal, ctx.maxResultTokens ? resultChars(ctx.maxResultTokens, 4000) : undefined, ctx.terminal);
         ctx.onCommand?.(check.command, res);
         if (res.notFound) return { ok: false, output: `${check.name}: could not run, its command does not exist in this project (${res.output}). It is not a check of your work; do not run it again.` };
         return { ok: res.passed, output: [`${check.name}: ${res.passed ? "passed" : "FAILED"}\n`, { source: `output of check ${check.name}`, data: withAssertNotes(res.output) }] };
@@ -290,6 +315,18 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
   } catch (err) {
     return { ok: false, output: (err as Error).message };
   }
+}
+
+/** The first lines that fit `chars` (always the first one), and how many were left out. */
+function fitLines(lines: string[], chars: number): { lines: string[]; left: number } {
+  const out: string[] = [];
+  let used = 0;
+  for (const l of lines) {
+    if (used + l.length > chars && out.length) break;
+    out.push(l);
+    used += l.length + 1;
+  }
+  return { lines: out, left: lines.length - out.length };
 }
 
 /**

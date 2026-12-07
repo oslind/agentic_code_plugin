@@ -59,6 +59,8 @@ The names of secret files are left out of every file list too, so they do not re
 
 With an API key set, requests go only to an `https` address, or to plain `http` on this machine (`localhost`, `127.x.x.x`, `::1`). Any other address is refused before anything is sent, and a redirect is refused, so the key cannot be read on the network or passed on to another server. Without a key, plain `http` to another machine on your network still works.
 
+The extension also asks the server which context window it runs the model with (`/api/ps` and `/api/show` on Ollama, `/api/v1/models` or `/api/v0/models` on LM Studio, `/props` on llama.cpp, `/v1/models`). These questions go to the same address as the chat requests and nowhere else, never follow a redirect, carry the key only where a chat request would (where the key may not be sent, nothing is asked), give up after 3 seconds each, and their answers are read up to 2 MB. The only thing taken from an answer is one whole number of tokens, which sizes prompts; with a limit of your own in `agentic.model.contextWindow`, the smaller of the two is used, so a server cannot raise it.
+
 ## Commands
 
 **The command runner is not a sandbox.** A check or a command a sub-agent runs starts in the scratch copy, but it runs as you: `npm test`, `python -c ...` or a script in the project can read files elsewhere, use your network, and find credentials on disk. What the extension does:

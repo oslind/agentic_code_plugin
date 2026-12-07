@@ -315,6 +315,17 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       const files = Array.isArray(data.files) ? data.files.filter((f): f is string => typeof f === "string") : [];
       return agent({ text: files.length ? `Started with ${files.join(", ")} already read.` : "Started with the project's file list.", tag: "read ahead" });
     }
+    case "context_fitted": {
+      // Its first message was made smaller to fit the model's context window (worker.ts, firstMessage). Built
+      // from the names the extension gave the parts, never from text a model wrote.
+      const names = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+      const leftOut = names(data.leftOut);
+      const shortened = names(data.shortened);
+      if (!leftOut.length && !shortened.length) return undefined;
+      const window = typeof data.window === "number" ? ` of ${data.window.toLocaleString("en-US")} tokens` : "";
+      const parts = [leftOut.length ? `left out: ${leftOut.join(", ")}` : "", shortened.length ? `shortened: ${shortened.join(", ")}` : ""].filter(Boolean).join("; ");
+      return agent({ text: `Not everything I was given fits the model's context window${window}, so I started with less (${parts}). My task itself is whole.`, tag: "context" });
+    }
     case "plan_repair":
       return coordinator(`Plan adjusted: ${short(event.message)}`);
     default:

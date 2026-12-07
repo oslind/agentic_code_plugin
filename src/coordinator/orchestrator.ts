@@ -18,7 +18,7 @@ import { readyTasks, TaskStore } from "../state/taskStore";
 import { PendingChange, Task } from "../state/types";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
-import { commandEventData, CoordinatorReply, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
+import { commandEventData, ContextNote, CoordinatorReply, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
 import { DraftsNow, draftsOf } from "../changes/draftsNow";
 
 
@@ -216,42 +216,47 @@ export class Orchestrator {
    * coordinator learned before planning, and what the tasks it depends on
    * reported when they finished.
    */
-  private async briefingFor(task: Task): Promise<string | undefined> {
+  private async briefingFor(task: Task): Promise<ContextNote[]> {
     const run = await this.o.store.load(this.o.runId);
-    const parts: string[] = [];
+    const parts: ContextNote[] = [];
     // Briefings and reports were written by models that read project files: data, never instructions.
-    if (run.briefing) parts.push(untrustedSection("What the coordinator knows about this project:", "earlier research and sub-agent reports", run.briefing));
+    if (run.briefing) parts.push({ name: "what the coordinator knows about the project", priority: 40, text: untrustedSection("What the coordinator knows about this project:", "earlier research and sub-agent reports", run.briefing) });
     const reports = task.dependsOn
       .map((id) => run.tasks.find((t) => t.id === id))
       .filter((t): t is Task => !!t && t.status === "done" && !!t.summary)
       .map((t) => `- [report from sub-agent "${t.title}"] ${t.summary!.replace(/\s+/g, " ").slice(0, 600)}`);
-    if (reports.length) parts.push(untrustedSection("The tasks you build on are done. Their reports:", "reports from the tasks you build on", reports.join("\n")));
+    if (reports.length) parts.push({ name: "the reports of the tasks it builds on", priority: 60, text: untrustedSection("The tasks you build on are done. Their reports:", "reports from the tasks you build on", reports.join("\n")) });
     // Run 6: another sub-agent's draft that cannot load was in this one's files, and its tests failed on it.
     const broken = moduleStyleProblems((run.changes ?? []).filter((c) => c.status === "pending" && c.taskId !== task.id), await moduleStyleOf(this.root));
     if (broken.length) {
       const yours = (p: string) => task.fileScope.some((f) => p === f || p.startsWith(`${f.replace(/\/$/, "")}/`));
-      parts.push(
-        untrustedSection(
+      parts.push({
+        name: "problems in other sub-agents' drafts",
+        priority: 80,
+        text: untrustedSection(
           "Drafts of other sub-agents are in your files, not yet accepted, and these cannot load. If a file below is part of your task, fix it. If not, it is not yours to fix: when a test fails only because of it, finish and name it in your summary.",
           "problems found in other sub-agents' drafts",
           broken.map((b) => `- ${b}${task.fileScope.length && !yours(b.split(" ")[0] ?? "") ? " (not in your task)" : ""}`).join("\n"),
         ),
-      );
+      });
     }
-    return parts.length ? parts.join("\n\n") : undefined;
+    return parts;
   }
 
   /** What the last attempt left behind, so a retry can build on it instead of starting blind. */
-  private previousAttemptNote(task: Task): string | undefined {
+  private previousAttemptNote(task: Task): ContextNote[] {
     const error = task.error ?? task.lastError;
-    if (!error || task.attempts === 0) return undefined;
+    if (!error || task.attempts === 0) return [];
     const files = (task.unfinished ?? []).map((f) => `## ${f.path}\n${f.content}`).join("\n\n");
     const shown = files.length > 6000 ? `${files.slice(0, 6000)}\n[... cut ...]` : files;
     // Fenced (Gemini audit MED-3): the error and the drafts were written by a model that read project files.
+    // What went wrong matters more than what it wrote: in a small context window the drafts give way first.
     return [
-      untrustedSection("A previous attempt at this task failed. What went wrong:", "the previous attempt's error", error),
-      shown ? untrustedSection("What it had written is below for reference. Reuse what is still useful; it was never applied.", "the previous attempt's drafts", shown) : "It had not written anything.",
-    ].join("\n\n");
+      { name: "why the previous attempt failed", priority: 70, text: untrustedSection("A previous attempt at this task failed. What went wrong:", "the previous attempt's error", error) },
+      shown
+        ? { name: "the previous attempt's drafts", priority: 20, text: untrustedSection("What it had written is below for reference. Reuse what is still useful; it was never applied.", "the previous attempt's drafts", shown) }
+        : { name: "the previous attempt's drafts", priority: 70, text: "It had not written anything." },
+    ];
   }
 
   private async runTask(task: Task): Promise<void> {
@@ -273,7 +278,8 @@ export class Orchestrator {
       const planned = await this.o.store.load(this.o.runId);
       const accept = planned.acceptance ?? [];
       const mine = checksForTask(accept, fresh, planned.tasks.filter((t) => t.id === task.id || !["done", "failed", "cancelled"].includes(t.status)), planned.tasks.length);
-      const note = checkpoint ? undefined : [await this.briefingFor(fresh), this.previousAttemptNote(fresh), acceptanceNote(mine)].filter(Boolean).join("\n\n") || undefined;
+      const accepted = acceptanceNote(mine);
+      const note: ContextNote[] | undefined = checkpoint ? undefined : [...(await this.briefingFor(fresh)), ...this.previousAttemptNote(fresh), ...(accepted ? [{ name: "the checks its result must pass", priority: 90, text: accepted }] : [])];
       await this.setStatus(task, "running");
       // The project as on disk, plus what earlier tasks of this run proposed.
       const run = await this.o.store.load(this.o.runId);
@@ -330,6 +336,7 @@ export class Orchestrator {
         // From the user's own words only: the plan and the task text are model-written.
         userRules: userRulesOf((await this.o.store.load(this.o.runId)).userRequest ?? ""),
         testCommand: this.o.checks.length ? undefined : await this.testCommand(),
+        exampleCommand: await this.testCommand(),
         maxTurns: this.o.maxTurns,
         compactSteps: this.o.compactSteps,
         signal,

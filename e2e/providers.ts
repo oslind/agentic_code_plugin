@@ -49,6 +49,8 @@ export function liveProvider(c: LiveConfig, log: (message: string) => void): Mod
       model: c.model,
       apiKey: c.apiKey,
       contextWindow: c.contextWindow,
+      // As the extension does: the smaller of this and what the server runs the model with.
+      detectWindow: true,
       temperature: c.temperature,
       requestTimeoutMs: 0,
       silenceWarningMs: 120000,
@@ -60,6 +62,7 @@ export function liveProvider(c: LiveConfig, log: (message: string) => void): Mod
     fetch,
     (from, to, error) => log(`server rejected structured output "${from}" (${error}); using "${to}"`),
     (e) => log(e.resumed ? `server answered again after ${Math.round(e.silentMs / 1000)} s` : `server silent for ${Math.round(e.silentMs / 1000)} s`),
+    (n) => log(`context window (${n.tone}): ${n.text}`),
   );
   return new RetryingProvider(inner, 3, 1000, (n, ms, err) => log(`model request failed (${err.message.slice(0, 200)}); retry ${n + 1} in ${Math.round(ms / 1000)} s`));
 }
