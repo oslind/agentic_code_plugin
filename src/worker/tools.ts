@@ -258,7 +258,11 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         }
         await ctx.sandbox.writeFile(call.path, r.edited);
         const what = r.added ? `lines ${r.from}-${r.to} replaced with ${r.added} line(s)` : `lines ${r.from}-${r.to} deleted`;
-        const moved = r.moved ? ` Your line numbers were from before an earlier change: the lines that read as your "first" and "last" are at ${r.from}-${r.to} now, and were replaced there.` : "";
+        const moved = r.block
+          ? ` Your "first" held the whole block of old lines, and the file has them at ${r.from}-${r.to}, not at ${call.from}-${call.to}: those lines were replaced.`
+          : r.moved
+            ? ` Your line numbers were from before an earlier change: the lines that read as your "first" and "last" are at ${r.from}-${r.to} now, and were replaced there.`
+            : "";
         const delta = r.added - (r.to - r.from + 1);
         const shift = delta && r.to < r.total ? ` The lines that were after line ${r.to} are now ${Math.abs(delta)} line(s) further ${delta > 0 ? "down" : "up"}: read them again before you use their line numbers.` : "";
         return { ok: true, output: draftNote(call.path, what) + moved + shift + note + (await writeWarning(ctx, call.path, text, r.edited)), wrote: call.path };
@@ -400,7 +404,7 @@ export interface LineEdit {
 }
 
 export type LineEditResult =
-  | { ok: true; edited: string; from: number; to: number; added: number; total: number; moved: boolean }
+  | { ok: true; edited: string; from: number; to: number; added: number; total: number; moved: boolean; /** The whole old block stood in "first", and it is these lines, not the range of the call. */ block?: boolean }
   | { ok: false; why: string; show?: string };
 
 /** Lines `from`-`to` as a read shows them, with one line either side; of a long range only its two ends. */
@@ -420,6 +424,13 @@ function numberedAround(lines: string[], from: number, to: number): string {
  * - at the one other place where both read so, the same distance apart: numbers from before an earlier change
  *   that moved the lines as a block. More than one such place, or a range that grew or shrank, is refused.
  * A refusal says which line differs and where the two texts are, and shows the lines as they are now.
+ *
+ * Comparison attempt 4 (2026-12-07): of 70 calls 25 were refused because "last" was left out, and in 13 of
+ * those the model had put the whole old block in "first". A block of lines given whole is a stronger guard
+ * than its two ends, so it is taken as one: when "last" is not given and the lines of "first" stand in the
+ * file one after another (blank lines aside) from line `from`, or at one other place, those lines are
+ * replaced. If they end before line `to`, "first" was only the start of the range, and the call is refused
+ * as before. For one line (`to` equal to `from`) an empty "last" is the same as none.
  */
 export function replaceLines(text: string, edit: LineEdit): LineEditResult {
   const lines = text.split("\n");
@@ -432,14 +443,52 @@ export function replaceLines(text: string, edit: LineEdit): LineEditResult {
     return (end ? rows.at(-1) : rows[0]) ?? "";
   };
   const first = oneLine(edit.first, false);
-  const last = to === from && edit.last === undefined ? first : edit.last === undefined ? undefined : oneLine(edit.last, true);
+  const given = edit.last !== undefined && (to > from || edit.last.trim() !== "");
+  const last = given ? oneLine(edit.last!, true) : to === from ? first : undefined;
   const reads = (n: number, want: string) => {
     const line = lines[n - 1];
     if (line === undefined) return false;
     const has = shownLine(line).trim();
     return has === want || has === want.replace(/^\d+\|\s?/, "").trim();
   };
-  if (last === undefined) {
+  const added = edit.text === "" ? [] : edit.text.replace(/\n$/, "").split("\n");
+  const replace = (at: number, end: number, moved: boolean, block?: boolean): LineEditResult => {
+    const old = lines.slice(at - 1, end);
+    if (added.length === old.length && added.every((l, i) => l === old[i])) return { ok: false, why: `Your text is the same as lines ${at}-${end} are now, so there is nothing to change.` };
+    const edited = [...lines.slice(0, at - 1), ...added, ...lines.slice(end)].join("\n");
+    return { ok: true, edited, from: at, to: end, added: added.length, total: lines.length, moved, ...(block ? { block } : {}) };
+  };
+  if (to > from && !edit.last?.trim()) {
+    // No "last" (or an empty one), and "first" holds several lines: the old block given whole.
+    const rows = edit.first.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (rows.length >= 2) {
+      /** The line where the block that starts at line `start` ends, when the file has the rows there one after another. */
+      const blockEnd = (start: number): number | undefined => {
+        let n = start;
+        for (const [i, row] of rows.entries()) {
+          if (i > 0) {
+            n++;
+            while (n <= lines.length && !lines[n - 1]!.trim()) n++;
+          }
+          if (!reads(n, row)) return undefined;
+        }
+        return n;
+      };
+      let at = from;
+      let end = blockEnd(from);
+      if (end === undefined) {
+        const places = lines.map((_, i) => i + 1).filter((n) => blockEnd(n) !== undefined);
+        if (places.length === 1) {
+          at = places[0]!;
+          end = blockEnd(at);
+        }
+      }
+      // As long as the range of the call, or longer: the lines to replace are the ones it wrote out.
+      if (end !== undefined && end - at >= to - from) return replace(at, end, at !== from, end - at !== to - from);
+    }
+  }
+  // An empty "last" may still be right: the range can end at an empty line.
+  if (last === undefined || (to > from && !last && lines[to - 1]!.trim() !== "")) {
     return { ok: false, why: `"last" is missing: give the text of line ${to}, the last line you replace, so that a line number from before an earlier change is caught.`, show: numberedAround(lines, from, to) };
   }
   if (!first && !last) {
@@ -463,11 +512,7 @@ export function replaceLines(text: string, edit: LineEdit): LineEditResult {
     at = places[0]!;
     moved = true;
   }
-  const added = edit.text === "" ? [] : edit.text.replace(/\n$/, "").split("\n");
-  const old = lines.slice(at - 1, at + span);
-  if (added.length === old.length && added.every((l, i) => l === old[i])) return { ok: false, why: `Your text is the same as lines ${at}-${at + span} are now, so there is nothing to change.` };
-  const edited = [...lines.slice(0, at - 1), ...added, ...lines.slice(at + span)].join("\n");
-  return { ok: true, edited, from: at, to: at + span, added: added.length, total: lines.length, moved };
+  return replace(at, at + span, moved);
 }
 
 /**

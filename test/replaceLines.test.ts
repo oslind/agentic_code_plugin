@@ -8,11 +8,12 @@ import { promises as fs } from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { AgentMonitor } from "../src/coordinator/monitor";
 import { checkToolCall, isAutoApproved } from "../src/tools/policy";
 import { toolCallSchema, WRITE_TOOLS } from "../src/tools/protocol";
 import { WorkspaceSandbox } from "../src/tools/sandbox";
-import { offeredTools, roleAllows } from "../src/worker/roles";
+import { offeredTools, offeredTurnSchema, roleAllows } from "../src/worker/roles";
 import { executeTool, replaceLines } from "../src/worker/tools";
 import { previewChange, systemPrompt } from "../src/worker/worker";
 
@@ -97,6 +98,53 @@ describe("replace_lines as a sub-agent's tool", () => {
   });
   afterEach(() => fs.rm(root, { recursive: true, force: true }));
   const call = (over: Record<string, unknown> = {}) => toolCallSchema.parse({ tool: "replace_lines", path: "box.py", from: 6, to: 8, first: "if key in self.items:", last: "self.items.append(key)", text: "        self.items.append(key)", ...over });
+
+  it("takes the whole old block in \"first\" for the lines to replace when \"last\" is left out (comparison attempt 4)", () => {
+    // That run: 25 of 70 calls left "last" out, and 13 of them had the old block in "first".
+    const block = "        if key in self.items:\n            raise KeyError(key)\n        self.items.append(key)";
+    const r = replaceLines(PY, { from: 6, to: 8, first: block, text: "        self.items.append(key)" });
+    expect(r).toMatchObject({ ok: true, from: 6, to: 8, added: 1, moved: false });
+    expect(r.ok && r.block).toBeUndefined();
+    expect(r.ok && r.edited).toBe(PY.replace("        if key in self.items:\n            raise KeyError(key)\n", ""));
+    // An empty "last", as a server that asks for the field every time gets it, is the same as none.
+    expect(replaceLines(PY, { from: 6, to: 8, first: block, last: "", text: "        self.items.append(key)" })).toMatchObject({ ok: true, from: 6, to: 8 });
+    // The block is longer than the range the call gives: the lines it wrote out are the ones that go, and it is told.
+    const longer = replaceLines(PY, { from: 6, to: 7, first: block, text: "        self.items.append(key)" });
+    expect(longer).toMatchObject({ ok: true, from: 6, to: 8, block: true });
+    // Blank lines between its lines do not count, in the file or in the call.
+    const across = replaceLines(PY, { from: 2, to: 5, first: "def __init__(self):\n    self.items = []\ndef append(self, key, item):", text: "    def append(self, key, item):" });
+    expect(across).toMatchObject({ ok: true, from: 2, to: 5 });
+    // Numbers from before an earlier change: the one place where the block stands.
+    const moved = replaceLines(`import os\n\n${PY}`, { from: 6, to: 8, first: block, text: "        self.items.append(key)" });
+    expect(moved).toMatchObject({ ok: true, from: 8, to: 10, moved: true });
+  });
+
+  it("still asks for \"last\" when \"first\" holds only the start of the range, or lines the file does not have", () => {
+    // The first two of four lines: where the range ends is not shown by anything.
+    const start = replaceLines(PY, { from: 5, to: 8, first: "    def append(self, key, item):\n        if key in self.items:", text: "    def append(self, key, item):\n        return self" });
+    expect(start).toMatchObject({ ok: false, why: '"last" is missing: give the text of line 8, the last line you replace, so that a line number from before an earlier change is caught.' });
+    // One line of the block is not as the file has it.
+    const off = replaceLines(PY, { from: 6, to: 8, first: "if key in self.items:\n    raise ValueError(key)\nself.items.append(key)", text: "        pass" });
+    expect(off).toMatchObject({ ok: false });
+    expect(!off.ok && off.why).toMatch(/^"last" is missing/);
+    // The block stands twice: no guess.
+    const twice = `${PY}\n${PY}`;
+    expect(replaceLines(twice, { from: 3, to: 4, first: "def clear(self):\n    self.items = []\n    return self", text: "x" })).toMatchObject({ ok: false });
+    // An empty "last" for a range is the same as none, unless the range really ends at an empty line.
+    expect(replaceLines(PY, { from: 6, to: 8, first: "if key in self.items:", last: "", text: "        pass" })).toMatchObject({ ok: false, why: expect.stringMatching(/^"last" is missing/) });
+    expect(replaceLines(PY, { from: 9, to: 10, first: "return self", last: "", text: "        return self" })).toMatchObject({ ok: true, from: 9, to: 10 });
+    // For one line an empty or a repeated "last" is fine.
+    expect(replaceLines(PY, { from: 7, to: 7, first: "raise KeyError(key)", last: "", text: "            raise ValueError(key)" }).ok).toBe(true);
+    expect(replaceLines(PY, { from: 7, to: 7, first: "raise KeyError(key)", last: "raise KeyError(key)", text: "            raise ValueError(key)" }).ok).toBe(true);
+  });
+
+  it("asks the server for \"last\" every time, and still takes a reply without it as a step", () => {
+    const sent = z.toJSONSchema(offeredTurnSchema(offeredTools("editor", { askUser: false, askCoordinator: false, skills: false }))) as { properties: { call: { oneOf?: { properties: { tool: { const: string } }; required: string[] }[]; anyOf?: { properties: { tool: { const: string } }; required: string[] }[] } } };
+    const options = sent.properties.call.oneOf ?? sent.properties.call.anyOf!;
+    const lines = options.find((o) => o.properties.tool.const === "replace_lines")!;
+    expect(lines.required).toEqual(expect.arrayContaining(["path", "from", "to", "first", "last", "text"]));
+    expect(toolCallSchema.safeParse({ tool: "replace_lines", path: "a.py", from: 1, to: 2, first: "x", text: "y" }).success).toBe(true);
+  });
 
   it("drafts the change, and says where the lines below it went", async () => {
     const sandbox = await WorkspaceSandbox.create(root);
