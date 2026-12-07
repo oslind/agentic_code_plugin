@@ -18,6 +18,8 @@ import { ProviderError } from "../providers/openaiCompatible";
 import { ModelProvider } from "../providers/types";
 import { readyTasks, TaskStore } from "../state/taskStore";
 import { PendingChange, Task } from "../state/types";
+import { roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
+import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { commandEventData, ContextNote, CoordinatorReply, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
@@ -350,12 +352,7 @@ export class Orchestrator {
    * where the plan said. Counted by rule from the files, and said as a fact; what to do about it is the
    * sub-agent's call, because a task may also be to create the name.
    */
-  private async namesNotThere(task: Task, files: Pick<OverlayFiles, "readFile">): Promise<ContextNote | undefined> {
-    const texts = new Map<string, string>();
-    for (const p of task.fileScope.filter((f) => !/[*?]/.test(f)).slice(0, 8)) {
-      const text = await files.readFile(p, 1024 * 1024).catch(() => undefined);
-      if (text !== undefined) texts.set(p, text);
-    }
+  private async namesNotThere(task: Task, texts: ReadonlyMap<string, string>): Promise<ContextNote | undefined> {
     const names = namesNotInFiles(`${task.title}\n${task.instructions}`, texts).slice(0, 8);
     if (!names.length) return undefined;
     await this.log("names_not_found", names.join(", "), task.id, { names, files: [...texts.keys()] });
@@ -364,6 +361,24 @@ export class Orchestrator {
       priority: 85,
       text: `Checked by rule: your task names ${names.join(", ")}, and ${[...texts.keys()].join(", ")} ${texts.size === 1 ? "does" : "do"} not have ${names.length === 1 ? "that name" : "those names"} as ${texts.size === 1 ? "it is" : "they are"} now. If your task is to create ${names.length === 1 ? "it" : "them"}, do that. If your task speaks of ${names.length === 1 ? "it" : "them"} as already there, the plan was wrong about the code: search the project for the name, work on what is really there, and say in your summary what you found.`,
     };
+  }
+
+  /**
+   * The place in the code this task is about, measured from its files as they are now (coordinator/targets.ts):
+   * the lines of the functions and classes it names, which the sub-agent is shown before its first step, and a
+   * note when one of them is more than it can have in front of it. Comparison on tomlkit: a sub-agent given a
+   * class of 1,357 lines used every step it had. Counted, and said as a fact with a way to work; no model call.
+   */
+  private async placeFor(task: Task, texts: ReadonlyMap<string, string>): Promise<{ targets: Target[]; note?: ContextNote }> {
+    const window = this.o.provider.contextWindow;
+    const room = targetRoom(window);
+    const targets = targetsOf(`${task.title}\n${task.instructions}`, texts, room);
+    const large = tooLarge(task, texts, room);
+    if (!large) return { targets };
+    await this.log("target_size", large.fact, task.id, { lines: roomLines(room), targets: large.targets.map((t) => ({ path: t.path, name: t.name, from: t.from, to: t.to, total: t.total, whole: t.whole })) });
+    // The lines of a named place are shown in advance when the window is large enough for advance reads at all.
+    const shown = window >= MIN_PREPARE_WINDOW && large.targets.some((t) => !t.whole);
+    return { targets, note: { name: "the size of what it is to change", priority: 85, text: sizeNote(large, window, shown) } };
   }
 
   /** What the last attempt left behind, so a retry can build on it instead of starting blind. */
@@ -408,8 +423,12 @@ export class Orchestrator {
       const run = await this.o.store.load(this.o.runId);
       files = new OverlayFiles(await WorkspaceSandbox.create(this.root), pendingBase(run.changes));
       const overlay = files;
-      const missing = note ? await this.namesNotThere(fresh, overlay) : undefined;
+      // The task's own files as they are now, read once: for the names it gives and for the size of what it is to change.
+      const texts = note ? await scopeTexts(fresh, overlay) : undefined;
+      const missing = texts ? await this.namesNotThere(fresh, texts) : undefined;
       if (missing) note!.push(missing);
+      const place = texts ? await this.placeFor(fresh, texts) : undefined;
+      if (place?.note) note!.push(place.note);
       if (checkpoint) {
         // Drafts it already put up for review are pending changes of the run (or were decided): those are not restored.
         const recorded = new Set((run.changes ?? []).filter((c) => c.taskId === task.id).map((c) => c.path));
@@ -457,6 +476,7 @@ export class Orchestrator {
         terminal: this.o.terminal,
         task,
         context: note,
+        targets: place?.targets,
         checks: this.o.checks,
         // From the user's own words only: the plan and the task text are model-written.
         userRules: userRulesOf((await this.o.store.load(this.o.runId)).userRequest ?? ""),

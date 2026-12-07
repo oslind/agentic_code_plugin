@@ -22,6 +22,7 @@ import { compactHistory } from "./history";
 import { compactSteps, planStepCompaction } from "./stepSummary";
 import { executeTool, realBreaks, resultChars } from "./tools";
 import { prepareContext } from "./prepare";
+import type { Target } from "../coordinator/targets";
 import { AgentRole, isPlainCheckName, isTestCommand, markForgedNotes, notAvailable, offeredTools, offeredTurnSchema, roleAllows, roleOf, UNMET_NOTE } from "./roles";
 
 /** A message waiting for a sub-agent's next step: from the user, or from the coordinator keeping an eye on it. */
@@ -60,6 +61,11 @@ export interface WorkerOptions {
   task: Task;
   /** Extra notes for the first message, such as what a failed earlier attempt did. As parts, each can give way on its own. */
   context?: string | ContextNote[];
+  /**
+   * The places in its files the task is about, measured by the extension (coordinator/targets.ts). In a file too
+   * long to show whole, their lines are what is read for it before the first step, instead of the file's start.
+   */
+  targets?: Target[];
   checks: CheckConfig[];
   /** Rules read from the user's own message (userRules.ts): files not to change, the only files to change, no new packages. */
   userRules?: UserRules;
@@ -463,7 +469,7 @@ export class Worker {
     try {
       // At most half of what the rules and the task leave free, so the first steps have room too.
       const head = this.messages.reduce((n, m) => n + estimateTokens(m.content) + 4, 0);
-      const p = await prepareContext(this.role, this.opts.task, this.opts.sandbox, this.opts.provider.contextWindow, Math.floor((this.room().budget - head) / 2));
+      const p = await prepareContext(this.role, this.opts.task, this.opts.sandbox, this.opts.provider.contextWindow, Math.floor((this.room().budget - head) / 2), this.opts.targets);
       if (!p.message) return;
       this.messages.push({ role: "user", content: p.message });
       this.opts.log("prepared", `Read before the first step: ${p.files.join(", ") || "the file list"}`, { role: this.role, files: p.files });

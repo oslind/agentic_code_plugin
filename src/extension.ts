@@ -440,6 +440,7 @@ export function activate(context: vscode.ExtensionContext): void {
               {
                 request,
                 fileTree: paths.length ? fileTree(paths) : undefined,
+                project: sandbox,
                 maxTasks: userValue(vscode.workspace.getConfiguration("agentic.delegation"), "maxTasks", 12, isNumber),
                 skills: await skills.catalog(folder.uri.fsPath).catch(() => undefined),
               },

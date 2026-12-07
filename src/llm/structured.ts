@@ -103,6 +103,13 @@ export interface StructuredCallOptions<T> {
    * names another still gets a normal answer from the caller instead of a retry.
    */
   sendSchema?: z.ZodType;
+  /**
+   * A check of a valid reply against something the reply cannot show by itself, such as the project's files. What
+   * it returns goes back to the model once as the problem of its reply, within the same retries (no call is added
+   * to the most a caller already allows). A reply it sent back is still used when no later reply is valid, and the
+   * last attempt is never checked: the caller decides what to do with what is left.
+   */
+  recheck?: (value: T) => Promise<string | undefined>;
 }
 
 /**
@@ -146,6 +153,8 @@ export async function callStructured<T>(options: StructuredCallOptions<T>): Prom
   let lastReply = "";
   let lastError = "";
 
+  // A valid reply that the caller's own check sent back: used if nothing valid follows it.
+  let sentBack: { value: T } | undefined;
   // After a reply that thought until the length limit, the retries ask the server not to think.
   let thinkingCutOff = false;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -161,6 +170,7 @@ export async function callStructured<T>(options: StructuredCallOptions<T>): Prom
     lastReply = reply.content;
     const thinking = extractThinking(reply.content, reply.reasoning);
     if (thinking) options.onThinking?.(thinking);
+    let problem: string | undefined;
 
     try {
       // A reply stopped at the length limit is never used, even if what arrived happens to parse:
@@ -172,12 +182,18 @@ export async function callStructured<T>(options: StructuredCallOptions<T>): Prom
       const raw = extractJson(reply.content);
       const parsed = schema.safeParse(options.repair ? options.repair(raw) : raw);
       if (parsed.success) {
-        return parsed.data;
-      }
-      lastError = z.prettifyError(parsed.error);
+        // A check that cannot be made (a file that cannot be read) finds nothing.
+        const found = options.recheck && !sentBack && attempt < maxRetries ? await options.recheck(parsed.data).catch(() => undefined) : undefined;
+        signal?.throwIfAborted();
+        if (!found) return parsed.data;
+        sentBack = { value: parsed.data };
+        problem = found;
+      } else lastError = z.prettifyError(parsed.error);
     } catch (err) {
+      if (signal?.aborted) throw err;
       lastError = (err as Error).message;
     }
+    if (problem) lastError = problem;
 
     messages.push(
       // A cut-off reply is long by definition; sent back whole it would leave even less room for the next one.
@@ -186,10 +202,11 @@ export async function callStructured<T>(options: StructuredCallOptions<T>): Prom
         role: "user",
         // After a cut-off, "/no_think" asks Qwen3 models to answer without thinking (other models read it as plain text).
         // In the e2e runs, qwen3:8b sometimes thought until the 8192-token cap (about 6 minutes on Oskar's GPU) and gave nothing.
-        content: `Your reply was not valid. Problem:\n${lastError}\n\nReply again with only the corrected JSON object. No prose, no code fences.${reply.truncated ? " /no_think" : ""}`,
+        content: `${problem ?? `Your reply was not valid. Problem:\n${lastError}`}\n\nReply again with only the corrected JSON object. No prose, no code fences.${reply.truncated ? " /no_think" : ""}`,
       },
     );
   }
+  if (sentBack) return sentBack.value;
 
   throw new StructuredOutputError(
     `Model did not return valid ${schemaName} after ${maxRetries + 1} attempts: ${lastError}`,

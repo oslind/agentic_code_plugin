@@ -61,6 +61,8 @@ export function estimateTokens(text: string): number {
 export const HEAD_SHARE = 0.4;
 /** Share of the context window one tool result (a file read, a search, a command's output) may take. */
 export const RESULT_SHARE = 0.16;
+/** Share of the context window the reads the extension makes for a sub-agent before its first step may take (worker/prepare.ts). */
+export const PREPARE_SHARE = 0.2;
 
 /**
  * Tokens a sub-agent's conversation leaves free for the reply: a quarter of the window, at most the 4096 that

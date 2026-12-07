@@ -7,6 +7,8 @@ import { ModelProvider } from "../providers/types";
 import { SkillCatalog, skillIndex, skillText, SKILL_RULE, MAX_TASK_SKILLS } from "../skills/catalog";
 import { DEFAULT_MAX_TASKS, dropUnknownDependencies, mergeExtraTasks, MAX_TASKS, Plan, planSchema, Repair, repairPlan, snapScopes } from "./plan";
 import { pathsOfTree } from "../context/budget";
+import { ProjectFiles } from "../tools/sandbox";
+import { oversizedTasks, roomLines, sizeFeedback, targetRoom, TooLarge } from "./targets";
 
 // Kept short on purpose: small models follow a few concrete rules and one
 // example better than a long policy document.
@@ -63,6 +65,12 @@ export interface PlanInput {
    * readers noted, already cut to a size for this prompt. Model-written notes on project files, so it is fenced.
    */
   survey?: string;
+  /**
+   * The project's files, to measure what each task is to change (coordinator/targets.ts). A plan with a task
+   * that names a function, a class or a file larger than a sub-agent can have in front of it goes back to the
+   * planner once with the measured sizes. Without it nothing is measured.
+   */
+  project?: Pick<ProjectFiles, "readFile">;
   /** Most tasks the plan may have (agentic.delegation.maxTasks). */
   maxTasks?: number;
   /** Skills the planner may give tasks, and its own planning skills. */
@@ -77,6 +85,11 @@ export interface PlanResult {
   addedReferences?: string[];
   /** fileScope paths the planner garbled, put right by snapScopes(). */
   snappedScopes?: { taskId: string; from: string; to: string }[];
+  /**
+   * Tasks measured as larger than a sub-agent can have in front of it: those the first plan had, which went back
+   * to the planner, and those the plan still has. Set when the project's files were given.
+   */
+  sizes?: { sentBack: TooLarge[]; left: TooLarge[] };
 }
 
 /** The heading of the project's file listing in a prompt. */
@@ -183,7 +196,7 @@ export function buildPlannerMessages(input: PlanInput, contextWindow: number) {
       priority: 45,
       wrap: (survey) =>
         untrustedSection(
-          "A survey of the project's code, made for this request: facts the extension counted, and readers' notes on the lines they read. Plan against it: a task names a function or class only where the survey or the outlines show it, with the file it is in and its lines:",
+          `A survey of the project's code, made for this request: facts the extension counted, and readers' notes on the lines they read. Plan against it: a task names a function or class only where the survey or the outlines show it, with the file it is in and its lines. One sub-agent can have about ${roomLines(targetRoom(contextWindow))} lines of code in front of it while it changes them: a task that changes code names one function or method of at most that size, or one part of a larger one by its lines:`,
           "the survey of the project's code",
           survey,
         ),
@@ -215,6 +228,10 @@ export async function planRequest(
   options: { signal?: AbortSignal; onAttempt?: (n: number, error?: string) => void; onThinking?: (thinking: string) => void } = {},
 ): Promise<PlanResult> {
   const { messages, dropped } = buildPlannerMessages(input, provider.contextWindow);
+  // What was read to measure the first plan is not read again for the next.
+  const seen = new Map<string, string | null>();
+  let sentBack: TooLarge[] = [];
+  const project = input.project;
   const plan = await callStructured({
     maxTokens: PLAN_MAX_TOKENS,
     provider,
@@ -226,6 +243,13 @@ export async function planRequest(
     schemaName: "plan",
     repair: (v) => mergeExtraTasks(dropUnknownDependencies(v), taskLimit(input)),
     maxRetries: 3,
+    // Measured, not judged: what the plan asks one sub-agent to change, next to what it can have in front of it.
+    recheck:
+      project &&
+      (async (p) => {
+        sentBack = await oversizedTasks(p.tasks, project, provider.contextWindow, seen);
+        return sentBack.length ? sizeFeedback(sentBack, provider.contextWindow) : undefined;
+      }),
     signal: options.signal,
     onAttempt: options.onAttempt,
     onThinking: options.onThinking,
@@ -233,7 +257,31 @@ export async function planRequest(
   const snapped = snapScopes(plan, pathsOfTree(input.fileTree), [input.request, input.userWords ?? ""].join("\n"), input.userWords?.trim() || input.request);
   const covered = coverReferences(snapped.plan, input.references, [input.userWords ?? "", input.request].join("\n"), taskLimit(input));
   const repaired = repairPlan(covered.plan);
-  return { ...repaired, plan: withKnownSkills(repaired.plan, input.skills), droppedContext: dropped, snappedScopes: snapped.snapped, addedReferences: covered.added };
+  const left = project ? await oversizedTasks(repaired.plan.tasks, project, provider.contextWindow, seen).catch(() => []) : [];
+  return {
+    ...repaired,
+    plan: withKnownSkills(repaired.plan, input.skills),
+    droppedContext: dropped,
+    snappedScopes: snapped.snapped,
+    addedReferences: covered.added,
+    ...(project ? { sizes: { sentBack, left } } : {}),
+  };
+}
+
+/**
+ * What happened to a plan whose tasks were measured as too large, in a sentence for the run's log and the chat.
+ * Built by the extension from what it counted; the names in it are the project's own.
+ */
+export function planSizedMessage(sizes: PlanResult["sizes"]): string | undefined {
+  if (!sizes || (!sizes.sentBack.length && !sizes.left.length)) return undefined;
+  const list = (found: TooLarge[]) => `${found.slice(0, 3).map((f) => f.fact).join("; ")}${found.length > 3 ? `; and ${found.length - 3} more` : ""}`;
+  const first = sizes.sentBack.length ? `the first plan gave ${sizes.sentBack.length} task(s) more code than one sub-agent can have in front of it at once (${list(sizes.sentBack)}). The planner was shown the measured sizes and planned again.` : "";
+  const left = sizes.left.length
+    ? `${first ? " Still" : "The plan is"} too large in ${sizes.left.length} task(s) (${list(sizes.left)}): each of those sub-agents is told the measured size and to make one small, complete change.`
+    : first
+      ? " Every task now fits."
+      : "";
+  return `${first}${left}`;
 }
 
 /**

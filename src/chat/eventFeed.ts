@@ -334,6 +334,23 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       if (!names.length || !files.length) return undefined;
       return agent({ text: `Checked by rule: my task names ${names.map((n) => `\`${n}\``).join(", ")}, which ${files.join(", ")} ${files.length === 1 ? "does" : "do"} not have. I was told so and will look for what is really there.`, tag: "names" });
     }
+    case "target_size": {
+      // Measured by rule from the task's own files (orchestrator.placeFor). Names and paths are the project's, shown as code.
+      const targets = Array.isArray(data.targets) ? data.targets.filter((t): t is Record<string, unknown> => !!t && typeof t === "object" && typeof (t as Record<string, unknown>).path === "string") : [];
+      const lines = typeof data.lines === "number" && data.lines > 0 ? ` (about ${Math.floor(data.lines)} lines)` : "";
+      const said = targets.slice(0, 2).flatMap((t) => {
+        const path = short(String(t.path), 120);
+        const span = typeof t.from === "number" && typeof t.to === "number" ? t.to - t.from + 1 : undefined;
+        if (t.whole === true && typeof t.total === "number") return [`${path} is ${Math.floor(t.total)} lines`];
+        if (span === undefined) return [];
+        return [typeof t.name === "string" && /^[\w$.]{1,120}$/.test(t.name) ? `\`${t.name}\` in ${path} is ${span} lines` : `lines ${t.from}-${t.to} of ${path} are ${span} lines`];
+      });
+      if (!said.length) return undefined;
+      return agent({ text: `Checked by rule: ${said.join(", and ")}, more than I can have in front of me at once in this context window${lines}. I was told to make one small, complete change there and to say what is left.`, tag: "size" });
+    }
+    case "plan_sized":
+      // Written by the extension from what it measured (runLoop.makePlan): which tasks were too large for one sub-agent.
+      return coordinator(`Plan adjusted: ${short(event.message, 600)}`);
     case "plan_repair":
       return coordinator(`Plan adjusted: ${short(event.message)}`);
     default:

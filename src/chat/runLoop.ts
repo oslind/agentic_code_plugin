@@ -1,7 +1,7 @@
 import { escapeRegExp } from "../context/outline";
 import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
-import { planRequest } from "../coordinator/planner";
+import { planRequest, planSizedMessage } from "../coordinator/planner";
 import { RunOutcome } from "../coordinator/orchestrator";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
@@ -349,6 +349,7 @@ export class RunLoop {
           this.host.log("info", "This is the conversation's first message, so the plan is made from the user's own words and not from the coordinator's rewrite of them.");
           t = { ...t, request: own };
         }
+        const projectFiles = await WorkspaceSandbox.create(c.workspaceRoot).catch(() => undefined);
         const result = await planRequest(
           provider,
           {
@@ -356,9 +357,9 @@ export class RunLoop {
             userWords: userRequest,
             earlierUserWords: userMessagesOf(c.entries).filter((m) => m.trim() !== userRequest?.trim()).slice(-3),
             references: await this.renameReferences(c.workspaceRoot, userRequest ?? t.request),
-            outlines: await WorkspaceSandbox.create(c.workspaceRoot)
-              .then((files) => outlinesOfNamedFiles(files, fileTree, [t.request, userRequest ?? ""]))
-              .catch(() => undefined),
+            outlines: projectFiles && (await outlinesOfNamedFiles(projectFiles, fileTree, [t.request, userRequest ?? ""]).catch(() => undefined)),
+            // Each task's place in the code is measured against what one sub-agent can have in front of it.
+            project: projectFiles,
             fileTree,
             learned,
             survey: survey && digest(survey.record, digestChars(provider.contextWindow, 0.2), { pointsFirst: true }),
@@ -402,6 +403,8 @@ export class RunLoop {
         for (const r of result.repairs) {
           await this.tasks.log({ runId: run.id, taskId: r.taskId, type: "plan_repair", message: `${r.taskId} now waits for ${r.addedDependency}: ${r.reason}` });
         }
+        const sized = planSizedMessage(result.sizes);
+        if (sized) await this.tasks.log({ runId: run.id, type: "plan_sized", message: sized, data: { sentBack: result.sizes!.sentBack.map((x) => x.taskId), left: result.sizes!.left.map((x) => x.taskId) } });
         const n = result.plan.tasks.length;
         await this.s.append(c.id, {
           author: "coordinator",

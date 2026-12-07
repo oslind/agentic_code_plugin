@@ -1092,14 +1092,28 @@ describe("ChatController", () => {
         during: finishAll,
       });
       const sending = controller.send("add users");
+      // This test timed out once in CI (run on 90f6c21) and never here, 400 runs in a row under load included. A
+      // wait that ends without its card now says what the chat shows, so the next time explains itself.
+      let ended = false;
+      void sending.then(
+        () => (ended = true),
+        () => (ended = true),
+      );
+      const showing = async () => JSON.stringify(((await controller.state()).current?.entries ?? []).map((e) => [e.author, e.kind ?? "", e.tag ?? "", e.decided ?? "", e.text.slice(0, 100)]));
+      const until = Date.now() + 20000;
       let card: ChatEntry | undefined;
-      for (let i = 0; i < WAIT_MS / 20 && !card; i++) {
+      while (!card && !ended && Date.now() < until) {
         await new Promise((r) => setTimeout(r, 20));
         card = (await controller.state()).current?.entries.find((e) => e.kind === "approval" && e.author === "coordinator" && !e.decided);
       }
-      expect(card!.text).toMatch(/node -v.*verify the work/);
-      await controller.decide(card!.id, { kind: "deny" });
-      await sending;
+      if (!card) throw new Error(`No approval card for the check (the prompt ${ended ? "ended without asking" : "is still running"}). The chat shows: ${await showing()}`);
+      expect(card.text).toMatch(/node -v.*verify the work/);
+      await controller.decide(card.id, { kind: "deny" });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => void showing().then((s) => reject(new Error(`The prompt did not end after the check was denied. The chat shows: ${s}`))), Math.max(1000, until + 5000 - Date.now()));
+      });
+      await Promise.race([sending, late]).finally(() => clearTimeout(timer));
       const entries = (await controller.state()).current!.entries;
       expect(entries.find((e) => e.tag === "checked by reading")!.text).toMatch(/test skipped \(not approved\)/);
     });
