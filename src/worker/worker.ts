@@ -2,7 +2,7 @@ import { UserRules } from "../context/userRules";
 import { CommandSink } from "../checks/commandTerminal";
 import { ApproveCommand, CheckConfig, CheckResult, runCheck } from "../checks/runner";
 import { toPlainText } from "../checks/terminalText";
-import { neutralize, restoreNeutralized } from "../context/untrusted";
+import { DATA_REMINDER, neutralize, restoreNeutralized, toolDataBlock } from "../context/untrusted";
 import { answerForSubAgent, coordinatorNote, MAX_COORDINATOR_QUESTIONS } from "../coordinator/consult";
 import { MAX_REVIEW_ROUNDS, reviewFeedback, ReviewSkip, ReviewVerdict } from "../coordinator/review";
 import { callStructured } from "../llm/structured";
@@ -719,7 +719,7 @@ export class Worker {
           ? "\nNote: you are a read-only researcher. This command ran in a scratch copy that is thrown away, so it changed nothing in the user's project. Do not say in your report that anything was changed or fixed; report what you found, and what should change."
           : "";
         // Command output is project text like a read: neutralized the same way (second audit of PR #55, F4).
-        this.messages.push({ role: "user", content: neutralize(commandResult(turn.call.command, res)) + this.sameFailureNote(turn.call.command, res) + readOnlyNote });
+        this.messages.push({ role: "user", content: commandResult(turn.call.command, res) + this.sameFailureNote(turn.call.command, res) + readOnlyNote });
         continue;
       }
       if (turn.call.tool === "request_check") {
@@ -816,8 +816,11 @@ export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max =
 /** What the model is told after run_command. */
 export function commandResult(command: string, res: CheckResult): string {
   const status = res.notFound ? "did not run: the command does not exist here" : res.timedOut ? "timed out" : res.code === 0 ? "exit code 0" : res.code === undefined || res.code === null ? "did not run" : `exit code ${res.code}`;
-  // Output can hold file text (cat, a test's diff): chat-template tokens and data fences are broken, like read_file's.
-  return `Result of \`${command}\` (${status}):\n${neutralize(res.output.trim()) || "(no output)"}`;
+  // Output can hold file text (cat, a test's diff): fenced as data, with chat-template tokens and data fences
+  // broken, like read_file's (external audit of 0.7.0, finding 2).
+  const head = neutralize(`Result of \`${command}\` (${status}):`);
+  const output = res.output.trim();
+  return output ? `${head}\n${toolDataBlock("command output", output)}\n${DATA_REMINDER}` : `${head}\n(no output)`;
 }
 
 /** The most command output shown in the chat; the terminal has all of it. */

@@ -5,7 +5,7 @@ import { withAssertNotes } from "../checks/failures";
 import { ProjectFiles } from "../tools/sandbox";
 import { ToolCall } from "../tools/protocol";
 import { isSecretPath } from "../tools/policy";
-import { neutralize, restoreNeutralized, safeFileName } from "../context/untrusted";
+import { DATA_REMINDER, neutralize, restoreNeutralized, safeFileName, toolDataBlock } from "../context/untrusted";
 import { renameLeftovers } from "../coordinator/review";
 
 const MAX_READ_LINES = 300;
@@ -62,17 +62,40 @@ function shownLine(line: string): string {
   return line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)} [… line cut: ${line.length - MAX_LINE_CHARS} more characters]` : line;
 }
 
+/** Text read from the project (file lines, file names, search hits, check output), with where it came from. */
+interface Data {
+  data: string;
+  source: string;
+}
+
+/** A tool result as runTool builds it: the extension's own text, and project text that executeTool fences. */
+type Part = string | Data;
+
+interface RawOutcome extends Omit<ToolOutcome, "output"> {
+  output: string | Part[];
+}
+
 /**
  * Runs an already policy-checked call. Every file access goes through the sandbox. Every result, errors and
  * file names included, is neutralized here, the one place all tool output passes (second audit of PR #55, F4):
- * project text can never carry a live chat-template token or a data fence to the model.
+ * project text can never carry a live chat-template token or a data fence to the model. Text read from the
+ * project is also fenced in <untrusted_data> tags labelled with its source, like the files given before the
+ * first step (external audit of 0.7.0, finding 2). The extension's own notes stay outside the fence.
  */
-export async function executeTool(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
+export async function executeTool(call: ToolCall, ctx: ToolContext, options: { fence?: boolean } = {}): Promise<ToolOutcome> {
   const out = await runTool(call, ctx);
-  return { ...out, output: neutralize(out.output) };
+  return { ...out, output: renderParts(out.output, options.fence ?? true) };
 }
 
-async function runTool(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
+/** `fence: false` is for a caller that fences the whole result itself (prepare.ts), so it is not fenced twice. */
+function renderParts(output: string | Part[], fence: boolean): string {
+  if (typeof output === "string") return neutralize(output);
+  if (!fence) return neutralize(output.map((p) => (typeof p === "string" ? p : p.data)).join(""));
+  const text = output.map((p) => (typeof p === "string" ? neutralize(p) : toolDataBlock(p.source, p.data))).join("");
+  return output.some((p) => typeof p !== "string") ? `${text}\n${DATA_REMINDER}` : text;
+}
+
+async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
   try {
     switch (call.tool) {
       case "read_file": {
@@ -94,19 +117,20 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
         const read: FileRead[] = end >= start ? [{ path: call.path, from: start, to: end, total: lines.length, cut: head.truncated }] : [];
         // File text is shown with chat-template tokens and data fences broken (neutralize), and the name escaped,
         // so a file cannot fake a turn or a fence (security audit of PR #55). Writes put such tokens back.
-        return { ok: true, output: `${safeFileName(call.path)} (${head.truncated ? `first ${lines.length}` : lines.length} lines)\n${neutralize(body)}${more}${big}`, read };
+        const name = safeFileName(call.path);
+        return { ok: true, output: [`${name} (${head.truncated ? `first ${lines.length}` : lines.length} lines)\n`, { source: `file ${name}`, data: body }, `${more}${big}`], read };
       }
       case "read_files": {
         // Benchmark pass 1, find-throwing: a researcher given 15 files spent a model call (about 30 s) on each.
         // One call reads them all, each cut to its share of a fixed budget so the reply stays small.
         const paths = call.paths.map((x) => x.trim()).filter(Boolean);
         const share = Math.max(400, Math.floor(MAX_READ_FILES_CHARS / Math.max(1, paths.length)));
-        const parts: string[] = [];
+        const parts: Part[] = [];
         const read: FileRead[] = [];
         for (const p of paths) {
           const head = await ctx.sandbox.readHead(p, MAX_READ_BYTES).catch((err: Error) => ({ error: err.message }));
           if ("error" in head) {
-            parts.push(`${safeFileName(p)}: could not be read (${head.error}).${await samePathHint(ctx, p)}`);
+            parts.push(`${parts.length ? "\n\n" : ""}${safeFileName(p)}: could not be read (${head.error}).${await samePathHint(ctx, p)}`);
             continue;
           }
           const lines = head.text.split("\n");
@@ -121,21 +145,27 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
           }
           const more = shown.length < lines.length ? `\n[lines ${shown.length + 1}-${lines.length} not shown; read them with read_file and startLine=${shown.length + 1}]` : "";
           const big = head.truncated ? `\n[the file is too large to read to its end; only its first ${lines.length} lines can be read]` : "";
-          parts.push(`${safeFileName(p)} (${lines.length} lines)\n${neutralize(shown.join("\n"))}${more}${big}`);
+          const name = safeFileName(p);
+          parts.push(`${parts.length ? "\n\n" : ""}${name} (${lines.length} lines)\n`, { source: `file ${name}`, data: shown.join("\n") }, `${more}${big}`);
           read.push({ path: p, from: 1, to: shown.length, total: lines.length, cut: head.truncated });
         }
-        return { ok: true, output: parts.join("\n\n"), read };
+        return { ok: true, output: parts, read };
       }
       case "list_files": {
         const files = await ctx.sandbox.listFiles(call.glob, MAX_LIST + 1);
         if (files.length === 0) {
           // Check 2026-11-09: list_files "mod_002.js" (no folder) found nothing, and the file was reported missing.
           const elsewhere = /[*?[{]/.test(call.glob) ? [] : await ctx.sandbox.listFiles(`**/${call.glob.split("/").pop()}`, 5).catch(() => [] as string[]);
-          return { ok: true, output: elsewhere.length ? `No files match "${call.glob}" exactly, but the project has: ${elsewhere.map(safeFileName).join(", ")}. Paths start at the project root.` : "No files match." };
+          return {
+            ok: true,
+            output: elsewhere.length
+              ? [`No files match "${call.glob}" exactly, but the project has:\n`, { source: "file names", data: elsewhere.filter((f) => !isSecretPath(f)).map(safeFileName).join("\n") }, "\nPaths start at the project root."]
+              : "No files match.",
+          };
         }
         const more = files.length > MAX_LIST ? "\n[more files not shown; use a narrower glob]" : "";
         // Secret files are never readable; their names are left out too (second audit of PR #55).
-        return { ok: true, output: files.slice(0, MAX_LIST).filter((f) => !isSecretPath(f)).map(safeFileName).join("\n") + more };
+        return { ok: true, output: [{ source: "file names", data: files.slice(0, MAX_LIST).filter((f) => !isSecretPath(f)).map(safeFileName).join("\n") }, more] };
       }
       case "search": {
         const files = await ctx.sandbox.listFiles(call.glob ?? "**", 5000);
@@ -162,11 +192,11 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
           scanned += Buffer.byteLength(text, "utf8");
           if (text.includes("\u0000")) continue;
           text.split("\n").forEach((line, i) => {
-            if (hits.length < MAX_MATCHES && line.includes(call.query)) hits.push(`${safeFileName(f)}:${i + 1}: ${neutralize(line.trim().slice(0, 200))}`);
+            if (hits.length < MAX_MATCHES && line.includes(call.query)) hits.push(`${safeFileName(f)}:${i + 1}: ${line.trim().slice(0, 200)}`);
           });
         }
         const partial = stoppedEarly ? `\n[search stopped after reading ${MAX_SEARCH_TOTAL_BYTES / (1024 * 1024)} MB; use a narrower glob]` : "";
-        return { ok: true, output: (hits.length ? hits.join("\n") : `No matches for '${call.query}'.`) + partial };
+        return { ok: true, output: hits.length ? [{ source: "search results", data: hits.join("\n") }, partial] : `No matches for '${call.query}'.${partial}` };
       }
       case "write_file": {
         const existing = await ctx.sandbox.readFile(call.path).catch(() => null);
@@ -244,7 +274,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<ToolOutcome> {
         const res = await runCheck(check, ctx.checkDir ? await ctx.checkDir() : ctx.sandbox.root, ctx.signal, undefined, ctx.terminal);
         ctx.onCommand?.(check.command, res);
         if (res.notFound) return { ok: false, output: `${check.name}: could not run, its command does not exist in this project (${res.output}). It is not a check of your work; do not run it again.` };
-        return { ok: res.passed, output: `${check.name}: ${res.passed ? "passed" : "FAILED"}\n${neutralize(withAssertNotes(res.output))}` };
+        return { ok: res.passed, output: [`${check.name}: ${res.passed ? "passed" : "FAILED"}\n`, { source: `output of check ${check.name}`, data: withAssertNotes(res.output) }] };
       }
       case "finish":
         return { ok: true, output: call.summary };

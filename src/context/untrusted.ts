@@ -95,6 +95,15 @@ export function dataBlock(source: string, body: string): string {
 }
 
 /**
+ * Fences text a tool read from the project (a file, search hits, command
+ * output) for a sub-agent's conversation. Unlike dataBlock() the body is not
+ * trimmed, so line numbers and indentation stay as read.
+ */
+export function toolDataBlock(source: string, body: string): string {
+  return `<${DATA_TAG} source="${label(source)}">\n${neutralize(body.replace(/\n+$/, ""))}\n</${DATA_TAG}>`;
+}
+
+/**
  * A heading, the rule, and the fenced text: the form untrusted findings take
  * whenever they are passed on to another model (planner, later sub-agents).
  */
