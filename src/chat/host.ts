@@ -32,8 +32,10 @@ export interface ChatHost {
   /**
    * Checks for a folder: the ones the user approved for it before (if any),
    * the defaults from settings, and suggestions from the project's files.
+   * `userDefaults` are the defaults from the user's own settings; the rest of `defaults` came from the project's
+   * .vscode/settings.json (second audit of 0.7.0, F3). Unset: all defaults count as the project's.
    */
-  checksFor(workspaceRoot: string): Promise<{ saved?: CheckConfig[]; defaults: CheckConfig[]; detected: DetectedCheck[] }>;
+  checksFor(workspaceRoot: string): Promise<{ saved?: CheckConfig[]; defaults: CheckConfig[]; userDefaults?: CheckConfig[]; detected: DetectedCheck[] }>;
   saveChecks(workspaceRoot: string, checks: CheckConfig[]): Promise<void>;
   /** The auto-approve switches. */
   permissions(): AutoApprove;

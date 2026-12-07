@@ -28,7 +28,7 @@ export interface ChatEntry {
   /** The model's full thinking for this step, when it produced any. Shown collapsed. */
   thinking?: string;
   /** For a checks card: the proposed or chosen verification commands. */
-  checks?: { name: string; command: string; source?: string }[];
+  checks?: { name: string; command: string; source?: string; fromProject?: boolean }[];
   /** For an approval card: whether a second "allow and remember" button is offered. */
   rememberable?: boolean;
   /** For an approval card: the label of that button. */

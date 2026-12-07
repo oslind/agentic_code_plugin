@@ -251,7 +251,9 @@ export function activate(context: vscode.ExtensionContext): void {
     // Checks the user approved are kept per folder, so switching projects switches checks.
     checksFor: async (root) => {
       const folder = await confinedFolder({ workspaceRoot: root }).catch(() => undefined);
-      const defaults = readRunConfig(folder?.uri).checks;
+      const run = readRunConfig(folder?.uri);
+      const defaults = run.checks;
+      const userDefaults = defaults.filter((c) => run.trustedCommands.has(c.command));
       const saved = context.workspaceState.get<CheckConfig[]>(checksKey(root));
       let detected: DetectedCheck[] = [];
       if (folder) {
@@ -259,7 +261,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const files = await sandbox.listFiles("**", FILE_LIMIT).catch(() => [] as string[]);
         detected = await detectChecks(files, (p) => sandbox.readFile(p).catch(() => undefined));
       }
-      return { saved, defaults, detected };
+      return { saved, defaults, userDefaults, detected };
     },
     permissions: () => readPermissions(),
     setPermission: async (key, value) => {

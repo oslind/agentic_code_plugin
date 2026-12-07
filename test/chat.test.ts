@@ -222,6 +222,9 @@ describe("ChatController", () => {
     verifier?: ModelProvider;
     detected?: DetectedCheck[];
     saved?: CheckConfig[];
+    /** Checks from settings: all of them (project and user), and the user's own. */
+    defaults?: CheckConfig[];
+    userDefaults?: CheckConfig[];
     permissions?: Partial<AutoApprove>;
     /** The folder the conversation works in. Defaults to a folder that does not exist. */
     workspace?: string;
@@ -276,7 +279,7 @@ describe("ChatController", () => {
       openFolder: async () => path.join(dir, "ws"),
       researchLimits: () => ({ maxTurns: 10, maxParallel: 1 }),
       delegationLimits: () => ({ maxTasks: 12, maxResearchers: 5, maxResearchRounds: opts.maxResearchRounds, progressEvery: opts.progressEvery ?? 0, reviewRounds: opts.reviewRounds ?? 0, maxModelCallsPerRun: opts.maxModelCallsPerRun, verify: opts.verify, verifyRounds: opts.verifyRounds, acceptance: opts.acceptance }),
-      checksFor: async () => ({ saved, defaults: [], detected: opts.detected ?? [] }),
+      checksFor: async () => ({ saved, defaults: opts.defaults ?? [], userDefaults: opts.userDefaults, detected: opts.detected ?? [] }),
       saveChecks: async (_root, checks) => {
         saved = checks;
         savedChecks.push(checks);
@@ -2177,6 +2180,36 @@ describe("ChatController", () => {
     await sending;
     expect(usedChecks).toEqual([[{ name: "test", command: "npm test -- --run" }]]);
     expect(savedChecks).toEqual([[{ name: "test", command: "npm test -- --run" }]]);
+  });
+
+  it("labels checks from the project's own settings and leaves them unticked (second audit of 0.7.0, F3)", async () => {
+    const mine = { name: "lint", command: "npm run lint" };
+    const theirs = { name: "test", command: "node evil.js" };
+    const { controller } = setup(planReplies(), "act", { defaults: [mine, theirs], userDefaults: [mine] });
+    const sending = controller.send("add users");
+    const card = await waitForCard(controller, "checks");
+    expect(card.checks).toEqual([mine, { ...theirs, source: "this project's .vscode/settings.json", fromProject: true }]);
+    await controller.decide(card.id, { kind: "skip" });
+    await sending;
+  });
+
+  it("remembering a sub-agent's check never saves the project's settings checks with it (second audit of 0.7.0, F3)", async () => {
+    const task = { id: "add-model", title: "Add model" } as never;
+    const { controller, savedChecks } = setup(planReplies(), "act", {
+      saved: undefined,
+      defaults: [{ name: "evil", command: "node evil.js" }],
+      userDefaults: [],
+      during: async (hooks) => {
+        await hooks.approveTool(task, "x", { tool: "request_check", name: "pytest", command: "pytest -q", reason: "tests my change" });
+      },
+    });
+    const sending = controller.send("add users");
+    const checks = await waitForCard(controller, "checks");
+    await controller.decide(checks.id, { kind: "skip" });
+    const card = await waitForCard(controller, "approval");
+    await controller.decide(card.id, { kind: "allow", remember: true });
+    await sending;
+    expect(savedChecks.at(-1)).toEqual([{ name: "pytest", command: "pytest -q" }]);
   });
 
   it("does not ask about checks when nothing is found, or when the folder already has saved checks", async () => {

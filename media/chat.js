@@ -1409,7 +1409,8 @@
 
   function checksForm(entry, scope) {
     const list = (checkDrafts[entry.id] ||= {
-      rows: (entry.checks || []).map((c) => ({ on: true, name: c.name, command: c.command, source: c.source })),
+      // Second audit of 0.7.0, F3: a check from the project's own settings starts unticked and says where it came from.
+      rows: (entry.checks || []).map((c) => ({ on: !c.fromProject, name: c.name, command: c.command, source: c.source, fromProject: !!c.fromProject })),
       remember: true,
     });
     const rows = list.rows.map((r, i) =>
@@ -1420,6 +1421,7 @@
         el("div", { class: "check-fields" },
           el("input", { id: `${scope}-cn-${entry.id}-${i}`, class: "check-name-input", value: r.name, placeholder: "Name, e.g. test", "aria-label": "Check name", oninput: (e) => (r.name = e.target.value) }),
           el("input", { id: `${scope}-cc-${entry.id}-${i}`, class: "check-cmd", value: r.command, placeholder: "Command, e.g. npm test", "aria-label": "Command to run", title: r.source ? "Suggested from " + r.source : "", oninput: (e) => (r.command = e.target.value) }),
+          r.fromProject ? el("div", { class: "check-source" }, "From this project's .vscode/settings.json, not your settings. Read the command before you tick it.") : null,
         ),
         el("button", { class: "icon-btn", title: "Remove", onclick: () => { list.rows.splice(i, 1); render(); } }, "✕"),
       ),

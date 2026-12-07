@@ -115,8 +115,10 @@ export class Approvals {
         if (decision?.kind !== "allow") return false;
         if (decision.remember && isCommand) {
           const info = await this.host.checksFor(workspaceRoot);
-          const base = (info.saved ?? info.defaults).filter((c) => c.name !== call.name);
-          await this.host.saveChecks(workspaceRoot, [...base, { name: call.name, command: call.command }]);
+          // Second audit of 0.7.0, F3: only checks the user chose (saved ones, or the user's own settings) are kept
+          // with it, never the project's settings, which the user may have removed or never seen.
+          const base = (info.saved ?? info.userDefaults ?? []).filter((c) => c.name !== call.name && !commandLeavesProject(c.command));
+          if (!commandLeavesProject(call.command)) await this.host.saveChecks(workspaceRoot, [...base, { name: call.name, command: call.command }]);
           this.s.allowedFor(runId).add(call.command);
         }
         return true;
@@ -190,7 +192,12 @@ export class Approvals {
       });
       return info.saved;
     }
-    const proposed: CheckConfig[] = [...(info.saved ?? info.defaults)];
+    // Checks from the project's own .vscode/settings.json are labelled and left unticked: the user turns them on
+    // after reading them (second audit of 0.7.0, F3).
+    const mine = new Set((info.userDefaults ?? []).map((c) => c.command));
+    const proposed: (CheckConfig & { source?: string; fromProject?: boolean })[] = info.saved
+      ? [...info.saved]
+      : info.defaults.map((c) => (mine.has(c.command) ? c : { ...c, source: "this project's .vscode/settings.json", fromProject: true }));
     for (const d of info.detected) if (!proposed.some((c) => c.name === d.name)) proposed.push(d);
     if (proposed.length === 0 && !force) {
       // Nothing to propose: don't stop the user with an empty form. Sub-agents can still request a check if their work needs one.

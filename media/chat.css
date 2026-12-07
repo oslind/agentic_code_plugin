@@ -998,6 +998,11 @@ ul.check-list code {
   margin-bottom: 6px;
 }
 
+.check-source {
+  font-size: 0.9em;
+  color: var(--vscode-editorWarning-foreground, var(--muted));
+}
+
 .check-fields {
   flex: 1;
   min-width: 0;
