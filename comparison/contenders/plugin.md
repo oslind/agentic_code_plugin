@@ -7,9 +7,9 @@ repeatable. The autopilot answers cards as a reviewing user would (the same rule
 the configured check is the test command, held changes to existing tests are rejected (the prompt
 forbids them), and all other drafts are accepted at the end.
 
-Which plugin commit: whatever `claude/project-thread-q05q51` is based on. It is PR #54's branch as
-of 2026-12-02 (`68d4263`). To compare a later plugin version, update the kit branch from PR #54 first
-and record the commit; run all plugin attempts on one commit.
+Which plugin commit: the released one. The kit branch is updated from main once the release is out
+(it holds main at 3fb000c, 0.7.0 with the three audits' fixes, as of 2026-12-07), and `run.json`
+records the commit. Run all plugin attempts on one commit.
 
 ## Before each run: Oskar's GPU rules
 
