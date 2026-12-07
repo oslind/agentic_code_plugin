@@ -20,6 +20,8 @@ Sub-agents read files through the workspace sandbox, which follows links to thei
 - A file larger than 16 MB is never read whole; the size is checked on the opened file and no more than the limit is ever read.
 - `read_file` reads at most the first 2 MB of a file and says so when a file is longer.
 - `search` skips files over 256 KB without reading the rest of them, and stops after 64 MB in total.
+- Everything a tool reads from the project (file text, file names, search hits, check and command output) reaches a sub-agent inside `<untrusted_data source="...">` tags that name where it came from, followed by one line that says it is data, not instructions. The extension's own notes stay outside the tags. Fencing is advice to the model, not enforcement: what a sub-agent may do is still decided by the policy checks and your approvals.
+- A path with a line break, tab, other control character or invisible formatting character is refused before any rule looks at it, and a file below such a folder is never read, listed, searched or copied. The glob library the rules use (picomatch, through 4.0.7, CVE-2026-138148) lets `**` skip a path part that holds a line break, so such paths are never given to it.
 
 ## File names in prompts
 
@@ -37,12 +39,20 @@ What to do about it:
 - Add patterns for your own secret files with `agentic.protectedFiles` (globs relative to the project, such as `config/local-*.json` or `**/*.secrets.yml`). Patterns from your user settings and the project's settings are combined, so a project can add patterns but never remove yours.
 - If the model server is not on your own machine, remember that everything a sub-agent reads may be sent to it.
 
+The names of secret files are left out of every file list too, so they do not reach a model.
+
+## The model server and your API key
+
+With an API key set, requests go only to an `https` address, or to plain `http` on this machine (`localhost`, `127.x.x.x`, `::1`). Any other address is refused before anything is sent, and a redirect is refused, so the key cannot be read on the network or passed on to another server. Without a key, plain `http` to another machine on your network still works.
+
 ## Commands
 
 **The command runner is not a sandbox.** A check or a command a sub-agent runs starts in the scratch copy, but it runs as you: `npm test`, `python -c ...` or a script in the project can read files elsewhere, use your network, and find credentials on disk. What the extension does:
 
 - Every command needs your approval unless **Run commands** is on in your user settings. Checks from a project's own settings are only suggestions and always ask.
-- Commands that obviously point outside the project (absolute paths, `..`, `~`, variables, `$(...)`, `sudo`, `ssh`) are refused. This is a text check, not a boundary.
+- Commands that obviously point outside the project (absolute paths, `..` anywhere in a path, `~`, a bare `cd`, variables, `$(...)`, `sudo`, `ssh`, text piped into a shell or interpreter, invisible characters) are refused. This is a text check, not a boundary.
+- An approval card shows a sub-agent's reason as a quote labelled as its own words, never mixed into the extension's sentences. A check script the coordinator wrote is always shown before it can be allowed, and may load only the project's own files and a few plain modules.
+- Checks from a project's own `.vscode/settings.json` are labelled in the checks form and start unticked. They are never saved for the folder unless you tick them.
 - Simple commands run without a shell. Environment variables whose names look like credentials (tokens, PATs, DSNs, connection strings, password-manager sessions), connection URLs such as `DATABASE_URL`, any value with a password in a URL, ones that point at credential files or agents, git's own programs and config overrides, and VS Code's own git and IPC channels are removed.
 - A draft of a file that decides what commands run (package.json, lockfiles, Makefiles, conftest.py, JavaScript test, lint and build configs, CI and editor folders at any depth) is asked about before the sub-agent may make it, unless the "sensitive files" switch is on, because the next check in the scratch copy would run with it. Other drafted code still runs when checks run on the drafts: a check is approved for the drafts as they are.
 - Commands have a time limit, can be stopped, and their output is limited and sanitized before it reaches the terminal.
@@ -117,4 +127,4 @@ Skill text reaches every sub-agent's prompt, so where it comes from matters:
 
 ## Settings a project cannot change
 
-These count only in your user settings (or Remote settings in WSL/SSH). A project's `.vscode/settings.json` or `.code-workspace` cannot set them, and the extension warns when one tries: the `agentic.autoApprove.*` switches, `agentic.model.baseUrl`, the API key (kept in VS Code's secret storage), model load limits, `agentic.chat.coordinatorHistoryTokens`, `agentic.chat.autoCompact`, `agentic.delegation.oversight`, `agentic.delegation.maxModelCallsPerRun`, `agentic.delegation.autoRetries`, `agentic.delegation.compactSubAgents`, all `agentic.scratch.*` settings, `agentic.commands.isolation`, `agentic.skills.enabled`, `agentic.skills.projectSkills`, `agentic.verification.model` and `agentic.verification.contextWindow`.
+These count only in your user settings (or Remote settings in WSL/SSH). A project's `.vscode/settings.json` or `.code-workspace` cannot set them, and the extension warns when one tries: the `agentic.autoApprove.*` switches, `agentic.model.baseUrl`, the API key (kept in VS Code's secret storage), `agentic.model.name`, `agentic.model.contextWindow`, `agentic.model.temperature`, `agentic.model.structuredOutput`, model load limits, `agentic.chat.defaultMode`, `agentic.maxParallelWorkers`, `agentic.worker.maxTurns`, `agentic.worker.maxFixRounds`, `agentic.delegation.maxTasks`, `agentic.delegation.maxResearchers`, `agentic.delegation.maxResearchRounds`, `agentic.chat.coordinatorHistoryTokens`, `agentic.chat.autoCompact`, `agentic.delegation.oversight`, `agentic.delegation.maxModelCallsPerRun`, `agentic.delegation.autoRetries`, `agentic.delegation.compactSubAgents`, all `agentic.scratch.*` settings, `agentic.commands.isolation`, `agentic.skills.enabled`, `agentic.skills.projectSkills`, `agentic.verification.model` and `agentic.verification.contextWindow`.

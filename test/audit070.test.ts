@@ -246,3 +246,16 @@ describe("second audit F6, F8 to F11", () => {
     for (const p of [".eslintrc", ".eslintrc.json", "web/.eslintrc.yml"]) expect(isSensitivePath(p), p).toBe(true);
   });
 });
+
+describe("second audit F1: scripts small models really write still pass", () => {
+  const ctx = { words: "slugify('Hello World') is 'hello-world'", files: ["src/text.js"], planned: [], commands: [] };
+  it("process.exit after a failed comparison is allowed, other uses of process are not", () => {
+    const base = "const assert = require('node:assert');\nconst t = require('./src/text');\n";
+    const ok = checkedProposals([{ what: "w", kind: "script", language: "javascript", code: `${base}if (t.slugify('Hello World') !== 'hello-world') { console.error('wrong'); process.exit(1); }`, command: "", prints: "" }], ctx);
+    expect(ok.dropped).toEqual([]);
+    for (const bad of ["process.env.HOME", "process['mainModule']", "process.binding('fs')", "const p = process;"]) {
+      const out = checkedProposals([{ what: "w", kind: "script", language: "javascript", code: `${base}${bad};`, command: "", prints: "" }], ctx);
+      expect(out.checks, bad).toEqual([]);
+    }
+  });
+});

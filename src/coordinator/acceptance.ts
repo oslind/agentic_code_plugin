@@ -159,7 +159,8 @@ const SCRIPT_RULES: Record<"javascript" | "python", [RegExp, string][]> = {
  * check loads runs as the user): the user is shown the whole script before it runs.
  */
 const JS_MODULES = new Set(["assert", "assert/strict", "fs", "path", "util"].flatMap((m) => [m, `node:${m}`]));
-const JS_FORBIDDEN = /\b(?:process|globalThis|global|Function|constructor|prototype|__proto__|Reflect|Proxy|module|exports|os|homedir|Buffer|WebAssembly|getBuiltinModule|setTimeout|setInterval|setImmediate|queueMicrotask)\b/;
+// `process` only to end the script or print: process.exit(1) after a failed comparison is how small models write a check.
+const JS_FORBIDDEN = /\bprocess\b(?!\.(?:exit\s*\(|exitCode\b|stdout\.write\s*\(|stderr\.write\s*\(|cwd\s*\(\s*\)|argv\b))|\b(?:globalThis|global|Function|constructor|prototype|__proto__|Reflect|Proxy|module|exports|os|homedir|Buffer|WebAssembly|getBuiltinModule|setTimeout|setInterval|setImmediate|queueMicrotask)\b/;
 const PY_MODULES = new Set(["math", "json", "re", "decimal", "fractions", "statistics", "datetime", "collections", "itertools", "functools", "string", "typing", "dataclasses", "enum", "unittest", "contextlib", "io", "sys", "os", "os.path", "pathlib"]);
 const PY_FORBIDDEN = /\b(?:getattr|setattr|delattr|globals|locals|vars|__builtins__|__import__|__class__|__subclasses__|__globals__|__dict__|__code__|breakpoint|input|environ|getenv|expanduser|home)\b|\bsys\.(?!path\b|argv\b|exit\b|stdout\b|stderr\b)\w+|\bos\.(?!path\b|getcwd\b|sep\b)\w+/;
 /** A string that names a place outside the project: absolute, the home folder, a drive, or a step up. */
