@@ -31,13 +31,16 @@ export function describeOutcome(run: Run, outcome: RunOutcome, stopped = false):
   const changes = run.changes ?? [];
   const waiting = changes.filter((c) => c.status === "pending").length;
   const accepted = changes.filter((c) => c.status === "accepted").length;
-  const rejected = changes.filter((c) => c.status === "rejected").length;
+  const rejected = changes.filter((c) => c.status === "rejected" && !c.setAside).length;
+  // Drafts of a task that failed, taken back by the run: said apart, because the user did not reject them.
+  const setAside = changes.filter((c) => c.status === "rejected" && c.setAside).length;
+  const aside = setAside ? ` ${setAside} draft(s) of a task that failed were set aside and are not part of this.` : "";
   const next = files.length
     ? [
         `Files with drafts: ${files.join(", ")}.`,
         waiting
-          ? `${waiting} draft(s) wait for your review under Changes. Nothing is written to your project until you press Accept.${accepted ? ` ${accepted} already accepted and written.` : ""}`
-          : `${accepted} draft(s) accepted and written to your project.${rejected ? ` ${rejected} rejected.` : ""}`,
+          ? `${waiting} draft(s) wait for your review under Changes. Nothing is written to your project until you press Accept.${accepted ? ` ${accepted} already accepted and written.` : ""}${aside}`
+          : `${accepted} draft(s) accepted and written to your project.${rejected ? ` ${rejected} rejected.` : ""}${aside}`,
       ]
     : ["No files were drafted."];
   return [head, "", "What the sub-agents did:", ...lines, "", ...next].join("\n");

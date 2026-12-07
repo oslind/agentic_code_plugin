@@ -141,6 +141,9 @@ export class WorkerError extends Error {
   }
 }
 
+/** The sub-agent used every step it had without finishing. */
+export class OutOfStepsError extends WorkerError {}
+
 const REPLY_RESERVE = 4096;
 
 /** A report that says something was changed. */
@@ -787,7 +790,7 @@ export class Worker {
       signal?.throwIfAborted();
       return { summary, changedFiles: [...this.changed], turns: this.turns };
     }
-    throw new WorkerError(`Task ${task.id} did not finish within ${maxTurns} turns`);
+    throw new OutOfStepsError(`Task ${task.id} did not finish within ${maxTurns} turns`);
   }
 }
 

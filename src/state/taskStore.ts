@@ -199,7 +199,7 @@ export class TaskStore {
   }
 
   /** Records results on a task without changing its status. */
-  updateTask(runId: string, taskId: string, patch: Partial<Pick<Task, "changedFiles" | "summary" | "unfinished" | "autoRetries">>): Promise<Task> {
+  updateTask(runId: string, taskId: string, patch: Partial<Pick<Task, "changedFiles" | "summary" | "unfinished" | "autoRetries" | "outOfSteps">>): Promise<Task> {
     return this.lock.run(async () => {
       const run = await this.load(runId);
       const task = run.tasks.find((t) => t.id === taskId);
@@ -289,11 +289,42 @@ export class TaskStore {
       const change = run.changes?.find((c) => c.path === filePath && c.status === "pending");
       if (!change) return undefined;
       change.status = status;
+      // Only a draft that waits can be set aside, so what was under it is no longer needed.
+      delete change.under;
       if (auto) change.auto = true;
       run.updatedAt = this.now().toISOString();
       await this.save(run);
       await this.log({ runId, taskId: change.taskId, type: `change_${status}`, message: filePath, data: auto ? { auto } : undefined });
       return change;
+    });
+  }
+
+  /**
+   * Takes a failed task's drafts that wait for review out of the run: each is marked rejected with `setAside`, and
+   * another sub-agent's draft of the same file that it replaced or was combined with waits again in its place.
+   * Nothing checked or reviewed these drafts, and the task starts from nothing if it runs again, so they must not
+   * stay in the copy later tasks and checks work in, or under "Accept all". Their text is kept in the run's record.
+   * A draft of another sub-agent that already took this task's draft in (combinedWith) is left as it is: the
+   * auto-approve switches hold it, because this task never passed a review. Resolves the paths set aside.
+   */
+  setAsideDrafts(runId: string, taskId: string): Promise<string[]> {
+    return this.lock.run(async () => {
+      const run = await this.load(runId);
+      const list = run.changes ?? [];
+      const paths: string[] = [];
+      for (const change of list.filter((c) => c.taskId === taskId && c.status === "pending")) {
+        const under = change.under;
+        delete change.under;
+        change.status = "rejected";
+        change.setAside = "task_failed";
+        paths.push(change.path);
+        if (under) list.push({ ...under, status: "pending" });
+      }
+      if (!paths.length) return paths;
+      run.updatedAt = this.now().toISOString();
+      await this.save(run);
+      await this.log({ runId, taskId, type: "drafts_set_aside", message: paths.join(", "), data: { files: paths } });
+      return paths;
     });
   }
 
@@ -319,7 +350,7 @@ export class TaskStore {
   async retryTask(runId: string, taskId: string): Promise<Task> {
     await this.setStatus(runId, taskId, "pending");
     // Retried by hand: it gets its automatic retries again.
-    const task = await this.updateTask(runId, taskId, { autoRetries: undefined });
+    const task = await this.updateTask(runId, taskId, { autoRetries: undefined, outOfSteps: undefined });
     await this.log({ runId, taskId, type: "retry_requested", message: task.title });
     return task;
   }

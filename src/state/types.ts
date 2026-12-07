@@ -28,6 +28,11 @@ export interface Task {
   error?: string;
   /** The most recent error, kept after the task is retried. */
   lastError?: string;
+  /**
+   * Set when the task failed because its sub-agent used every step it had without finishing, with no automatic
+   * retry left. A fix-up round does not start such a task again: the same task with the same steps ends the same way.
+   */
+  outOfSteps?: boolean;
   /** Times the task was retried automatically after it failed (agentic.delegation.autoRetries). */
   autoRetries?: number;
   createdAt: string;
@@ -117,6 +122,16 @@ export interface PendingChange {
   combinedWithDisk?: boolean;
   /** Two versions changed the same lines. The draft cannot be accepted until the user picks how to resolve it. */
   conflict?: DraftConflict;
+  /**
+   * Another sub-agent's draft of this file that this one replaced or was combined with, as it was then. Kept only
+   * while this draft waits, so that draft comes back if this one is set aside.
+   */
+  under?: PendingChange;
+  /**
+   * Set on a rejected draft that the run took back itself, not the user: its sub-agent's task failed, so the draft
+   * was never checked or reviewed. It is out of the copy later tasks and checks work in, and out of "Accept all".
+   */
+  setAside?: "task_failed";
 }
 
 /**

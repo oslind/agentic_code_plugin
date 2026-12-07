@@ -227,6 +227,14 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
         tone: "warning",
       });
     }
+    case "drafts_set_aside": {
+      const many = Array.isArray(data.files) && data.files.length > 1;
+      return agent({
+        text: `My draft${many ? "s" : ""} of ${event.message} ${many ? "were" : "was"} set aside, because my task failed before anything checked or reviewed ${many ? "them" : "it"}. Nothing was written, and later sub-agents and checks work without ${many ? "them" : "it"}. You can still open ${many ? "them" : "it"} under Changes.`,
+        tag: "set aside",
+        tone: "warning",
+      });
+    }
     case "task_failed":
       return agent({ text: `Failed: ${short(event.message)}`, tag: "failed", tone: "error" });
     case "cancelled": {

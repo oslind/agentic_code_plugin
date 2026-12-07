@@ -199,8 +199,8 @@
     stopped: "warning",
     failed: "error",
   };
-  const DRAFT_TONE = { proposed: "muted", draft: "attention", applied: "success", discarded: "muted", reverted: "muted" };
-  const DRAFT_LABEL = { proposed: "Proposed", draft: "Draft", applied: "Accepted", discarded: "Rejected", reverted: "Reverted" };
+  const DRAFT_TONE = { proposed: "muted", draft: "attention", applied: "success", discarded: "muted", set_aside: "muted", reverted: "muted" };
+  const DRAFT_LABEL = { proposed: "Proposed", draft: "Draft", applied: "Accepted", discarded: "Rejected", set_aside: "Set aside", reverted: "Reverted" };
   const REVERT_TITLE = {
     new: "Undo this accept: delete the file the sub-agent created. Only this file is touched.",
     edit: "Undo this accept: put the file back as it was before the draft was written. Only this file is touched.",
@@ -651,7 +651,7 @@
     const changes = ((state.plans[entry.runId] || {}).changes || []);
     const n = (st) => changes.filter((c) => c.state === st).length;
     const now = changes.length
-      ? [n("draft") ? `${n("draft")} awaiting review` : "", n("applied") ? `${n("applied")} accepted and written` : "", n("discarded") ? `${n("discarded")} rejected` : "", n("reverted") ? `${n("reverted")} reverted` : ""].filter(Boolean).join(" · ")
+      ? [n("draft") ? `${n("draft")} awaiting review` : "", n("applied") ? `${n("applied")} accepted and written` : "", n("discarded") ? `${n("discarded")} rejected` : "", n("set_aside") ? `${n("set_aside")} set aside (task failed)` : "", n("reverted") ? `${n("reverted")} reverted` : ""].filter(Boolean).join(" · ")
       : "";
     return el(
       "div",
@@ -1155,6 +1155,7 @@
     const pending = changes.filter((c) => c.state === "draft");
     const accepted = changes.filter((c) => c.state === "applied");
     const rejected = changes.filter((c) => c.state === "discarded");
+    const setAside = changes.filter((c) => c.state === "set_aside");
     const reverted = changes.filter((c) => c.state === "reverted");
     const seg = (by, label) => el("button", { class: "seg-btn" + (filesBy === by ? " on" : ""), "aria-pressed": filesBy === by ? "true" : "false", onclick: () => { filesBy = by; persist(); render(); } }, label);
     const list = (items) => {
@@ -1181,6 +1182,7 @@
       group("To review", "attention", pending, pending.length ? el("span", { class: "row" }, el("button", { class: "ghost danger small", onclick: () => all("reject") }, "Reject all"), ready ? el("button", { class: "primary small", title: conflicts ? "Drafts with a conflict wait until you pick what to keep" : undefined, onclick: () => all("accept") }, ready === pending.length ? "Accept all" : `Accept ${ready}`) : null) : null),
       group("Written to your project", "success", accepted),
       rejected.length ? details("decided", `Rejected · ${rejected.length}`, list(rejected), "fold decided-group") : null,
+      setAside.length ? details("setaside", `Set aside, because the task failed · ${setAside.length}`, list(setAside), "fold decided-group") : null,
       reverted.length ? details("reverted", `Reverted · ${reverted.length}`, list(reverted), "fold decided-group") : null,
     ];
   }

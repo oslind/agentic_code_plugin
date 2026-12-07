@@ -11,19 +11,21 @@ import { PendingChange, TaskStatus } from "../state/types";
  *
  *   proposed → draft → applied   (the user, or an auto-approve switch, accepted it)
  *                    → discarded (the user rejected it)
+ *                    → set_aside (its sub-agent's task failed, so the run took the draft back; nothing checked it)
  *   applied → reverted  (the user undid the accept: the file is back as before)
  *
  * "proposed" is a change a sub-agent is still working on: it is in the
  * sub-agent's scratch overlay and not yet shown. A draft waits for review.
  * Only "applied" means the file was written to the project.
  */
-export type DraftState = "proposed" | "draft" | "applied" | "discarded" | "reverted";
+export type DraftState = "proposed" | "draft" | "applied" | "discarded" | "set_aside" | "reverted";
 
 export const DRAFT_TRANSITIONS: Record<DraftState, DraftState[]> = {
   proposed: ["draft"],
-  draft: ["applied", "discarded"],
+  draft: ["applied", "discarded", "set_aside"],
   applied: ["reverted"],
   discarded: [],
+  set_aside: [],
   reverted: [],
 };
 
@@ -33,11 +35,12 @@ export const DRAFT_LABEL: Record<DraftState, string> = {
   draft: "Draft",
   applied: "Accepted",
   discarded: "Rejected",
+  set_aside: "Set aside",
   reverted: "Reverted",
 };
 
-export function draftState(status: PendingChange["status"]): DraftState {
-  return status === "accepted" ? "applied" : status === "rejected" ? "discarded" : status === "reverted" ? "reverted" : "draft";
+export function draftState(status: PendingChange["status"], setAside?: PendingChange["setAside"]): DraftState {
+  return status === "accepted" ? "applied" : status === "rejected" ? (setAside ? "set_aside" : "discarded") : status === "reverted" ? "reverted" : "draft";
 }
 
 /**

@@ -49,7 +49,7 @@ export interface ChangeView {
   agentName: string;
   kind: "new" | "edit";
   status: PendingChange["status"];
-  /** Where the change is in its lifecycle: draft (waiting for review), applied or discarded. */
+  /** Where the change is in its lifecycle: draft (waiting for review), applied, discarded, or set aside by the run when its task failed. */
   state: DraftState;
   /** Lines added and removed compared with the file the sub-agent started from. */
   added: number;
@@ -157,7 +157,7 @@ export async function buildViewState(
         agentName: titleOf(ch.taskId),
         kind: changeKind(ch),
         status: ch.status,
-        state: draftState(ch.status),
+        state: draftState(ch.status, ch.setAside),
         ...lineCounts(ch.original, ch.proposed),
         auto: ch.auto,
         // Accept and Revert notes are kept apart, so a Revert warning never turns the next Accept into an overwrite.

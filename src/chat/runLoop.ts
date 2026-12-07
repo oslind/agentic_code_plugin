@@ -872,7 +872,7 @@ export class RunLoop {
     const c = await this.conversations.load(conversationId);
     const question = [...runScope(c.entries, run.id)].reverse().find((e) => e.author === "user" && e.kind !== "direct")?.text ?? run.request;
     const changes = run.changes ?? [];
-    const of = (status: string) => [...new Set(changes.filter((ch) => ch.status === status).map((ch) => ch.path))];
+    const of = (status: string, aside = false) => [...new Set(changes.filter((ch) => ch.status === status && !!ch.setAside === aside).map((ch) => ch.path))];
     // The commands whose latest run in this request failed: given to the model, and named by rule if it leaves one out.
     const failed = failedCommandsOf(runScope(c.entries, run.id));
     const result = await summarizeRun(
@@ -886,7 +886,7 @@ export class RunLoop {
           text: t.summary ?? (t.error ? `No report: ${t.error}` : ""),
           files: [...new Set(changes.filter((ch) => ch.taskId === t.id && ch.status !== "rejected").map((ch) => ch.path))],
         })),
-        drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected") },
+        drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected"), setAside: of("rejected", true) },
         failedCommands: failed,
         verification: verification && { verified: verification.verified, verdict: claimOf(verification).verdict, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
       },
@@ -1128,9 +1128,11 @@ export class RunLoop {
  * decided). Run 15, old-test-pins-value: every attempt failed, nothing was drafted, and the reply said "The night
  * mode adjustment was changed from 3 to 4 degrees". It now starts with what is true.
  */
-export function withNoChangeNotice(text: string, changes: { status: string }[]): string {
+export function withNoChangeNotice(text: string, changes: { status: string; setAside?: string }[]): string {
   if (changes.some((c) => c.status !== "rejected") || !claimsChangeMade(text)) return text;
-  return `Nothing in your project was changed in this run: no sub-agent left a draft${changes.length ? " you kept" : ""}, so where the reply below says something was changed, that did not happen.\n\n${text}`;
+  // Drafts the run set aside itself (their task failed) were never the user's to keep.
+  const yours = changes.some((c) => !c.setAside);
+  return `Nothing in your project was changed in this run: no sub-agent left a draft${yours ? " you kept" : changes.length ? " (what was drafted was set aside when its task failed)" : ""}, so where the reply below says something was changed, that did not happen.\n\n${text}`;
 }
 
 /**
@@ -1138,14 +1140,22 @@ export function withNoChangeNotice(text: string, changes: { status: string }[]):
  * that fact, by rule. Run 27, validate-input: the test.js draft was rejected at review, and the reply still said
  * "test.js: Adds passing test for 'day' mode".
  */
-export function withRejectedNotice(text: string, changes: { path: string; status: string }[]): string {
+export function withRejectedNotice(text: string, changes: { path: string; status: string; setAside?: string }[]): string {
   const kept = new Set(changes.filter((c) => c.status !== "rejected").map((c) => c.path));
-  const rejected = [...new Set(changes.filter((c) => c.status === "rejected" && !kept.has(c.path)).map((c) => c.path))];
-  if (/\breject/i.test(text)) return text;
-  const named = rejected.filter((p) => new RegExp(`(?<![\\w./-])${escapeRegExp(p)}(?![\\w-])|(?<![\\w./-])${escapeRegExp(p.split("/").pop()!)}(?![\\w-])`).test(text));
-  if (!named.length) return text;
-  const list = named.map((p) => `\`${p}\``).join(", ");
-  return `You rejected the draft of ${list}, so ${named.length === 1 ? "it is" : "they are"} not in your project: where the reply below describes ${named.length === 1 ? "that change" : "those changes"}, ${named.length === 1 ? "it was" : "they were"} not made.\n\n${text}`;
+  const gone = changes.filter((c) => c.status === "rejected" && !kept.has(c.path));
+  const isNamed = (p: string) => new RegExp(`(?<![\\w./-])${escapeRegExp(p)}(?![\\w-])|(?<![\\w./-])${escapeRegExp(p.split("/").pop()!)}(?![\\w-])`).test(text);
+  const notMade = (n: number) => `${n === 1 ? "it is" : "they are"} not in your project: where the reply below describes ${n === 1 ? "that change" : "those changes"}, ${n === 1 ? "it was" : "they were"} not made.`;
+  const list = (paths: string[]) => paths.map((p) => `\`${p}\``).join(", ");
+  // A file whose newest draft the user rejected is theirs; one whose only drafts the run set aside (the task failed) is not.
+  const yours = new Set(gone.filter((c) => !c.setAside).map((c) => c.path));
+  const rejected = /\breject/i.test(text) ? [] : [...yours].filter(isNamed);
+  // Comparison run of 2026-12-07: the reply and CHANGES.md described a container.py change whose task had failed.
+  const aside = /\bset aside\b/i.test(text) ? [] : [...new Set(gone.filter((c) => c.setAside && !yours.has(c.path)).map((c) => c.path))].filter(isNamed);
+  const lines = [
+    rejected.length ? `You rejected the draft of ${list(rejected)}, so ${notMade(rejected.length)}` : "",
+    aside.length ? `The draft of ${list(aside)} was set aside because its task failed, so ${notMade(aside.length)}` : "",
+  ].filter(Boolean);
+  return lines.length ? `${lines.join("\n")}\n\n${text}` : text;
 }
 
 /**

@@ -55,6 +55,18 @@ async function fileExists(root: string, rel: string): Promise<boolean> {
  * run for what is left. After research, a check that the answer covers the
  * question.
  */
+/**
+ * Fix-up tasks that would only repeat a task of the run that failed because its sub-agent ran out of steps (after
+ * its automatic retries): every file of the task's scope is a file of such a task, and no draft of it is kept
+ * (waiting or accepted). A scope with a pattern, or with any other file, is other work and is not one of these.
+ */
+export function repeatsSpentTask<T extends { fileScope: string[] }>(planned: T[], run: Pick<Run, "tasks" | "changes">): T[] {
+  const spent = new Set(run.tasks.filter((t) => t.status === "failed" && t.outOfSteps).flatMap((t) => t.fileScope));
+  if (!spent.size) return [];
+  const kept = new Set((run.changes ?? []).filter((c) => c.status === "pending" || c.status === "accepted").map((c) => c.path));
+  return planned.filter((t) => t.fileScope.length > 0 && t.fileScope.every((f) => !/[*?[{]/.test(f) && spent.has(f) && !kept.has(f)));
+}
+
 /** What each file a run changed held before the run's first change to it (new files are left out). */
 export function beforeTheRun(changes: Pick<PendingChange, "path" | "original">[]): Map<string, string> {
   const out = new Map<string, string>();
@@ -1420,7 +1432,22 @@ export class Verifier {
         text: `I left out ${oldWork.length} fix-up task(s) for a failure that was there before your request and that you did not ask to fix: ${oldWork.map((t) => `"${t.title}"`).join(", ")}.`,
       });
     }
-    const offTarget = new Set([...invented, ...oldWork.map((t) => t.id), ...offTargetTasks(result.plan.tasks, v.missing).map((t) => t.id)]);
+    // Comparison run of 2026-12-07 (tomlkit): "Split Container into Parser/Serializer" was rejected by the review five
+    // times and ran out of steps on its retry, and the second fix-up plan added the same task again: 89 more model
+    // calls, the same end, and a broken draft. A fix-up works on drafts that exist. A task whose sub-agent ran out of
+    // steps left none, so planning it again is the same task from nothing, with the same steps. It is left out and
+    // stays not done. (A task that failed on its checks is another matter: run 65, fix-and-add-test, got it right
+    // the second time.)
+    const again = repeatsSpentTask(result.plan.tasks, run);
+    if (again.length) {
+      await this.s.append(conversationId, {
+        author: "system",
+        runId,
+        tone: "warning",
+        text: `I left out ${again.length} fix-up task(s) that would only start again a task whose sub-agent already ran out of steps without finishing: ${again.map((t) => `"${t.title}"`).join(", ")}. That part of your request is not done.`,
+      });
+    }
+    const offTarget = new Set([...invented, ...oldWork.map((t) => t.id), ...again.map((t) => t.id), ...offTargetTasks(result.plan.tasks, v.missing).map((t) => t.id)]);
     if (offTarget.size) this.host.log("info", `Fix-up plan: left out ${offTarget.size} task(s) whose files the missing work does not name.`);
     if (result.plan.tasks.every((t) => offTarget.has(t.id))) return [];
     const planned = mergeSameFileTasks(result.plan.tasks.filter((t) => !offTarget.has(t.id)).map((t) => ({ ...t, dependsOn: t.dependsOn.filter((d) => !offTarget.has(d)) })));

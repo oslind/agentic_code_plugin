@@ -32,7 +32,7 @@ describe("draft lifecycle", () => {
     expect(draftState("accepted")).toBe("applied");
     expect(draftState("rejected")).toBe("discarded");
     expect(Object.values(DRAFT_LABEL).join(" ")).not.toMatch(/written|created|modified/i);
-    expect(DRAFT_TRANSITIONS.draft).toEqual(["applied", "discarded"]);
+    expect(DRAFT_TRANSITIONS.draft).toEqual(["applied", "discarded", "set_aside"]);
     expect(draftState("reverted")).toBe("reverted");
     // Only an accepted change can be reverted, and a reverted one is final.
     expect(DRAFT_TRANSITIONS.applied).toEqual(["reverted"]);

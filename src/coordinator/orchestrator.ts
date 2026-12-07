@@ -18,7 +18,7 @@ import { readyTasks, TaskStore } from "../state/taskStore";
 import { PendingChange, Task } from "../state/types";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
-import { commandEventData, CoordinatorReply, InboxMessage, Worker } from "../worker/worker";
+import { commandEventData, CoordinatorReply, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
 import { DraftsNow, draftsOf } from "../changes/draftsNow";
 
 
@@ -554,6 +554,11 @@ export class Orchestrator {
     const message = cancelled ? "Cancelled" : (err as Error).message;
     const current = await this.current(task.id);
     if (!current || current.status === "done" || current.status === "failed" || current.status === "cancelled") return;
+    // Comparison run of 2026-12-07 (tomlkit): a sub-agent showed its container.py draft before a question, then ran
+    // out of steps twice. The draft stayed a pending change: its retry started on top of its own broken file, the
+    // tests of every later task failed on it, and it waited under Changes beside the reviewed drafts. A task that
+    // failed starts from nothing, so the drafts it had put up are set aside. Not after Stop: those stay reviewable.
+    if (!cancelled) await this.o.store.setAsideDrafts(this.o.runId, task.id).catch(() => undefined);
     // Brief outages of the model server should not need the user: try again automatically.
     if (!cancelled && isTransient(err) && current.attempts < this.o.maxAttempts) {
       await this.log("transient_failure", message, task.id, { attempt: current.attempts });
@@ -570,6 +575,7 @@ export class Orchestrator {
       await this.setStatus(task, "pending", `Retrying automatically after: ${message}`);
       return;
     }
+    if (!cancelled && err instanceof OutOfStepsError) await this.o.store.updateTask(this.o.runId, task.id, { outOfSteps: true }).catch(() => undefined);
     await this.log(cancelled ? "cancelled" : "task_failed", message, task.id, cancelled && kept.length ? { kept } : undefined);
     await this.setStatus(task, cancelled ? "cancelled" : "failed", message);
   }
