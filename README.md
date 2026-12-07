@@ -82,8 +82,9 @@ What works now:
 ## Try it
 
 1. Start a local model, for example `ollama run qwen3.8:27b`.
-2. Run `npm install` and `npm run compile`, then press F5 in VS Code to open an Extension Development Host.
-   To install it as a regular extension instead, build a `.vsix` and install that file:
+2. Install a released VSIX: the current version is <!-- release:version -->0.7.0<!-- /release:version -->. Download `agentic-code-plugin-<version>.vsix` from the repository's [Releases](https://github.com/oslind/agentic_code_plugin/releases) page, check it against the `.sha256` file next to it (`sha256sum -c agentic-code-plugin-<version>.vsix.sha256`), and run `code --install-extension agentic-code-plugin-<version>.vsix --force`.
+   To work on the extension instead, run `npm install` and `npm run compile`, then press F5 in VS Code to open an Extension Development Host.
+   To install your own build as a regular extension, build a `.vsix` and install that file:
    ```sh
    npm install
    npm run package
@@ -123,7 +124,7 @@ npm run e2e:replay                       # replay saved recordings, no model nee
 The version in `package.json` changes only when a release is made, never in an ordinary change or pull request. Bumping it in every change made parallel pull requests conflict with each other.
 
 - **During development:** leave `version` alone. `npm run package` stamps each VSIX with the time it was built (`out/build.json`), and the chat's model label shows it next to the version, for example `v0.6.0 · built 11-05 13:02`. That tells you which build is installed.
-- **At a release:** on `main`, with every change for the release merged, bump the version once (`npm version minor --no-git-tag-version` for new features, `patch` for fixes only), commit it as "Release 0.7.0", then run `npm run package` and install the VSIX.
+- **At a release:** with every change for the release merged into `main`, run the **Prepare release** workflow in GitHub Actions (`minor` for new features, `patch` for fixes only). It runs the checks, bumps the version, adds a CHANGELOG.md section, updates the version written in the docs and opens a release pull request with a test VSIX attached to the run. When that pull request is merged, the **Release** workflow builds the VSIX, tags the commit `v<version>` and publishes a GitHub release with the VSIX and its SHA-256 checksum. The steps are in [docs/releasing.md](docs/releasing.md).
 
 ### Where the chat's code lives
 

@@ -1,0 +1,129 @@
+name: Prepare release
+
+# Step 1 of a release (docs/releasing.md). Run by hand from the Actions tab once everything for the
+# release is merged into main. It runs the checks, bumps the version, adds a CHANGELOG.md section,
+# patches the version written in the docs, builds a test VSIX and opens a release pull request.
+# Merging that pull request starts step 2, the Release workflow.
+#
+# main needs a code-owner review. The pull request is opened by github-actions[bot], so the code owner
+# can approve it. Pull requests opened with GITHUB_TOKEN do not start the CI workflow, which is why
+# the same checks run here before the pull request is opened.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "patch (fixes only), minor (new features) or major; ignored when a version is given"
+        type: choice
+        options: [minor, patch, major]
+        default: minor
+      version:
+        description: "Exact version (X.Y.Z), instead of the bump"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the release branch
+      pull-requests: write # open the release pull request
+    steps:
+      # Actions are pinned to full commit SHAs (tags can be moved); Dependabot keeps them current.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0 # tags, to find the previous release
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=low
+      - run: npm audit --audit-level=high
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+
+      - name: Work out the new version
+        id: version
+        env:
+          BUMP: ${{ inputs.version != '' && inputs.version || inputs.bump }}
+        run: |
+          current="$(node scripts/release.mjs version)"
+          version="$(node scripts/release.mjs next "$BUMP")"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::error::Tag v$version already exists"; exit 1
+          fi
+          if git ls-remote --exit-code --heads origin "release/v$version" >/dev/null; then
+            echo "::error::Branch release/v$version already exists; merge or delete its pull request first"; exit 1
+          fi
+          previous="$(git tag --list 'v*' --sort=-version:refname | head -n 1)"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
+
+      # A list of the pull requests merged since the previous release, as a starting point for the
+      # CHANGELOG.md section. Edit it into readable notes in the release pull request before merging.
+      - name: Draft the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PREVIOUS: ${{ steps.version.outputs.previous }}
+        run: |
+          args=(-f "tag_name=v$VERSION" -f "target_commitish=$(git rev-parse HEAD)")
+          if [ -n "$PREVIOUS" ]; then args+=(-f "previous_tag_name=$PREVIOUS"); fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" "${args[@]}" --jq .body > "$RUNNER_TEMP/notes.md"
+
+      - name: Bump the version and patch the docs
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node scripts/release.mjs prepare "$VERSION" "$RUNNER_TEMP/notes.md"
+          git status --short
+
+      - name: Build a test VSIX
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          npx vsce package --out "agentic-code-plugin-$VERSION.vsix"
+          sha256sum "agentic-code-plugin-$VERSION.vsix" > "agentic-code-plugin-$VERSION.vsix.sha256"
+          cat "agentic-code-plugin-$VERSION.vsix.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentic-code-plugin-${{ steps.version.outputs.version }}-candidate
+          path: |
+            agentic-code-plugin-${{ steps.version.outputs.version }}.vsix
+            agentic-code-plugin-${{ steps.version.outputs.version }}.vsix.sha256
+          retention-days: 14
+
+      - name: Open the release pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          CURRENT: ${{ steps.version.outputs.current }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          branch="release/v$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          rm -f agentic-code-plugin-*.vsix agentic-code-plugin-*.vsix.sha256
+          git add -A
+          git commit -m "Release $VERSION"
+          # The checkout keeps no credentials; the token is given to this one push only.
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            push origin "$branch"
+          body="$(printf '%s\n\n%s\n\n%s\n' \
+            "Release $VERSION (from $CURRENT). Opened by the Prepare release workflow." \
+            "- Edit the new CHANGELOG.md section into readable release notes before merging; it becomes the GitHub release text." \
+            "- A test VSIX of exactly this commit is attached to the workflow run: $RUN_URL" )"
+          gh api "repos/$GITHUB_REPOSITORY/pulls" -f "title=Release $VERSION" -f "head=$branch" -f base=main -f "body=$body" --jq .html_url

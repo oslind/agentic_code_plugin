@@ -1,0 +1,45 @@
+# Changelog
+
+Every released version of Agentic Code, newest first. Each GitHub release carries the VSIX and its SHA-256 checksum.
+
+## 0.7.0 (2026-12-05)
+
+Everything since 0.6.1 (2026-11-07), from PR #54 and the PRs merged into it (#55, #58, #59, #60). Measured on qwen3:8b at 8k context, Ollama, RTX 2070 8 GB.
+
+### What "done" means now
+
+- **Green only when a check ran.** The Finished bar is green only when a check written from your request went from failing to passing on a copy of the project with all drafts. Work that was only read ends "Done, not verified by running", and the final reply says so.
+- **Done-when checks.** Before the work, the coordinator writes checks from your words (a script or a command with what it must print), runs them on the project before and after, and sends a sub-agent back when one still fails. A check that fails inside its own code, or miscopies a number from your request, is set aside as unusable and never chases the code.
+- **Behaviour diff.** At verification the extension calls the functions the drafts touched, with the inputs your project and your request already hold, on copies without and with the drafts, and runs your entry programs the same way. Anything that changed and that nothing in your request asks for is listed as "Not tied to the request" and keeps the bar from green. What a new function returns is shown to the verifier as a fact.
+- **Numbers from nowhere.** A number a draft adds to documentation or tests that is in neither your words nor the project is named and must be accounted for.
+- **Failed commands are named.** A command that failed the last time it ran in a request is appended to the final reply when the model leaves it out.
+- **A check covers a change only when it asserts it.** A passing check that asks for a fragment of a program's output does not make the whole output "verified"; the bar says what was checked by reading only.
+- **The asked change's own effects are one fact.** A program printing the new value once the asked function gives it, or the same change seen with another input, is not held against the work as a second, untied change; a change that turns an old failure's actual value into the value its test expected is the fix you asked for; a number the tied code gives is not "from nowhere".
+- **A rename changes no value.** A check that asks a renamed function for a value its old name did not give is set aside, and a rename task's drafts pass a review by rule only when they changed nothing but the name.
+- **Where a line is printed is checked.** When your words put a printed line in a place ("as a second line", "on the last line"), the program's output is checked for that place, whatever a reader concluded.
+- **Check scripts in your project's module style.** In an ES module project the "done when" scripts import assert and your files the way your project does.
+
+### Sub-agents
+
+- **Role harnesses**: researcher, editor and tester roles with their own tools, limits and reports; a tester's last test run is recorded by the extension and shown in the outcome.
+- **Diagnose, then fix**: when a check fails on the drafts, the coordinator diagnoses what the drafts broke before delegating a fix-up; failures that were there before the request are reported and left alone, not chased.
+- **Your words win**: "only change X" and "no new dependencies" are enforced from your request; a module of named exports is not turned into a single export unless you ask; a request for the tests to pass is a fix request.
+- **Research**: batches get the code of the helpers their files call; a researcher is told what you asked; another round is sent for files no report names; many-file answers are sorted file by file.
+- A separate model can be configured for verification (`agentic.verification.model`), user-level setting.
+
+### Chat
+
+- Stop works before the first sub-agent starts; a final reply closes every run; the outcome lists what each sub-agent did, with the extension's notes.
+- A review from the chat is over only when its own line is in the chat; cut-off replies are never shown as complete.
+
+### Security and audits
+
+- Fixes from three audits (PR #55's security audit, a whole-repository audit, a second audit of the role harnesses): model-written text is fenced everywhere it is shown, drafts that weaken tests wait for you, test runs are isolated, trusted project files stay advice and never instructions.
+
+### For developers: the e2e suite
+
+- 56 real-model scenarios (`npm run e2e`), a verdict per attempt (right, right but not verified, false claim, wrong and admitted, …), a report that judges runs together, probes that ask the code itself, an offline scorer for the behaviour diff, and the agentic-vs-single benchmark. Findings for every run in docs/e2e-findings.md.
+
+### Known limits
+
+- With qwen3:8b the plugin is honest about what it could not verify: the release gate run (run 64, 40 scenarios) had 0 false claims and 36 of 38 results right; the 13 scenarios the last fixes touch were rerun (run 65: 0 false claims, 10 of 13 right) and the six that failed there once more on the final code (run 66: 0 false claims, 6 of 6 right). The hard scenarios (new modules wired into programs, renames next to an old failure, UUID generation) still often end "not verified" with the drafts for your review, and qwen3:8b sometimes prints a new line in the wrong place or rounds a value unasked; the rules keep that honest, they cannot make the model right. Larger models for the reading steps are the next lever.
