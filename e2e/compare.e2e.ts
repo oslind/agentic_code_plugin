@@ -197,7 +197,8 @@ describe.skipIf(!live)(`comparison attempt with ${live?.model ?? "no model"}`, (
     await fs.writeFile(path.join(attemptDir, "final-message.md"), `${out.answer}\n`);
     if (out.transcript) await fs.writeFile(path.join(attemptDir, "transcript.md"), out.transcript);
     const minutes = Math.round(out.durationMs / 6000) / 10;
-    const record = { ...meta, model: live.model, context: live.contextWindow, started: started.toISOString(), finished: new Date().toISOString(), minutes, ended: out.ended, ...usage };
+    const commit = (await sh("git", ["rev-parse", "--short", "HEAD"], __dirname)).output.trim() || undefined;
+    const record = { ...meta, pluginCommit: commit, model: live.model, context: live.contextWindow, started: started.toISOString(), finished: new Date().toISOString(), minutes, ended: out.ended, ...usage };
     await fs.writeFile(path.join(attemptDir, "run.json"), JSON.stringify(record, null, 2) + "\n");
     log(`${mode}: ${out.ended} after ${minutes} min, ${usage.modelCalls} model calls, peak prompt ${usage.peakPromptTokens} tokens`);
 
