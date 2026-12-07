@@ -326,6 +326,14 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       const parts = [leftOut.length ? `left out: ${leftOut.join(", ")}` : "", shortened.length ? `shortened: ${shortened.join(", ")}` : ""].filter(Boolean).join("; ");
       return agent({ text: `Not everything I was given fits the model's context window${window}, so I started with less (${parts}). My task itself is whole.`, tag: "context" });
     }
+    case "names_not_found": {
+      // Counted by rule from the task's own files (orchestrator.namesNotThere). The names come from the plan, a
+      // model's text, so they are shown as code and never as a sentence of their own.
+      const names = Array.isArray(data.names) ? data.names.filter((x): x is string => typeof x === "string" && /^[\w$.]{1,80}$/.test(x)) : [];
+      const files = Array.isArray(data.files) ? data.files.filter((x): x is string => typeof x === "string").map((f) => short(f, 120)) : [];
+      if (!names.length || !files.length) return undefined;
+      return agent({ text: `Checked by rule: my task names ${names.map((n) => `\`${n}\``).join(", ")}, which ${files.join(", ")} ${files.length === 1 ? "does" : "do"} not have. I was told so and will look for what is really there.`, tag: "names" });
+    }
     case "plan_repair":
       return coordinator(`Plan adjusted: ${short(event.message)}`);
     default:

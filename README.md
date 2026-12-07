@@ -127,6 +127,20 @@ What depends on the window, so that nothing is fixed at one size:
 - **One tool result** (a file read, a search, a command's output) takes at most 16% of the window. A read shows the lines that fit and says where to read on.
 - **No request is larger than the window less the reply's share.** When a conversation still does not fit, older tool output goes first, then the oldest steps, then tool output among the newest steps, the text of its own earlier draft calls (the draft is in the file), and last the end of the message it answers next, with a note that says so.
 
+### Reading the whole code
+
+A request about the project as a whole ("analyse it", "what should be refactored") needs all of the code read, and a model with a small context window cannot hold it. Left to itself, a small model sends a few researchers who open what they choose: in a comparison on a 12,000-line library they read 12% of it. With `agentic.delegation.survey` set to `coordinator` or `always` (user settings, off by default because it adds model calls), the extension does the splitting itself:
+
+- **It measures the code**: the lines of every code file, the functions and classes each defines and how long each is, and which of the project's own files each imports. These are counted, not written by a model, and every prompt that gets them says so.
+- **It deals the code out in parts that fit one prompt**: the window, less the reply and the instructions, at most 12,000 tokens. Small files share a part; a large file is cut where a function or class begins. The code comes before its tests. So the number of readers follows the size of the code and the window: about 27 for 12,000 lines at 8,192 tokens, 13 at 32,768.
+- **Each part goes to a reader**: one model call with those lines in its prompt, fenced as data, and no tools. It writes what the lines do and up to eight points for the coordinator's questions. Every line is read exactly once, so what was read is known, and anything that was not (a reader that gave nothing usable, parts beyond `agentic.delegation.surveyReaders`) is named as not read wherever the survey goes.
+- **The notes are checked against the lines by rule**: a point is kept only when the function or class it names is in the lines the reader had, and its line number is set to where that name is declared.
+- **The survey is handed on, sized to the window**: to the coordinator, to the planner (the counted facts and the points first), and to each sub-agent (what bears on its own files first). What does not fit is said, never dropped silently.
+
+With `coordinator`, the coordinator says in its reply whether its research needs the whole code or a part of it; no wording of your message decides it. With `always`, every first research round for a message reads the whole code.
+
+A sub-agent is also told, by rule, when its task names a function or class that the files it may change do not have, so a plan that was wrong about the code is found before anything is written.
+
 ## Development
 
 ```

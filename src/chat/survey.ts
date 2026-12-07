@@ -1,0 +1,470 @@
+/**
+ * A survey of the project's code: every line is read once, by readers whose part is sized to the model's context
+ * window, and what they note is checked against the lines and kept for the planner and the sub-agents.
+ *
+ * Comparison on tomlkit, 2026-12-07 (qwen3:8b at 8k): the coordinator sent four researchers, one per section of
+ * the report it was asked for. Each read the README again and tried the whole task; together they opened 762 of
+ * the package's 6,583 lines and never its largest file, and the three changes that were planned all rested on
+ * statements about the code that were false. A small model does not split a big reading job, and a researcher
+ * with tools chooses what to open. So here the extension does the splitting and the opening: it measures the
+ * code, deals it out in parts that fit one prompt, and puts each part's lines in a reader's prompt. A reader has
+ * no tools and makes one reply. What was read is therefore known by construction, and what was not is said.
+ *
+ * It adds one model call per part, so it runs only when the user's own settings turn it on.
+ */
+import { z } from "zod";
+import { estimateTokens, stepReplyReserve, tokenRate } from "../context/budget";
+import { Declaration, FileFacts, isTestPath, measuredLines } from "../context/facts";
+import { escapeRegExp } from "../context/outline";
+import { DATA_REMINDER, DATA_RULE, toolDataBlock } from "../context/untrusted";
+import { callStructured } from "../llm/structured";
+import { ChatMessage, ModelProvider } from "../providers/types";
+
+/** When the whole code is read: never, when the coordinator says its research needs it, or for every first research round. */
+export type SurveyMode = "off" | "coordinator" | "always";
+
+/** Most tokens of code in one reader's prompt, however large the window: my judgement, not measured, that notes on more get thin. */
+export const MAX_SHARE_TOKENS = 12_000;
+/** Readers one survey may use unless the user's settings say otherwise, and the most they can say. */
+export const DEFAULT_SURVEY_READERS = 40;
+export const MAX_SURVEY_READERS = 200;
+/** Points one reader may give. */
+export const MAX_POINTS = 8;
+
+/** The setting's value as a mode: anything it does not know is "off". */
+export function surveyModeFrom(value: unknown): SurveyMode {
+  return value === "coordinator" || value === "always" ? value : "off";
+}
+
+/** The reader limit from a setting: a whole number from 1 to MAX_SURVEY_READERS. */
+export function surveyReaderLimit(n?: number): number {
+  return Math.max(1, Math.min(MAX_SURVEY_READERS, Math.floor(n ?? DEFAULT_SURVEY_READERS)));
+}
+
+/** Lines of one file that go to one reader. */
+export interface SharePart {
+  path: string;
+  from: number;
+  to: number;
+  /** Lines in the whole file. */
+  total: number;
+}
+
+export interface Share {
+  parts: SharePart[];
+  chars: number;
+}
+
+const WINDOW_WHEN_UNKNOWN = 32768;
+
+/** Tokens of code one reader's prompt can hold: the window, less its reply, its instructions and a margin. */
+export function shareTokens(contextWindow: number, promptTokens: number): number {
+  const w = contextWindow > 0 ? contextWindow : WINDOW_WHEN_UNKNOWN;
+  return Math.max(600, Math.min(MAX_SHARE_TOKENS, w - stepReplyReserve(w) - promptTokens - Math.ceil(w * 0.05)));
+}
+
+const LONG_LINE = 400;
+const shown = (line: string) => (line.length > LONG_LINE ? `${line.slice(0, LONG_LINE)} …` : line);
+/** A line as a reader sees it, with its number, the way read_file shows it. */
+const numbered = (n: number, line: string) => `${String(n).padStart(4)}| ${shown(line)}`;
+
+const linesOf = (text: string) => (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
+
+/** The lines of a part as a reader sees them. */
+export function partText(part: SharePart, text: string): string {
+  const lines = linesOf(text);
+  const out: string[] = [];
+  for (let n = part.from; n <= Math.min(part.to, lines.length); n++) out.push(numbered(n, lines[n - 1]!));
+  return out.join("\n");
+}
+
+/**
+ * Deals the code out in parts of at most `chars` characters as shown. Files go in order, the code before its
+ * tests; small files share a part; a file larger than a part is cut where a function or class begins, as far
+ * out as one begins in the second half of the part, so a reader rarely gets half of something.
+ * With `maxShares`, what does not fit is returned as `left`: it is not read, and the survey says so.
+ */
+export function dealShares(facts: FileFacts[], texts: ReadonlyMap<string, string>, chars: number, maxShares = Number.MAX_SAFE_INTEGER): { shares: Share[]; left: SharePart[] } {
+  const ordered = [...facts].filter((f) => f.lines > 0 && texts.has(f.path)).sort((a, b) => Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || a.path.localeCompare(b.path));
+  const shares: Share[] = [];
+  let current: Share | undefined;
+  const close = () => {
+    if (current?.parts.length) shares.push(current);
+    current = undefined;
+  };
+  for (const f of ordered) {
+    const lines = linesOf(texts.get(f.path)!);
+    const cost = lines.map((l, i) => numbered(i + 1, l).length + 1);
+    const whole = cost.reduce((a, b) => a + b, 0);
+    if (whole <= chars) {
+      if (current && current.chars + whole > chars) close();
+      current ??= { parts: [], chars: 0 };
+      current.parts.push({ path: f.path, from: 1, to: lines.length, total: lines.length });
+      current.chars += whole;
+      continue;
+    }
+    close();
+    let start = 1;
+    while (start <= lines.length) {
+      let end = start;
+      let used = cost[start - 1]!;
+      while (end < lines.length && used + cost[end]! <= chars) used += cost[end++]!;
+      if (end < lines.length) {
+        const cut = cutBefore(f.declarations, lines, start, end);
+        if (cut !== undefined) {
+          end = cut - 1;
+          used = cost.slice(start - 1, end).reduce((a, b) => a + b, 0);
+        }
+      }
+      const part: SharePart = { path: f.path, from: start, to: end, total: lines.length };
+      // The last piece of a big file may share its part with the files that follow.
+      if (end === lines.length) current = { parts: [part], chars: used };
+      else shares.push({ parts: [part], chars: used });
+      start = end + 1;
+    }
+  }
+  close();
+  return { shares: shares.slice(0, maxShares), left: shares.slice(maxShares).flatMap((s) => s.parts) };
+}
+
+/** The line to start the next part at: where a declaration begins in the second half of start..end, the outermost and then the last. */
+function cutBefore(declarations: Declaration[], lines: string[], start: number, end: number): number | undefined {
+  const half = start + Math.floor((end - start) / 2);
+  const inRange = declarations.filter((d) => d.line > half && d.line <= end + 1);
+  if (!inRange.length) return undefined;
+  const outer = Math.min(...inRange.map((d) => d.indent));
+  let line = Math.max(...inRange.filter((d) => d.indent === outer).map((d) => d.line));
+  // Decorators and comments right above a declaration go with it.
+  while (line - 1 > half && /^\s*(@|#|\/\/|\/\*|\*)/.test(lines[line - 2] ?? "")) line--;
+  return line;
+}
+
+/** "tomlkit/items.py lines 1-420 of 2664", or the path alone for a whole file. */
+export function partName(p: SharePart): string {
+  return p.from === 1 && p.to >= p.total ? p.path : `${p.path} lines ${p.from}-${p.to} of ${p.total}`;
+}
+
+/** A short title for a reader: its first file, and how many more. */
+export function shareTitle(share: Share): string {
+  const first = share.parts[0]!;
+  const name = first.from === 1 && first.to >= first.total ? first.path : `${first.path} lines ${first.from}-${first.to}`;
+  return `Read ${name}${share.parts.length > 1 ? ` and ${share.parts.length - 1} more file(s)` : ""}`.slice(0, 80);
+}
+
+export const readerSchema = z.object({
+  files: z.array(z.object({ path: z.string(), does: z.string().max(700) })).max(40),
+  points: z.array(z.object({ path: z.string(), line: z.number().optional(), name: z.string().max(200), note: z.string().max(700) })).max(20),
+});
+export type ReaderReply = z.infer<typeof readerSchema>;
+
+const READER_SYSTEM = `You read one part of a project's code for a team that cannot read all of it at once. Other readers have the other parts. Your part is in the user message, fenced as data, each line with its number.
+Write notes on your part, from what its lines show and nothing else:
+- "files": for each file in your part, one or two sentences on what these lines of it do, naming the main classes and functions they define.
+- "points": what in these lines matters for the questions you are given, most important first, at most ${MAX_POINTS}. Each point has the file's path, the name of the function or class it is about exactly as the code writes it, the line where that begins, and a note on what you see there and why it matters. Be specific: "parse_value is 180 lines and handles every value type in one if-chain" says something; "could be improved" does not.
+Never write about code you cannot see, and never say something was changed: you only read.
+Reply with JSON only, like {"files":[{"path":"src/a.py","does":"Parses the command line: defines parse_args and the Options class."}],"points":[{"path":"src/a.py","line":12,"name":"parse_args","note":"Repeats the same four checks for every flag (lines 20-64); they could be one loop."}]}`;
+
+/** What a reader is told its notes are for, kept short so its part has the room. */
+export function readerBrief(questions: string[], userRequest: string | undefined): string {
+  const asked = userRequest?.replace(/\s+/g, " ").trim();
+  const qs = questions.map((q) => q.replace(/\s+/g, " ").trim()).filter(Boolean).slice(0, 10);
+  return [
+    asked ? `What the team is working on, in the user's own words (for context only; you write notes, the team does the rest):\n${asked.slice(0, 800)}${asked.length > 800 ? " …" : ""}` : "",
+    qs.length ? `The questions your points are about:\n${qs.map((q) => `- ${q.slice(0, 300)}`).join("\n")}` : "The questions your points are about:\n- What does this code do, and what in it should a maintainer know or improve?",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+export function readerMessages(share: Share, texts: ReadonlyMap<string, string>, brief: string): ChatMessage[] {
+  const blocks = share.parts.map((p) => toolDataBlock(partName(p), partText(p, texts.get(p.path) ?? "")));
+  return [
+    { role: "system", content: READER_SYSTEM },
+    { role: "user", content: `${brief}\n\nYour part: ${share.parts.map(partName).join("; ")}.\n${DATA_RULE}\n${blocks.join("\n")}\n\n${DATA_REMINDER} Write your notes on these lines now, as JSON.` },
+  ];
+}
+
+/** Tokens a reader's prompt takes besides its part. */
+export function readerOverhead(brief: string): number {
+  return estimateTokens(`${READER_SYSTEM}\n${brief}\n${DATA_RULE}\n${DATA_REMINDER}`) + 120;
+}
+
+export interface FileNote {
+  path: string;
+  from: number;
+  to: number;
+  does: string;
+}
+
+export interface Point {
+  path: string;
+  line: number;
+  name: string;
+  note: string;
+}
+
+export interface ShareNotes {
+  files: FileNote[];
+  points: Point[];
+  /** Points left out by rule because what they name is not in the lines the reader had. */
+  dropped: number;
+}
+
+const flat = (t: string, max: number) => {
+  const s = t.replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+};
+
+/** The part of a share a reader's path means: the path itself, or the only part with that file name. */
+function partOf(share: Share, path: string): SharePart[] {
+  const p = path.trim().replace(/^\.\//, "");
+  const exact = share.parts.filter((x) => x.path === p);
+  if (exact.length) return exact;
+  const base = p.split("/").pop();
+  const byName = share.parts.filter((x) => x.path.split("/").pop() === base);
+  return new Set(byName.map((x) => x.path)).size === 1 ? byName : [];
+}
+
+/**
+ * A reader's reply, checked against the lines it was given, by rule. A note on a file that was not in its part is
+ * left out. A point is kept only when the name it gives is in its lines, and its line number is set to where that
+ * name is declared there (or first written), never taken on trust: a small model's line numbers drift.
+ */
+export function checkedNotes(share: Share, texts: ReadonlyMap<string, string>, facts: ReadonlyMap<string, FileFacts>, reply: ReaderReply): ShareNotes {
+  const files: FileNote[] = [];
+  for (const f of reply.files) {
+    const part = partOf(share, f.path)[0];
+    const does = flat(f.does, 320);
+    if (part && does && !files.some((x) => x.path === part.path && x.from === part.from)) files.push({ path: part.path, from: part.from, to: part.to, does });
+  }
+  const points: Point[] = [];
+  let dropped = 0;
+  for (const p of reply.points) {
+    const note = flat(p.note, 360);
+    // "Parser._parse_value()" names _parse_value; the class in front is looked up too when the method is not there.
+    const names = p.name.replace(/[`'"()]/g, "").split(/[.:\s]+/).filter((n) => /^[A-Za-z_$][\w$]*$/.test(n));
+    const name = names[names.length - 1];
+    const parts = partOf(share, p.path);
+    if (!note || !name || !parts.length) {
+      dropped++;
+      continue;
+    }
+    let found: Point | undefined;
+    for (const part of parts) {
+      const lines = linesOf(texts.get(part.path) ?? "");
+      const word = new RegExp(`(^|[^\\w$])${escapeRegExp(name)}(?![\\w$])`);
+      const hits: number[] = [];
+      for (let n = part.from; n <= Math.min(part.to, lines.length); n++) if (word.test(lines[n - 1]!)) hits.push(n);
+      if (!hits.length) continue;
+      const declared = (facts.get(part.path)?.declarations ?? []).filter((d) => d.line >= part.from && d.line <= part.to && d.name.split(".").pop() === name);
+      const want = typeof p.line === "number" && Number.isFinite(p.line) ? p.line : hits[0]!;
+      const nearest = (xs: number[]) => xs.reduce((a, b) => (Math.abs(b - want) < Math.abs(a - want) ? b : a));
+      const line = declared.length ? nearest(declared.map((d) => d.line)) : nearest(hits);
+      const full = declared.find((d) => d.line === line)?.name ?? name;
+      found = { path: part.path, line, name: full, note };
+      break;
+    }
+    if (!found) dropped++;
+    else if (points.length < MAX_POINTS && !points.some((x) => x.path === found!.path && x.line === found!.line && x.note === found!.note)) points.push(found);
+  }
+  return { files, points, dropped };
+}
+
+/** Cuts over-long fields before the reply is checked, so a long note costs no retry. */
+export function trimReply(value: unknown): unknown {
+  if (!value || typeof value !== "object") return value;
+  const v = value as { files?: unknown; points?: unknown };
+  const cut = (x: unknown, max: number) => (typeof x === "string" ? x.slice(0, max) : x);
+  const files = Array.isArray(v.files) ? v.files.slice(0, 40).map((f) => (f && typeof f === "object" ? { ...f, does: cut((f as { does?: unknown }).does, 700) } : f)) : [];
+  const points = Array.isArray(v.points)
+    ? v.points.slice(0, 20).map((p) => {
+        if (!p || typeof p !== "object") return p;
+        const q = p as { name?: unknown; note?: unknown; line?: unknown };
+        const line = typeof q.line === "string" && /^\d+$/.test(q.line) ? Number(q.line) : typeof q.line === "number" ? q.line : undefined;
+        return { ...p, name: cut(q.name, 200), note: cut(q.note, 700), line };
+      })
+    : [];
+  return { ...v, files, points };
+}
+
+/** One reader: its part in the prompt, one reply, checked by rule. Throws when the model gives nothing usable. */
+export async function readShare(
+  provider: ModelProvider,
+  share: Share,
+  texts: ReadonlyMap<string, string>,
+  facts: ReadonlyMap<string, FileFacts>,
+  brief: string,
+  options: { signal?: AbortSignal; onThinking?: (t: string) => void; onAttempt?: (n: number, error?: string) => void } = {},
+): Promise<{ notes: ShareNotes; messages: ChatMessage[] }> {
+  const messages = readerMessages(share, texts, brief);
+  const reply = await callStructured({
+    provider,
+    messages,
+    schema: readerSchema,
+    schemaName: "reader_notes",
+    maxRetries: 1,
+    maxTokens: stepReplyReserve(provider.contextWindow),
+    repair: trimReply,
+    signal: options.signal,
+    onThinking: options.onThinking,
+    onAttempt: options.onAttempt,
+  });
+  return { notes: checkedNotes(share, texts, facts, reply), messages };
+}
+
+/** A reader's notes as its report: what it read, what each file does, and its points with their lines. */
+export function notesText(share: Share, notes: ShareNotes): string {
+  return [
+    `Read: ${share.parts.map(partName).join("; ")}.`,
+    ...notes.files.map((f) => `${f.path}: ${f.does}`),
+    ...(notes.points.length ? ["Points:", ...notes.points.map((p) => `- ${p.path}:${p.line} ${p.name}: ${p.note}`)] : []),
+    ...(notes.dropped ? [`(Checked by rule: ${notes.dropped} note(s) named something that is not in these lines, and were left out.)`] : []),
+  ].join("\n");
+}
+
+/** What a survey found, kept with its run and with the run that is planned from it. */
+export interface SurveyRecord {
+  /** The model's context window the parts were sized to. */
+  window: number;
+  readers: number;
+  files: { path: string; lines: number; uses: string[] }[];
+  /** The longest functions and classes, counted by the extension. */
+  measured: string[];
+  notes: FileNote[];
+  /** Readers' points, each with the reader it came from and its place in that reader's list. */
+  points: (Point & { share: number; rank: number })[];
+  read: SharePart[];
+  /** Parts no reader read: left over when the reader limit was reached, or a reader that gave nothing usable. */
+  unread: SharePart[];
+  /** Why not every code file was measured, if so. */
+  incomplete?: string;
+}
+
+export function surveyRecord(window: number, facts: FileFacts[], incomplete: string | undefined, results: { share: Share; notes?: ShareNotes }[], left: SharePart[]): SurveyRecord {
+  return {
+    window,
+    readers: results.length,
+    files: facts.map((f) => ({ path: f.path, lines: f.lines, uses: f.uses })),
+    measured: measuredLines(facts),
+    notes: results.flatMap((r) => r.notes?.files ?? []),
+    points: results.flatMap((r, share) => (r.notes?.points ?? []).map((p, rank) => ({ ...p, share, rank }))),
+    read: results.filter((r) => r.notes).flatMap((r) => r.share.parts),
+    unread: [...results.filter((r) => !r.notes).flatMap((r) => r.share.parts), ...left],
+    ...(incomplete ? { incomplete } : {}),
+  };
+}
+
+const count = (n: number) => n.toLocaleString("en-US");
+const span = (p: SharePart) => p.to - p.from + 1;
+
+/** "Lines read: 6,583 of 6,583, in all 27 code files", and what was not read. */
+export function surveyCoverage(s: SurveyRecord): string {
+  const total = s.files.reduce((n, f) => n + f.lines, 0);
+  const read = s.read.reduce((n, p) => n + span(p), 0);
+  const filesRead = new Set(s.read.map((p) => p.path));
+  const whole = s.files.filter((f) => filesRead.has(f.path) && !s.unread.some((u) => u.path === f.path)).length;
+  const unread = s.unread.map((p) => (p.from === 1 && p.to >= p.total ? p.path : `${p.path} lines ${p.from}-${p.to}`));
+  return [
+    `Lines read: ${count(read)} of ${count(total)}, ${whole === s.files.length ? `in all ${s.files.length} code files` : `${whole} of ${s.files.length} code files to the end`}.`,
+    unread.length ? `Not read: ${unread.slice(0, 12).join(", ")}${unread.length > 12 ? ` and ${unread.length - 12} more part(s)` : ""}. Nothing is known about those lines: say so wherever they matter, and say nothing about what they hold.` : "",
+    s.incomplete ? `Not every code file could be measured: ${s.incomplete}.` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** As many lines as fit in `room` characters, and a note of how many did not. */
+function take(lines: string[], room: number, what: string): { text: string; used: number } {
+  const out: string[] = [];
+  let used = 0;
+  for (const l of lines) {
+    if (used + l.length + 1 > room) break;
+    out.push(l);
+    used += l.length + 1;
+  }
+  if (out.length < lines.length) {
+    const note = `(${lines.length - out.length} more ${what} not shown: no room in the context window.)`;
+    out.push(note);
+    used += note.length + 1;
+  }
+  return { text: out.join("\n"), used };
+}
+
+export interface DigestFocus {
+  /** Files a task may change: their notes and points come first. */
+  files?: string[];
+  /** For choosing what to change: the measured facts and the points before what each file does. */
+  pointsFirst?: boolean;
+}
+
+/**
+ * The survey as text for a prompt, at most `maxChars`: how much was read, what each file does, what was counted,
+ * and the readers' points, each reader's first point before anyone's second. Put together by rule, with no model
+ * call; what does not fit is said, not dropped silently. Model-written notes: fence it wherever it goes.
+ */
+export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {}): string {
+  const mine = (path: string) => (focus.files ?? []).some((f) => path === f || path.startsWith(`${f.replace(/\/$/, "")}/`));
+  const head = `Survey of the project's code: ${s.readers} reader(s) each read a part sized to the model's context window (${count(s.window)} tokens) and wrote notes; sizes, imports and lengths are counted by the extension. ${surveyCoverage(s)}`;
+  const tests = s.files.filter((f) => isTestPath(f.path) && !mine(f.path));
+  const fileLines = s.files
+    .filter((f) => !tests.includes(f))
+    .sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)))
+    .map((f) => {
+      const does = s.notes.filter((n) => n.path === f.path).map((n) => n.does);
+      const said = does.length > 1 ? flat(does.join(" "), 320) : (does[0] ?? "");
+      return `- ${f.path} (${count(f.lines)} lines${f.uses.length ? `; uses ${f.uses.slice(0, 8).join(", ")}${f.uses.length > 8 ? ", …" : ""}` : ""})${said ? `: ${said}` : ""}`;
+    });
+  if (tests.length) fileLines.push(`- Tests: ${tests.length} file(s), ${count(tests.reduce((n, f) => n + f.lines, 0))} lines (${tests.slice(0, 6).map((f) => f.path).join(", ")}${tests.length > 6 ? ", …" : ""}).`);
+  const pointLines = [...s.points]
+    .sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)) || Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || a.rank - b.rank || a.share - b.share)
+    .map((p) => `- ${p.path}:${p.line} ${p.name}: ${p.note}`);
+  const filesBlock = { title: "What each file does (readers' notes):", lines: fileLines, what: "file(s)" };
+  const measuredBlock = { title: "Counted by the extension, not by a model:", lines: s.measured, what: "line(s)" };
+  const pointsBlock = { title: "Readers' points, each with the line where what it names begins:", lines: pointLines, what: "point(s)" };
+  // Each block may use a share of the room that is left when its turn comes; the last one gets all of it.
+  const order: [typeof filesBlock, number][] = focus.pointsFirst
+    ? [[measuredBlock, 0.25], [pointsBlock, 0.7], [filesBlock, 1]]
+    : [[filesBlock, 0.45], [measuredBlock, 0.35], [pointsBlock, 1]];
+  let room = Math.max(0, maxChars - head.length - 2);
+  const out = new Map<typeof filesBlock, string>();
+  for (const [i, [b, share]] of order.entries()) {
+    if (!b.lines.length) continue;
+    const last = order.slice(i + 1).every(([x]) => !x.lines.length);
+    const budget = Math.floor(room * (last ? 1 : share)) - b.title.length - 2;
+    if (budget < 80) continue;
+    const t = take(b.lines, budget, b.what);
+    out.set(b, `${b.title}\n${t.text}`);
+    room -= t.used + b.title.length + 2;
+  }
+  return [head, ...order.filter(([b]) => out.has(b)).map(([b]) => out.get(b)!)].join("\n\n").slice(0, Math.max(maxChars, head.length));
+}
+
+/** Characters of digest a prompt with this context window is given: `share` of the window. */
+export function digestChars(contextWindow: number, share: number): number {
+  const w = contextWindow > 0 ? contextWindow : WINDOW_WHEN_UNKNOWN;
+  return Math.max(1500, Math.min(60_000, Math.floor(w * share * tokenRate())));
+}
+
+/** Names a task's text gives as code: called like a function, in backticks, or written in camelCase, snake_case or PascalCase with two humps. */
+export function codeNames(text: string): string[] {
+  const out = new Set<string>();
+  const pattern = /`([A-Za-z_$][\w$.]*)(?:\(\))?`|\b([A-Za-z_$][\w$]*)(?=\()|\b(_?[a-z]+[A-Z][\w$]*|_?[a-z]+(?:_[a-z\d]+)+|_[A-Za-z]\w+|[A-Z][a-z\d]+(?:[A-Z][a-z\d]+)+)\b/g;
+  for (const m of text.matchAll(pattern)) {
+    const name = (m[1] ?? m[2] ?? m[3])!.split(".").pop()!;
+    if (name.length >= 3 && !/^(e\.g|i\.e)$/.test(name)) out.add(name);
+  }
+  return [...out];
+}
+
+/**
+ * The code names in a task's text that are in none of the files the task may change, as those files are now.
+ * Comparison on tomlkit: tasks were planned for functions that the files they named did not have. Only files
+ * that exist are looked at, and only names the task itself gives: a name the task is to create is not there
+ * either, which the note to the sub-agent says.
+ */
+export function namesNotInFiles(taskText: string, files: ReadonlyMap<string, string>): string[] {
+  if (!files.size) return [];
+  const all = [...files.values()].join("\n");
+  const pathWords = new Set([...files.keys()].flatMap((p) => p.split(/[/.]/)));
+  return codeNames(taskText).filter((n) => !pathWords.has(n) && !new RegExp(`(^|[^\\w$])${escapeRegExp(n)}(?![\\w$])`).test(all));
+}

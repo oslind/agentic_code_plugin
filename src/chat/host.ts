@@ -1,3 +1,4 @@
+import type { SurveyMode } from "./survey";
 import type { OversightLevel } from "../userSettings";
 import { ChangesWhen, RunOutcome } from "../coordinator/orchestrator";
 import { ModelProvider } from "../providers/types";
@@ -60,6 +61,14 @@ export interface ChatHost {
     maxTasks: number;
     maxResearchers: number;
     maxResearchRounds?: number;
+    /**
+     * When the whole code is read before the work (chat/survey.ts): "off", "coordinator" (when the coordinator says
+     * its research needs the whole code) or "always" (every first research round). One model call per part of the
+     * code, so it comes from the user's own settings. Unset: off.
+     */
+    survey?: SurveyMode;
+    /** Most readers one survey may use. */
+    surveyReaders?: number;
     checkIns?: number;
     progressEvery?: number;
     reviewRounds?: number;

@@ -1,3 +1,5 @@
+import { digest, digestChars, namesNotInFiles } from "../chat/survey";
+import { HEAD_SHARE } from "../context/budget";
 import { userRulesOf } from "../context/userRules";
 import { SkillCatalog } from "../skills/catalog";
 import { promises as fs } from "fs";
@@ -221,10 +223,27 @@ export class Orchestrator {
     const parts: ContextNote[] = [];
     // Briefings and reports were written by models that read project files: data, never instructions.
     if (run.briefing) parts.push({ name: "what the coordinator knows about the project", priority: 40, text: untrustedSection("What the coordinator knows about this project:", "earlier research and sub-agent reports", run.briefing) });
-    const reports = task.dependsOn
-      .map((id) => run.tasks.find((t) => t.id === id))
-      .filter((t): t is Task => !!t && t.status === "done" && !!t.summary)
-      .map((t) => `- [report from sub-agent "${t.title}"] ${t.summary!.replace(/\s+/g, " ").slice(0, 600)}`);
+    // The survey of the code the run was planned from: what bears on this task's files first, sized to the window.
+    // Comparison on tomlkit: the report on the whole project was written from four research reports cut to 600
+    // characters each, by a sub-agent that had read none of the code.
+    if (run.survey) {
+      parts.push({
+        name: "the survey of the project's code",
+        priority: 65,
+        text: untrustedSection(
+          "A survey of the project's code, made before this work was planned: facts the extension counted, and readers' notes on the lines they read. Use it to find your way; read the lines themselves before you change them or state something about them:",
+          "the survey of the project's code",
+          digest(run.survey, digestChars(this.o.provider.contextWindow, HEAD_SHARE * 0.35), { files: task.fileScope }),
+        ),
+      });
+    }
+    const done = task.dependsOn.map((id) => run.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && t.status === "done" && !!t.summary);
+    // Each report whole when the window has the room (they share a quarter of the task message's part of it).
+    const each = Math.max(600, Math.floor(digestChars(this.o.provider.contextWindow, HEAD_SHARE * 0.25) / Math.max(1, done.length)));
+    const reports = done.map((t) => {
+      const said = t.summary!.replace(/\s+/g, " ");
+      return `- [report from sub-agent "${t.title}"] ${said.length > each ? `${said.slice(0, each)} [… cut: no room in the context window]` : said}`;
+    });
     if (reports.length) parts.push({ name: "the reports of the tasks it builds on", priority: 60, text: untrustedSection("The tasks you build on are done. Their reports:", "reports from the tasks you build on", reports.join("\n")) });
     // Run 6: another sub-agent's draft that cannot load was in this one's files, and its tests failed on it.
     const broken = moduleStyleProblems((run.changes ?? []).filter((c) => c.status === "pending" && c.taskId !== task.id), await moduleStyleOf(this.root));
@@ -241,6 +260,28 @@ export class Orchestrator {
       });
     }
     return parts;
+  }
+
+  /**
+   * The code names a task's text gives that none of its own files has, as those files are now (earlier tasks'
+   * drafts included). Comparison on tomlkit: three tasks were planned for functions and classes that were not
+   * where the plan said. Counted by rule from the files, and said as a fact; what to do about it is the
+   * sub-agent's call, because a task may also be to create the name.
+   */
+  private async namesNotThere(task: Task, files: Pick<OverlayFiles, "readFile">): Promise<ContextNote | undefined> {
+    const texts = new Map<string, string>();
+    for (const p of task.fileScope.filter((f) => !/[*?]/.test(f)).slice(0, 8)) {
+      const text = await files.readFile(p, 1024 * 1024).catch(() => undefined);
+      if (text !== undefined) texts.set(p, text);
+    }
+    const names = namesNotInFiles(`${task.title}\n${task.instructions}`, texts).slice(0, 8);
+    if (!names.length) return undefined;
+    await this.log("names_not_found", names.join(", "), task.id, { names, files: [...texts.keys()] });
+    return {
+      name: "names in the task that its files do not have",
+      priority: 85,
+      text: `Checked by rule: your task names ${names.join(", ")}, and ${[...texts.keys()].join(", ")} ${texts.size === 1 ? "does" : "do"} not have ${names.length === 1 ? "that name" : "those names"} as ${texts.size === 1 ? "it is" : "they are"} now. If your task is to create ${names.length === 1 ? "it" : "them"}, do that. If your task speaks of ${names.length === 1 ? "it" : "them"} as already there, the plan was wrong about the code: search the project for the name, work on what is really there, and say in your summary what you found.`,
+    };
   }
 
   /** What the last attempt left behind, so a retry can build on it instead of starting blind. */
@@ -285,6 +326,8 @@ export class Orchestrator {
       const run = await this.o.store.load(this.o.runId);
       files = new OverlayFiles(await WorkspaceSandbox.create(this.root), pendingBase(run.changes));
       const overlay = files;
+      const missing = note ? await this.namesNotThere(fresh, overlay) : undefined;
+      if (missing) note!.push(missing);
       if (checkpoint) {
         // Drafts it already put up for review are pending changes of the run (or were decided): those are not restored.
         const recorded = new Set((run.changes ?? []).filter((c) => c.taskId === task.id).map((c) => c.path));

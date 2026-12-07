@@ -58,6 +58,11 @@ export interface PlanInput {
   notes?: string;
   /** What the coordinator learned earlier in the conversation: research answers and sub-agent reports. */
   learned?: string;
+  /**
+   * A survey of the project's code made for this request (chat/survey.ts): what the extension counted and what
+   * readers noted, already cut to a size for this prompt. Model-written notes on project files, so it is fenced.
+   */
+  survey?: string;
   /** Most tasks the plan may have (agentic.delegation.maxTasks). */
   maxTasks?: number;
   /** Skills the planner may give tasks, and its own planning skills. */
@@ -169,6 +174,19 @@ export function buildPlannerMessages(input: PlanInput, contextWindow: number) {
       text: input.learned,
       priority: 40,
       wrap: (learned) => untrustedSection("What we know so far (from earlier research and sub-agent reports):", "earlier research and sub-agent reports", learned),
+    });
+  }
+  if (input.survey?.trim()) {
+    sections.push({
+      name: "survey",
+      text: input.survey,
+      priority: 45,
+      wrap: (survey) =>
+        untrustedSection(
+          "A survey of the project's code, made for this request: facts the extension counted, and readers' notes on the lines they read. Plan against it: a task names a function or class only where the survey or the outlines show it, with the file it is in and its lines:",
+          "the survey of the project's code",
+          survey,
+        ),
     });
   }
   const taskSkills = taskSkillsOf(input.skills);

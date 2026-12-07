@@ -20,6 +20,9 @@ import { Conversation } from "./types";
 import { resumableTasks, resumeState } from "../state/resume";
 import { ChatHost } from "./host";
 import { ChatSession } from "./session";
+import { dealShares, digest, digestChars, notesText, partName, readerBrief, readerOverhead, readShare, Share, ShareNotes, shareTitle, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyRecord } from "./survey";
+import { measureProject } from "../context/facts";
+import { tokenRate } from "../context/budget";
 import { DoneBar } from "./viewState";
 import { clip, clipLine, describePlan, isUnstarted, plural, title } from "./helpers";
 import { learnedSoFar, ownRequest, runScope, userMessagesOf, userRequestOf } from "./scope";
@@ -214,6 +217,7 @@ export class RunLoop {
           maxResearchers: this.host.delegationLimits().maxResearchers,
           historyTokens: this.host.coordinatorHistoryTokens?.(),
           continuation,
+          wholeCode: surveyModeFrom(this.host.delegationLimits().survey) === "coordinator",
         },
         { signal: abort.signal, onAttempt: (n, err) => n > 0 && this.host.log("warn", `Coordinator retry ${n}: ${err}`) },
       );
@@ -253,7 +257,13 @@ export class RunLoop {
           await this.s.append(c.id, { author: "coordinator", text: `Your question is about ${codeFiles(tooMany, askedCut)} of the project, too many to read one by one. The researchers will search instead, and the answer will say that not every file was read. Name a folder to have every file in it read.` });
           if (!t.questions?.length) t = { ...t, questions: [userRequest ?? text] };
         }
-        researchRuns.push(await this.research(c, t, abort.signal, round > 1 ? learnedSoFar(c.entries) : undefined, userRequest));
+        // The whole code, read once in parts sized to the model's window (chat/survey.ts), when the user's settings
+        // ask for it: always, or when the coordinator said its research needs the whole code. A question about
+        // named files keeps its own file-by-file reading above.
+        const mode = surveyModeFrom(this.host.delegationLimits().survey);
+        const surveyed = round === 1 && !unread?.length && (mode === "always" || (mode === "coordinator" && t.scope === "whole")) ? await this.survey(c, t, abort.signal, userRequest ?? text) : undefined;
+        if (mode !== "off" && round === 1 && !surveyed && !unread?.length) this.host.log("info", mode === "coordinator" ? `The coordinator gave its research the scope "${t.scope ?? "none"}", so the code is not read as a whole.` : "No code files were found to read as a whole.");
+        researchRuns.push(surveyed ?? (await this.research(c, t, abort.signal, round > 1 ? learnedSoFar(c.entries) : undefined, userRequest)));
         c = await this.conversations.load(c.id);
         // Files still unopened get another round before the coordinator answers, while rounds are left.
         if (files && round < maxRounds && coverageOf(files, await this.checkedIn(researchRuns, files)).unread.length) {
@@ -321,7 +331,10 @@ export class RunLoop {
         this.s.changed();
         let planThinking: string | undefined;
         c = await this.conversations.load(c.id);
-        const learned = learnedSoFar(c.entries);
+        // A survey of the code made for this message: its readers' reports are not repeated one by one as "learned";
+        // the planner gets the survey itself, the measured facts and the points first, sized to its window.
+        const survey = await this.surveyOf(researchRuns);
+        const learned = learnedSoFar(survey ? c.entries.filter((e) => e.runId !== survey.runId || e.kind !== "report") : c.entries);
         // Run 53: the coordinator's request for "returns celsius + 273.15, and export it" was "returns celsius +
         // 27.315 and exports it as default" (only-this-file), and for "Make sure toCelsius(212) returns 100" it took
         // "Add input validation" from a research report (already-done). The plan made tasks of both, and reviews and
@@ -348,6 +361,7 @@ export class RunLoop {
               .catch(() => undefined),
             fileTree,
             learned,
+            survey: survey && digest(survey.record, digestChars(provider.contextWindow, 0.2), { pointsFirst: true }),
             maxTasks: this.host.delegationLimits().maxTasks,
             skills: await this.skillsFor(c.workspaceRoot),
           },
@@ -379,6 +393,8 @@ export class RunLoop {
           return;
         }
         const run = await this.tasks.createRun(recorded, c.workspaceRoot, undefined, learned, userRequest);
+        // Each sub-agent of the run gets the part of the survey that bears on its files (orchestrator.briefingFor).
+        if (survey) await this.tasks.setSurvey(run.id, survey.record);
         planned = true;
         this.s.runOwner.set(run.id, c.id);
         await this.conversations.update(c.id, (x) => x.runIds.push(run.id));
@@ -404,7 +420,13 @@ export class RunLoop {
       };
 
       if (turn.action === "plan") {
-        await makePlan(turn, false);
+        // A plan the coordinator says needs the whole code: every line is read first, and the plan is made from that.
+        const surveyed = surveyModeFrom(this.host.delegationLimits().survey) === "coordinator" && turn.scope === "whole" ? await this.survey(c, { ...turn, questions: [] }, abort.signal, userRequest ?? text) : undefined;
+        if (surveyed) {
+          researchRuns.push(surveyed);
+          c = await this.conversations.load(c.id);
+        }
+        await makePlan(turn, !!surveyed);
       } else if (turn.action === "run" && pending) {
         startRun = pending.id;
       } else if (turn.action === "research") {
@@ -665,6 +687,103 @@ export class RunLoop {
     return run.id;
   }
 
+  /** The newest survey among these research runs, if one was made. */
+  private async surveyOf(runIds: string[]): Promise<{ runId: string; record: SurveyRecord } | undefined> {
+    for (const id of [...runIds].reverse()) {
+      const record = (await this.tasks.load(id).catch(() => undefined))?.survey;
+      if (record) return { runId: id, record };
+    }
+    return undefined;
+  }
+
+  /**
+   * Reads the whole code once (chat/survey.ts): the extension measures it, deals it out in parts that fit the
+   * model's context window, and gives each part to a reader, a model call with those lines in its prompt and no
+   * tools. Each reader is a task of a research run, so the user sees it, its thinking and its notes like any
+   * sub-agent's. Returns the run, or undefined when the project has no code files to read (ordinary research
+   * then runs instead).
+   */
+  async survey(c: Conversation, turn: CoordinatorResult, signal: AbortSignal, asked?: string): Promise<string | undefined> {
+    const root = await this.host.openFolder(c.workspaceRoot);
+    if (!root) throw new Error(`${c.workspaceRoot} is not open in VS Code, so the sub-agents cannot read it.`);
+    this.s.busy = "Measuring the project's code…";
+    this.s.changed();
+    const { facts, texts } = await measureProject(await WorkspaceSandbox.create(root));
+    if (!facts.files.length) return undefined;
+    const provider = this.host.provider(c.workspaceRoot);
+    const questions = researchQuestions(turn, this.host.delegationLimits().maxResearchers);
+    const brief = readerBrief(questions, asked);
+    const window = provider.contextWindow;
+    const { shares, left } = dealShares(facts.files, texts, Math.floor(shareTokens(window, readerOverhead(brief)) * tokenRate()), surveyReaderLimit(this.host.delegationLimits().surveyReaders));
+    const run = await this.tasks.createRun(turn.request.trim() || questions.join(" "), c.workspaceRoot, "research");
+    this.s.runOwner.set(run.id, c.id);
+    await this.conversations.update(c.id, (x) => x.runIds.push(run.id));
+    const added = await this.tasks.addTasks(
+      run.id,
+      shares.map((s, i) => ({
+        id: `read-${i + 1}`,
+        title: shareTitle(s),
+        instructions: `Read ${s.parts.map(partName).join("; ")} and write notes: what these lines do, and what in them matters for: ${questions.join(" ")}`.slice(0, 1200),
+        fileScope: [],
+      })),
+    );
+    const lines = facts.files.reduce((n, f) => n + f.lines, 0);
+    const leftLines = left.reduce((n, p) => n + p.to - p.from + 1, 0);
+    await this.s.append(c.id, {
+      author: "coordinator",
+      kind: "research",
+      runId: run.id,
+      text: `The project's code is ${lines.toLocaleString("en-US")} lines in ${facts.files.length} file(s). Sending ${added.length} reader(s), each with a part of it that fits the model's context window (${window.toLocaleString("en-US")} tokens), so every line is read once. They only read.${
+        left.length ? ` ${leftLines.toLocaleString("en-US")} lines are left over at the limit of ${added.length} readers (agentic.delegation.surveyReaders) and will not be read; the result says which.` : ""
+      }${facts.incomplete ? ` Not every code file could be measured: ${facts.incomplete}.` : ""}`,
+    });
+    this.s.busy = `${added.length} reader(s) are reading the code…`;
+    this.s.runningRunId = run.id;
+    this.s.changed();
+    const byPath = new Map(facts.files.map((f) => [f.path, f]));
+    const results: { share: Share; notes?: ShareNotes }[] = shares.map((share) => ({ share }));
+    const queue = added.map((task, i) => ({ task, i }));
+    const readerLoop = async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        const { task, i } = next;
+        if (signal.aborted) {
+          await this.tasks.setStatus(run.id, task.id, "cancelled", "Stopped");
+          continue;
+        }
+        await this.tasks.setStatus(run.id, task.id, "running");
+        const share = shares[i]!;
+        try {
+          let thinking: string | undefined;
+          const { notes } = await readShare(this.s.agentProvider(provider, run.id, task.id), share, texts, byPath, brief, {
+            signal,
+            onThinking: (x) => (thinking = x),
+            onAttempt: (n, err) => n > 0 && this.host.log("warn", `Reader "${task.title}" retry ${n}: ${err}`),
+          });
+          results[i]!.notes = notes;
+          const summary = notesText(share, notes);
+          // The lines were in its prompt: counted as read the way a read_file result is.
+          await this.tasks.log({ runId: run.id, taskId: task.id, type: "files_read", message: share.parts.map((p) => p.path).join(", "), data: { reads: share.parts.map((p) => ({ path: p.path, from: p.from, to: p.to, total: p.total })), survey: true } });
+          await this.tasks.log({ runId: run.id, taskId: task.id, type: "tool_call", message: "finish", data: { call: { tool: "finish", summary }, thinking: clip(thinking) } });
+          await this.tasks.updateTask(run.id, task.id, { summary, changedFiles: [] });
+          await this.tasks.setStatus(run.id, task.id, "done");
+        } catch (err) {
+          const stopped = signal.aborted;
+          await this.tasks.setStatus(run.id, task.id, stopped ? "cancelled" : "failed", stopped ? "Stopped" : (err as Error).message);
+          if (!stopped) await this.tasks.log({ runId: run.id, taskId: task.id, type: "task_failed", message: (err as Error).message });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(this.host.researchLimits().maxParallel, added.length)) }, readerLoop));
+    await this.s.settle();
+    signal.throwIfAborted();
+    const record = surveyRecord(window, facts.files, facts.incomplete, results, left);
+    await this.tasks.setSurvey(run.id, record);
+    this.host.log("info", `Survey: ${results.filter((r) => r.notes).length} of ${results.length} reader(s) gave notes, ${record.points.length} point(s) kept. ${surveyCoverage(record)}`);
+    // The notes are the readers' words, so the coordinator model gets this entry as fenced data.
+    await this.s.append(c.id, { author: "coordinator", runId: run.id, quoted: true, text: `Research finished.\n\n${digest(record, digestChars(window, 0.2))}` });
+    return run.id;
+  }
+
   /** Send-backs per batch researcher, for reviewBatch. */
   private batchReviews = new Map<string, number>();
 
@@ -727,6 +846,12 @@ export class RunLoop {
     const reports: ResearchReport[] = [];
     for (const id of runIds) {
       const run = await this.tasks.load(id).catch(() => undefined);
+      // A survey is one report, put together by rule from its readers' notes and sized to the window: a report
+      // per reader would not fit a small one, and the answer would be written from whichever came first.
+      if (run?.survey) {
+        reports.push({ title: "Survey of the project's code", status: "done", text: digest(run.survey, digestChars(this.s.coordinatorProvider(c.workspaceRoot).contextWindow, 0.35)) });
+        continue;
+      }
       for (const t of run?.tasks ?? []) {
         reports.push({ title: t.title, status: t.status.replace("_", " "), text: t.summary ?? (t.error ? `No report: ${t.error}` : "") });
       }

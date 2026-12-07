@@ -8,7 +8,8 @@ import { setExtraSecretPatterns } from "./tools/policy";
 import { removeStaleScratch, setScratchBase, setScratchLimits } from "./changes/scratch";
 import { setCommandIsolation } from "./checks/runner";
 import { API_KEY_SECRET, createProvider, ignoredProjectSettings, readProtectedFiles, readScratchLimits, readCommandIsolation, PERMISSION_KEYS, readCoordinatorHistoryTokens, readAutoCompact, readCompactSubAgents, readModelConfig, readVerificationModel, readOversightLimits, readPermissions, readRetiredOversightSettings, readRunConfig, readSkillSettings, setSecretApiKey } from "./config";
-import { isNumber, legacyApiKeyFrom, OVERSIGHT_LEVELS, userValue } from "./userSettings";
+import { isNumber, isString, legacyApiKeyFrom, OVERSIGHT_LEVELS, userValue } from "./userSettings";
+import { DEFAULT_SURVEY_READERS, surveyModeFrom } from "./chat/survey";
 import { fileTree } from "./context/budget";
 import { parallelWaves } from "./coordinator/plan";
 import { planRequest } from "./coordinator/planner";
@@ -313,6 +314,9 @@ export function activate(context: vscode.ExtensionContext): void {
         maxTasks: userValue(c, "maxTasks", 12, isNumber),
         maxResearchers: userValue(c, "maxResearchers", 8, isNumber),
         maxResearchRounds: userValue(c, "maxResearchRounds", 3, isNumber),
+        // Reading the whole code adds one model call per part, so only the user's own settings turn it on.
+        survey: surveyModeFrom(userValue(c, "survey", "off", isString)),
+        surveyReaders: userValue(c, "surveyReaders", DEFAULT_SURVEY_READERS, isNumber),
         // The oversight level adds model calls on its own, so only user settings count (a project cannot raise it).
         ...readOversightLimits(),
       };

@@ -1,4 +1,5 @@
 import { ChatMessage } from "../providers/types";
+import type { SurveyRecord } from "../chat/survey";
 
 export type TaskStatus =
   | "pending"
@@ -51,6 +52,11 @@ export interface Run {
   workspaceRoot?: string;
   /** What the coordinator had learned when the run was planned. Every sub-agent of the run gets it. */
   briefing?: string;
+  /**
+   * The survey of the project's code this run made (a research run) or was planned from (chat/survey.ts): what
+   * readers noted about every part of the code, and what the extension counted. Model-written notes: untrusted.
+   */
+  survey?: SurveyRecord;
   /** File changes the sub-agents propose. Nothing is written to the project until one is accepted. */
   changes?: PendingChange[];
   /**

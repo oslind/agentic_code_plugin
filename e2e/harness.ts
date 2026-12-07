@@ -23,6 +23,7 @@ import { isTestLikePath } from "../src/changes/testGuard";
 import { WorkspaceSandbox } from "../src/tools/sandbox";
 import { SkillService, TrustedFiles } from "../src/skills/service";
 import { autoCompactFrom, autoRetriesFrom, compactSubAgentsFrom, oversightLimitsFrom, skillSettingsFrom } from "../src/userSettings";
+import { SurveyMode, surveyModeFrom } from "../src/chat/survey";
 import { RecordedCall, RecordingProvider } from "./providers";
 import { allowedEndings, OPENING, Verdict, VERDICT_LABEL, verdictOf } from "./verdict";
 
@@ -143,6 +144,11 @@ export interface HarnessOptions {
   verifier?: ModelProvider;
   /** False runs without acceptance checks (AGENTIC_E2E_ACCEPTANCE=0), to compare a run with and without them. Unset: as the extension's default. */
   acceptance?: boolean;
+  /**
+   * When the whole code is read before the work, as agentic.delegation.survey sets it: "off", "coordinator" or
+   * "always". Unset: AGENTIC_E2E_SURVEY, and without it the extension's default (off).
+   */
+  survey?: SurveyMode;
   log?: (message: string) => void;
   /** Looks at the project once the drafts are accepted, even when the run was stopped or timed out (the benchmark scores it there). */
   inspect?: (run: ScenarioRun) => Promise<void>;
@@ -358,6 +364,8 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
       ...oversightLimitsFrom(NO_USER_SETTINGS),
       ...(scenario.verify !== undefined ? { verify: scenario.verify } : {}),
       ...(opts.acceptance !== undefined ? { acceptance: opts.acceptance } : {}),
+      survey: opts.survey ?? surveyModeFrom(process.env.AGENTIC_E2E_SURVEY),
+      ...(Number(process.env.AGENTIC_E2E_SURVEY_READERS) > 0 ? { surveyReaders: Number(process.env.AGENTIC_E2E_SURVEY_READERS) } : {}),
     }),
     coordinatorHistoryTokens: () => scenario.historyTokens ?? 12000,
     autoCompact: () => autoCompactFrom(NO_USER_SETTINGS),

@@ -198,6 +198,16 @@ export class TaskStore {
     });
   }
 
+  /** Records the survey of the project's code a research run made, or the one a run was planned from. */
+  setSurvey(runId: string, survey: Run["survey"]): Promise<void> {
+    return this.lock.run(async () => {
+      const run = await this.load(runId);
+      run.survey = survey;
+      run.updatedAt = this.now().toISOString();
+      await this.save(run);
+    });
+  }
+
   /** Records results on a task without changing its status. */
   updateTask(runId: string, taskId: string, patch: Partial<Pick<Task, "changedFiles" | "summary" | "unfinished" | "autoRetries" | "outOfSteps">>): Promise<Task> {
     return this.lock.run(async () => {
