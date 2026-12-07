@@ -24,6 +24,9 @@ export function commandLeavesProject(command: string, platform: NodeJS.Platform 
   if (!raw) return "The command is empty.";
   if (raw.length > 500) return "The command is too long.";
   if (/[\r\n]/.test(raw)) return "The command must be one line.";
+  // Second audit of 0.7.0, F8: a bidi override or zero-width character makes an approval card show a command other
+  // than the one that runs, so such a command is refused, not escaped.
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw)) return "The command contains a control or invisible character.";
   // Substitutions and variables can expand to any path, e.g. $HOME, $_, $(pwd)/.. or cmd.exe's %USERPROFILE%.
   // ($1 and the like stay allowed: awk '{print $1}' is common and they are not paths in a one-line command.)
   // Second audit of 0.7.0, F4: cmd.exe also expands %CD:~0,3% and other %...% forms, so on Windows any %...% pair is

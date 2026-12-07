@@ -97,6 +97,13 @@ export const SECRET = [
   "**/.terraformrc",
   "**/.terraform.d/credentials.tfrc.json",
   "**/*.tfvars",
+  "**/*.tfvars.json",
+  // Second audit of 0.7.0, F11: database, Vault, old Docker and Azure Functions credential files
+  "**/.pgpass",
+  "**/.my.cnf",
+  "**/.vault-token",
+  "**/.dockercfg",
+  "**/local.settings.json",
   "**/*.tfstate",
   "**/*.tfstate.*",
 ];
@@ -159,6 +166,11 @@ const SENSITIVE = [
   "**/.eslintrc.js",
   "**/.eslintrc.cjs",
   "**/.eslintrc.mjs",
+  // Their "parser" and "plugins" can name a local file that lint then runs (second audit of 0.7.0, F11)
+  "**/.eslintrc",
+  "**/.eslintrc.json",
+  "**/.eslintrc.yml",
+  "**/.eslintrc.yaml",
   "**/prettier.config.*",
   "**/.prettierrc.js",
   "**/.prettierrc.cjs",
@@ -304,6 +316,11 @@ export function isSecretPath(path: string): boolean {
   return matchesNoCase(p, SECRET) && !matchesAny(p, SECRET_EXCEPTIONS, { nocase: true });
 }
 
+/** Model-written text for an approval: one line, control and invisible characters escaped (second audit of 0.7.0, F8). */
+function oneLine(text: string): string {
+  return safeFileName(text.replace(/\s+/g, " ").trim());
+}
+
 /** Why a path was refused, with the path escaped so a line break in it cannot start a line of its own. */
 function badPath(raw: string, outside = "is outside the workspace"): string {
   return hasControlChars(raw)
@@ -326,14 +343,14 @@ export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecisio
       // A new command always needs the user's go-ahead; workers cannot run commands on their own.
       return !ctx.followUp && ctx.allowedChecks.includes(call.name) && ctx.knownCommands?.get(call.name) === call.command
         ? { verdict: "allow" }
-        : { verdict: "ask", reason: `Run the command \`${call.command}\` as check "${call.name}": ${call.reason}` };
+        : { verdict: "ask", reason: `Run the command \`${call.command}\` as check "${safeFileName(call.name)}". The sub-agent's own reason: ${oneLine(call.reason)}` };
     }
     case "run_command": {
       const outside = commandLeavesProject(call.command);
       if (outside) return { verdict: "deny", reason: `The command \`${call.command}\` is not allowed. ${outside} Commands run in the project folder.` };
       if (ctx.noNewPackages && addsPackage(call.command)) return { verdict: "deny", reason: NO_PACKAGES(call.command) };
       // Every command is shown first; only the user's "Run commands" switch, or the user's own approval, lets it run.
-      return { verdict: "ask", reason: `Run \`${call.command}\`${call.reason ? `: ${call.reason}` : ""}` };
+      return { verdict: "ask", reason: `Run \`${call.command}\`${call.reason ? `. The sub-agent's own reason: ${oneLine(call.reason)}` : ""}` };
     }
     case "run_check":
       if (!ctx.allowedChecks.includes(call.name)) {

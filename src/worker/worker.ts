@@ -9,7 +9,7 @@ import { callStructured } from "../llm/structured";
 import { ChatMessage, ModelProvider } from "../providers/types";
 import { PendingChange, Task } from "../state/types";
 import { failureLines } from "../checks/failures";
-import { checkToolCall } from "../tools/policy";
+import { checkToolCall, isSensitivePath } from "../tools/policy";
 import { ToolCall, workerTurnSchema } from "../tools/protocol";
 import { ProjectFiles } from "../tools/sandbox";
 import { lineDiff } from "../changes/lineDiff";
@@ -594,7 +594,9 @@ export class Worker {
         continue;
       }
       // A file change is shown before it is made; nothing is written until it is approved.
-      const preview = decision.verdict === "ask" ? await previewChange(turn.call, this.opts.sandbox) : undefined;
+      // Second audit of 0.7.0, F9: a draft of a file that decides what commands run (package.json, a Makefile) is
+      // shown whole up to a much larger limit, since the next command uses all of it.
+      const preview = decision.verdict === "ask" ? await previewChange(turn.call, this.opts.sandbox, "path" in turn.call && isSensitivePath(turn.call.path) ? SENSITIVE_PREVIEW_CHARS : undefined) : undefined;
       if (decision.verdict === "ask" && !(await this.opts.approve(decision.reason, turn.call, preview))) {
         this.opts.log("denied", `User declined: ${decision.reason}`, { call: turn.call });
         this.messages.push({ role: "user", content: `The user declined this change: ${neutralize(decision.reason)}. Find another way or finish.` });
@@ -789,12 +791,21 @@ export class Worker {
   }
 }
 
+/** Most characters of a sensitive file's draft an approval shows. */
+export const SENSITIVE_PREVIEW_CHARS = 60_000;
+
+/** A preview cut to `max`, saying so first and last: the approval covers the whole change. */
+function cutPreview(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `[Only the first ${max} of ${text.length} characters are shown below. Allowing covers the whole change, also the part not shown.]\n${text.slice(0, max)}\n[… cut, ${text.length - max} more characters]`;
+}
+
 /** What a file change will do, for the approval card. Small enough to read; long changes are cut. */
 export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max = 6000): Promise<string | undefined> {
   if (call.tool === "insert_lines") {
     const before = await sandbox.readFile(call.path).catch(() => undefined);
     const text = `Insert before line ${call.line}:\n${realBreaks(restoreNeutralized(call.text, before)).text.split("\n").map((l) => `+ ${l}`).join("\n")}`;
-    return text.length > max ? `${text.slice(0, max)}\n[… cut, ${text.length - max} more characters]` : text;
+    return cutPreview(text, max);
   }
   if (call.tool !== "write_file" && call.tool !== "replace_in_file") return undefined;
   const before = await sandbox.readFile(call.path).catch(() => undefined);
@@ -810,7 +821,7 @@ export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max =
   } else {
     text = lineDiff(before, realBreaks(call.content).text);
   }
-  return text.length > max ? `${text.slice(0, max)}\n[… cut, ${text.length - max} more characters]` : text;
+  return cutPreview(text, max);
 }
 
 /** What the model is told after run_command. */

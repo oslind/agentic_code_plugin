@@ -1,5 +1,6 @@
 import { Run } from "../state/types";
 import { ChatEntry } from "./types";
+import { safeFileName } from "../context/untrusted";
 
 /** Thinking can be long; keep enough to follow along. */
 export function clip(text: string | undefined, max = 4000): string | undefined {
@@ -36,6 +37,17 @@ export function isUnstarted(run: Run): boolean {
 }
 
 /** A model-written reason as a sentence of its own: capital first letter, full stop at the end. */
+/**
+ * A sub-agent's reason for a command, as an approval card shows it: one line, in a quote block of its own and
+ * labelled as the sub-agent's words, with control and invisible characters escaped. Second audit of 0.7.0, F8: joined
+ * into the card's paragraph, a reason with line breaks could add lines that read as the extension's own
+ * ("The coordinator already reviewed this command.").
+ */
+export function agentReason(reason: string | undefined): string {
+  const flat = safeFileName((reason ?? "").replace(/\s+/g, " ").trim());
+  return flat ? `\n\n> The sub-agent's own reason (its words, not checked): ${flat}\n\n` : " ";
+}
+
 export function asSentence(text: string): string {
   const t = text.trim();
   if (!t) return t;

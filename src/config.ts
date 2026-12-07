@@ -168,8 +168,12 @@ export interface Permissions extends AutoApprove {
  * project can add patterns but never remove the user's.
  */
 export function readProtectedFiles(): string[] {
-  const i = vscode.workspace.getConfiguration("agentic").inspect<unknown>("protectedFiles");
-  const all = [i?.globalValue, i?.workspaceValue, i?.workspaceFolderValue].flatMap((v) => (Array.isArray(v) ? v : []));
+  // Second audit of 0.7.0, F11: read for every folder of a multi-root workspace, so a folder's own patterns count.
+  const scopes: (vscode.Uri | undefined)[] = [undefined, ...(vscode.workspace.workspaceFolders ?? []).map((f) => f.uri)];
+  const all = scopes.flatMap((scope) => {
+    const i = vscode.workspace.getConfiguration("agentic", scope).inspect<unknown>("protectedFiles");
+    return [i?.globalValue, i?.workspaceValue, i?.workspaceFolderValue].flatMap((v) => (Array.isArray(v) ? v : []));
+  });
   return [...new Set(all.filter((g): g is string => typeof g === "string"))];
 }
 

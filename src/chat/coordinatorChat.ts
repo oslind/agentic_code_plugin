@@ -203,7 +203,9 @@ export function buildCoordinatorMessages(ctx: CoordinatorContext, contextWindow:
 
   const notes: string[] = [];
   if (summary) notes.push(summary);
-  if (ctx.pendingPlan) notes.push(`A plan is proposed and waiting to run:\n${ctx.pendingPlan}`);
+  // Second audit of 0.7.0, F10: the plan was written by a model from a conversation that can hold project text, so
+  // its titles are fenced like every other model-written section.
+  if (ctx.pendingPlan) notes.push(untrustedSection("A plan is proposed and waiting to run:", "the plan you proposed", ctx.pendingPlan));
   // File names come from the project, so they are fenced: a planted name is data, never an instruction.
   const filesSection = (tree: string) => untrustedSection("Project files (names only, from the project):", "workspace file listing", tree);
   const fence = estimateTokens(filesSection(""));

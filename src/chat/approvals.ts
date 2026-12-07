@@ -11,7 +11,8 @@ import { isUnreviewed } from "../coordinator/review";
 import { AgentMonitor } from "../coordinator/monitor";
 import { ChatHost, RunHooks } from "./host";
 import { ChatSession } from "./session";
-import { asSentence } from "./helpers";
+import { agentReason } from "./helpers";
+import { safeFileName } from "../context/untrusted";
 import { Oversight } from "./oversight";
 
 /**
@@ -49,7 +50,7 @@ export class Approvals {
       agentName: task.title,
       rememberable: true,
       rememberLabel: "Allow for the rest of this run",
-      text: `I'd like to run \`${call.command}\`.${call.reason ? ` ${asSentence(call.reason)}` : ""} Nothing runs until you allow it. ${COMMAND_RISK} Turn on "Run commands" to stop being asked.`,
+      text: `I'd like to run \`${call.command}\`.${agentReason(call.reason)}Nothing runs until you allow it. ${COMMAND_RISK} Turn on "Run commands" to stop being asked.`,
     });
     if (decision?.kind !== "allow") {
       this.s.deniedFor(runId).add(call.command);
@@ -109,7 +110,7 @@ export class Approvals {
           rememberLabel: isCommand ? "Allow, and keep it for this folder" : undefined,
           preview,
           text: isCommand
-            ? `I'd like to run \`${call.command}\` as check "${call.name}". ${call.reason} Nothing runs until you allow it. ${COMMAND_RISK_PLAIN}`
+            ? `I'd like to run \`${call.command}\` as check "${safeFileName(call.name)}".${agentReason(call.reason)}Nothing runs until you allow it. ${COMMAND_RISK_PLAIN}`
             : `${reason}. Nothing is written until you allow it.`,
         });
         if (decision?.kind !== "allow") return false;

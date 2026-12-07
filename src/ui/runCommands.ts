@@ -60,7 +60,8 @@ async function approveTool(task: Task, reason: string, call: ToolCall, preview?:
   const target = "path" in call ? `change ${call.path}` : call.tool === "request_check" ? `run \`${call.command}\`` : call.tool;
   const choice = await vscode.window.showWarningMessage(
     `"${task.title}" wants to ${target}`,
-    { modal: true, detail: preview ? `${reason}\n\n${preview.slice(0, 1500)}` : reason },
+    // Second audit of 0.7.0, F9: a cut preview says so; the approval covers the whole change.
+    { modal: true, detail: preview ? `${reason}\n\n${preview.length > 1500 ? `${preview.slice(0, 1500)}\n[… cut, ${preview.length - 1500} more characters. Allowing covers the whole change, also the part not shown.]` : preview}` : reason },
     "Allow once",
   );
   return choice === "Allow once";
