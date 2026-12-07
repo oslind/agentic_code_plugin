@@ -92,7 +92,7 @@ export async function prepareContext(
     const call = { tool: "read_file" as const, path };
     // The same rules as a model's read: secret files and paths outside the project are never read.
     if (checkToolCall(call, { fileScope: task.fileScope, allowedChecks: [] }).verdict !== "allow") continue;
-    let out = await executeTool(call, { sandbox, checks: [] });
+    let out = await executeTool(call, { sandbox, checks: [] }, { fence: false });
     if (!out.ok || !out.read?.length) continue; // A new file the task will create, or one that cannot be read.
     let cost = estimateTokens(out.output) + FENCE;
     if (cost > budget) {
@@ -100,7 +100,7 @@ export async function prepareContext(
       const r = out.read[0]!;
       const lines = Math.floor(((r.to - r.from + 1) * budget) / cost) - 2;
       if (lines < 20) continue;
-      out = await executeTool({ ...call, startLine: 1, endLine: lines }, { sandbox, checks: [] });
+      out = await executeTool({ ...call, startLine: 1, endLine: lines }, { sandbox, checks: [] }, { fence: false });
       if (!out.ok || !out.read?.length) continue;
       cost = estimateTokens(out.output) + FENCE;
       if (cost > budget) continue;

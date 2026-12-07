@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { taskTipParts } from "./taskTip";
 import { TaskStore } from "../state/taskStore";
 import { Run, Task, TaskStatus } from "../state/types";
 
@@ -50,12 +51,10 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<Node> {
     item.iconPath = new vscode.ThemeIcon(ICONS[task.status]);
     item.description = task.status === "pending" && task.dependsOn.length ? `after ${task.dependsOn.join(", ")}` : task.status.replace("_", " ");
     const tip = new vscode.MarkdownString();
-    tip.appendMarkdown(`**${task.title}** \`${task.id}\`\n\n`);
-    tip.appendText(task.instructions);
-    tip.appendMarkdown(`\n\n**Status:** ${task.status} · **Attempts:** ${task.attempts}`);
-    tip.appendMarkdown(`\n\n**Files:** ${task.fileScope.map((f) => `\`${f}\``).join(", ")}`);
-    if (task.changedFiles?.length) tip.appendMarkdown(`\n\n**Changed:** ${task.changedFiles.map((f) => `\`${f}\``).join(", ")}`);
-    if (task.error) tip.appendMarkdown(`\n\n**Error:** ${task.error}`);
+    for (const part of taskTipParts(task)) {
+      if ("md" in part) tip.appendMarkdown(part.md);
+      else tip.appendText(part.text);
+    }
     item.tooltip = tip;
     item.contextValue = `task-${task.status}`;
     return item;

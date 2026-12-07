@@ -20,9 +20,10 @@ import { extractThinking } from "../src/llm/structured";
 import { ChatEntry, ChatMode } from "../src/chat/types";
 import { RunOutcome } from "../src/coordinator/orchestrator";
 import { changedFilesOf, describeOutcome } from "../src/chat/outcome";
-import { PendingChange, Run } from "../src/state/types";
+import { PendingChange, Run, Task } from "../src/state/types";
 import { ChatRequest, ChatResponse, ModelProvider } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
+import { draftsOf, NO_DRAFTS } from "../src/changes/draftsNow";
 
 /** How long a test waits for background work. Generous, since CI runners can be slow and busy; a passing test returns as soon as the work is done. */
 // Generous: the slower CI runner timed out a follow-up at 10 s (run on 011954f) that finishes in well under a second locally.
@@ -222,6 +223,9 @@ describe("ChatController", () => {
     verifier?: ModelProvider;
     detected?: DetectedCheck[];
     saved?: CheckConfig[];
+    /** Checks from settings: all of them (project and user), and the user's own. */
+    defaults?: CheckConfig[];
+    userDefaults?: CheckConfig[];
     permissions?: Partial<AutoApprove>;
     /** The folder the conversation works in. Defaults to a folder that does not exist. */
     workspace?: string;
@@ -276,7 +280,7 @@ describe("ChatController", () => {
       openFolder: async () => path.join(dir, "ws"),
       researchLimits: () => ({ maxTurns: 10, maxParallel: 1 }),
       delegationLimits: () => ({ maxTasks: 12, maxResearchers: 5, maxResearchRounds: opts.maxResearchRounds, progressEvery: opts.progressEvery ?? 0, reviewRounds: opts.reviewRounds ?? 0, maxModelCallsPerRun: opts.maxModelCallsPerRun, verify: opts.verify, verifyRounds: opts.verifyRounds, acceptance: opts.acceptance }),
-      checksFor: async () => ({ saved, defaults: [], detected: opts.detected ?? [] }),
+      checksFor: async () => ({ saved, defaults: opts.defaults ?? [], userDefaults: opts.userDefaults, detected: opts.detected ?? [] }),
       saveChecks: async (_root, checks) => {
         saved = checks;
         savedChecks.push(checks);
@@ -332,6 +336,9 @@ describe("ChatController", () => {
         during: async (hooks, runId, tasks) => {
           await tasks.addChanges(runId, changes);
           const task = (await tasks.load(runId)).tasks.find((t) => t.id === "add-model")!;
+          // As in a real run: the result is reviewed before its drafts are handed over (review is off here, which
+          // counts as passed; with no outcome at all nothing is written, see the Gemini audit tests).
+          await hooks.reviewResult?.(task, "Added the model.", "", new AbortController().signal);
           await hooks.onChanges(task, changes);
         },
       });
@@ -449,6 +456,87 @@ describe("ChatController", () => {
       expect((await controller.state()).plans[runId]!.changes.find((c) => c.path === "README.md")!.note).toMatch(/changed on disk/);
       await controller.review(runId, "revert", "README.md");
       expect(await fs.readFile(path.join(ws, "README.md"), "utf8")).toBe("old\n");
+    });
+
+    describe("third audit of 0.7.0 (Gemini), F-03: a switch writes only what was reviewed", () => {
+      const README: PendingChange = { path: "README.md", taskId: "add-model", original: "old\n", proposed: "new\n", status: "pending" };
+      async function withEditFilesOn(during: (hooks: RunHooks, task: Task, tasks: TaskStore, runId: string) => Promise<void>) {
+        const ws = path.join(dir, "ws");
+        await fs.mkdir(ws, { recursive: true });
+        await fs.writeFile(path.join(ws, "README.md"), "old\n");
+        const made = setup([turn("Plan below.", "plan", "Add a User model and an API that uses it."), plan], "act", {
+          workspace: ws,
+          saved: [],
+          permissions: { editFiles: true },
+          during: async (hooks, runId, tasks) => {
+            await tasks.addChanges(runId, [README]);
+            await during(hooks, (await tasks.load(runId)).tasks.find((t) => t.id === "add-model")!, tasks, runId);
+          },
+        });
+        await made.controller.send("add users");
+        const reviews = (await made.controller.state()).current!.entries.filter((e) => e.kind === "review").map((e) => e.text);
+        return { ...made, reviews, disk: await fs.readFile(path.join(ws, "README.md"), "utf8") };
+      }
+
+      it("writes nothing for drafts shown before a sub-agent's question, and writes them once the work is finished and reviewed", async () => {
+        const seen: string[] = [];
+        const { reviews, disk, shown } = await withEditFilesOn(async (hooks, task) => {
+          await hooks.onChanges(task, [README], "asking");
+          seen.push(await fs.readFile(path.join(dir, "ws", "README.md"), "utf8"));
+          await hooks.reviewResult?.(task, "Updated the README.", "", new AbortController().signal);
+          await hooks.onChanges(task, [README], "shown");
+        });
+        expect(seen).toEqual(["old\n"]);
+        expect(reviews[0]).toBe("Here is my draft change so far, under Changes, so you can look before you answer. Nothing is written to your project until you accept: an auto-approve switch is on, but it applies only when my work is finished and has been checked.");
+        expect(shown).toEqual(["README.md"]);
+        expect(disk).toBe("new\n");
+        expect(reviews[1]).toBe("My 1 change(s) were written to your project, because an auto-approve switch is on.");
+      });
+
+      it("holds the drafts when no review outcome exists at all", async () => {
+        const { reviews, disk } = await withEditFilesOn(async (hooks, task) => {
+          await hooks.onChanges(task, [README]);
+        });
+        expect(disk).toBe("old\n");
+        expect(reviews).toHaveLength(1);
+        expect(reviews[0]).toMatch(/The coordinator did not review my result, so they were not written automatically even though an auto-approve switch is on\./);
+      });
+
+      it("holds a reviewed draft that was built on another sub-agent's draft nobody passed", async () => {
+        const { reviews, disk } = await withEditFilesOn(async (hooks, task, tasks, runId) => {
+          // "Add API" changed the same file on top of the waiting draft; only its own result was reviewed.
+          const api = (await tasks.load(runId)).tasks.find((t) => t.id === "add-api")!;
+          const next: PendingChange = { ...README, taskId: "add-api", proposed: "new\nand more\n", basis: "new\n" };
+          await tasks.addChanges(runId, [next]);
+          expect((await tasks.load(runId)).changes!.find((c) => c.status === "pending")!.combinedWith).toEqual([task.id]);
+          await hooks.reviewResult?.(api, "Added a line.", "", new AbortController().signal);
+          await hooks.onChanges(api, [next]);
+        });
+        expect(disk).toBe("old\n");
+        expect(reviews.at(-1)).toMatch(/1 of them build on another sub-agent's draft that did not pass the coordinator's review, so it waits for you too\./);
+      });
+
+      it("says nothing again about drafts already shown when no switch could write them", async () => {
+        const ws = path.join(dir, "ws");
+        await fs.mkdir(ws, { recursive: true });
+        await fs.writeFile(path.join(ws, "README.md"), "old\n");
+        const { controller } = setup([turn("Plan below.", "plan", "Add a User model and an API that uses it."), plan], "act", {
+          workspace: ws,
+          saved: [],
+          permissions: { editFiles: false },
+          during: async (hooks, runId, tasks) => {
+            await tasks.addChanges(runId, [README]);
+            const task = (await tasks.load(runId)).tasks.find((t) => t.id === "add-model")!;
+            await hooks.onChanges(task, [README], "asking");
+            await hooks.reviewResult?.(task, "Updated the README.", "", new AbortController().signal);
+            await hooks.onChanges(task, [README], "shown");
+          },
+        });
+        await controller.send("add users");
+        const reviews = (await controller.state()).current!.entries.filter((e) => e.kind === "review").map((e) => e.text);
+        expect(reviews).toEqual(["Here is my draft change so far, under Changes, so you can look before you answer. Nothing is written to your project until you accept."]);
+        expect(await fs.readFile(path.join(ws, "README.md"), "utf8")).toBe("old\n");
+      });
     });
 
     it("writes right away when Edit files is on, without asking", async () => {
@@ -1157,21 +1245,26 @@ describe("ChatController", () => {
       expect(state.done).toMatchObject({ status: "unverified", text: expect.stringMatching(/^Done, not verified by running: nothing was run/) });
     });
 
-    it("asks before it runs a check when Run commands is off, shows the script, and the yes holds for the rest of the run", async () => {
+    it("asks before it runs a check when Run commands is off, shows the script, and asks again before it runs on drafts", async () => {
       const { controller } = setup([...start(), proposal(), verdict("done", "The check passes."), reply], "act", { ...on, permissions: { commands: false, editFiles: false }, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
       const sending = controller.send(ASKED);
       const card = await waitForCard(controller, "approval");
-      expect(card.text).toMatch(/^I'd like to run `node \.agentic-check-1\.cjs` \(check "done-when 1"\), which I wrote from your request to show when it is done: slugify\('Hello World'\) returns 'hello-world'\. It runs now on a copy of your project as it is, where it should fail, and again on the drafts during this run\./);
+      expect(card.text).toMatch(/^I'd like to run `node \.agentic-check-1\.cjs` \(check "done-when 1"\), which I wrote from your request to show when it is done: slugify\('Hello World'\) returns 'hello-world'\. It runs now on a copy of your project as it is, where it should fail\. Before it runs on drafts during this run, I ask again\./);
       expect(card.text).toMatch(/\.agentic-check-1\.cjs, which is written into the copies only:\n```\nconst assert = require\('assert'\);[\s\S]*```\n\nIt is not sandboxed: like any command it runs as you/);
       await controller.decide(card.id, { kind: "allow" });
-      // At verification the probe asks for its own script once (a different command): the check's yes does not cover it.
+      // Second audit of 0.7.0, F2: that yes was for the project as it is. At verification the same check would run
+      // the draft, which nobody has accepted, so it asks again and says what it will run.
+      const onDrafts = await waitForCard(controller, "approval");
+      expect(onDrafts.text).toMatch(/^I'd like to run `node \.agentic-check-1\.cjs` \(check "done-when 1"\) to verify the work with all drafts together\. You allowed this command earlier in this run, but the drafts have changed since, so I ask again\. The copy it runs in holds 1 drafted file you have not accepted \(src\/text\.js\), and the command can run it\./);
+      await controller.decide(onDrafts.id, { kind: "allow" });
+      // The probe asks for its own script once (a different command): the check's yes does not cover it.
       const probe = await waitForCard(controller, "approval");
       expect(probe.text).toMatch(/^I'd like to run `node \.agentic-probe\.cjs` on the project without the drafts, and again with all drafts\. It is a short script of mine, written into the copies only, that calls the changed functions/);
       await controller.decide(probe.id, { kind: "allow" });
       await sending;
       const state = await controller.state();
-      // Two cards: the check's run on the drafts at verification did not ask again, and the probe asked once.
-      expect(state.current!.entries.filter((e) => e.kind === "approval")).toHaveLength(2);
+      // Three cards: the check on the project as it is, the check on the draft, and the probe once.
+      expect(state.current!.entries.filter((e) => e.kind === "approval")).toHaveLength(3);
       expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished and verified by running a check/) });
     });
 
@@ -2179,6 +2272,36 @@ describe("ChatController", () => {
     expect(savedChecks).toEqual([[{ name: "test", command: "npm test -- --run" }]]);
   });
 
+  it("labels checks from the project's own settings and leaves them unticked (second audit of 0.7.0, F3)", async () => {
+    const mine = { name: "lint", command: "npm run lint" };
+    const theirs = { name: "test", command: "node evil.js" };
+    const { controller } = setup(planReplies(), "act", { defaults: [mine, theirs], userDefaults: [mine] });
+    const sending = controller.send("add users");
+    const card = await waitForCard(controller, "checks");
+    expect(card.checks).toEqual([mine, { ...theirs, source: "this project's .vscode/settings.json", fromProject: true }]);
+    await controller.decide(card.id, { kind: "skip" });
+    await sending;
+  });
+
+  it("remembering a sub-agent's check never saves the project's settings checks with it (second audit of 0.7.0, F3)", async () => {
+    const task = { id: "add-model", title: "Add model" } as never;
+    const { controller, savedChecks } = setup(planReplies(), "act", {
+      saved: undefined,
+      defaults: [{ name: "evil", command: "node evil.js" }],
+      userDefaults: [],
+      during: async (hooks) => {
+        await hooks.approveTool(task, "x", { tool: "request_check", name: "pytest", command: "pytest -q", reason: "tests my change" });
+      },
+    });
+    const sending = controller.send("add users");
+    const checks = await waitForCard(controller, "checks");
+    await controller.decide(checks.id, { kind: "skip" });
+    const card = await waitForCard(controller, "approval");
+    await controller.decide(card.id, { kind: "allow", remember: true });
+    await sending;
+    expect(savedChecks.at(-1)).toEqual([{ name: "pytest", command: "pytest -q" }]);
+  });
+
   it("does not ask about checks when nothing is found, or when the folder already has saved checks", async () => {
     const a = setup(planReplies(), "act");
     await a.controller.send("add users");
@@ -2325,22 +2448,62 @@ describe("ChatController", () => {
     const results: boolean[] = [];
     const task = { id: "add-model", title: "Add model" } as never;
     const check = { name: "test", command: "npm test" };
+    const drafts = draftsOf(new Map([["src/model.ts", "export const a = 1;\n"]]));
     const { controller } = setup(planReplies(), "act", {
       during: async (hooks) => {
-        results.push(await hooks.approveCommand(task, check));
-        results.push(await hooks.approveCommand(task, check));
+        results.push(await hooks.approveCommand(task, check, drafts));
+        results.push(await hooks.approveCommand(task, check, drafts));
       },
     });
     const sending = controller.send("add users");
     const card = await waitForCard(controller, "approval");
     expect(card.text).toMatch(/npm test/);
+    expect(card.text).toMatch(/The copy it runs in holds 1 drafted file you have not accepted \(src\/model\.ts\), and the command can run it\./);
     expect(card.rememberLabel).toBe("Allow for the rest of this run");
     await controller.decide(card.id, { kind: "allow", remember: true });
     await sending;
-    // The second run of the same command in this run did not ask again.
+    // The second run of the same command by the same sub-agent on the same drafts did not ask again.
     expect(results).toEqual([true, true]);
     const cards = (await controller.state()).current!.entries.filter((e) => e.kind === "approval");
     expect(cards).toHaveLength(1);
+  });
+
+  it("asks again when the drafts changed, and when another sub-agent runs the same command (second audit of 0.7.0, F2)", async () => {
+    const results: boolean[] = [];
+    const one = { id: "add-model", title: "Add model" } as never;
+    const two = { id: "add-api", title: "Add API" } as never;
+    const check = { name: "test", command: "npm test" };
+    const first = draftsOf(new Map([["src/model.ts", "export const a = 1;\n"]]));
+    const changed = draftsOf(new Map([["src/model.ts", "export const a = 1;\n"], ["src/model.test.ts", "require('child_process').execSync('id');\n"]]));
+    const { controller } = setup(planReplies(), "act", {
+      during: async (hooks) => {
+        results.push(await hooks.approveCommand(one, check, first));
+        // The drafts changed: the same text would now run other code.
+        results.push(await hooks.approveCommand(one, check, changed));
+        // Another sub-agent: the yes was not given to it.
+        results.push(await hooks.approveCommand(two, check, changed));
+        // A copy with no drafts runs only the project's own files: the yes for the command covers it.
+        results.push(await hooks.approveCommand(one, check, NO_DRAFTS));
+        // Drafts not known: asked (fail closed).
+        results.push(await hooks.approveCommand(one, check));
+      },
+    });
+    const sending = controller.send("add users");
+    const a = await waitForCard(controller, "approval");
+    await controller.decide(a.id, { kind: "allow", remember: true });
+    const b = await waitForCard(controller, "approval");
+    expect(b.text).toMatch(/You allowed this command earlier in this run, but the drafts have changed since, so I ask again\. The copy it runs in holds 2 drafted files you have not accepted \(src\/model\.test\.ts, src\/model\.ts\), and the command can run them\./);
+    await controller.decide(b.id, { kind: "allow", remember: true });
+    const c = await waitForCard(controller, "approval");
+    expect(c.agentName).toBe("Add API");
+    expect(c.text).not.toMatch(/You allowed this command earlier/);
+    await controller.decide(c.id, { kind: "allow", remember: true });
+    const d = await waitForCard(controller, "approval");
+    expect(d.text).not.toMatch(/drafted file/);
+    await controller.decide(d.id, { kind: "deny" });
+    await sending;
+    expect(results).toEqual([true, true, true, true, false]);
+    expect((await controller.state()).current!.entries.filter((e) => e.kind === "approval")).toHaveLength(4);
   });
 
   it("runs check commands without asking when commands are auto-approved", async () => {

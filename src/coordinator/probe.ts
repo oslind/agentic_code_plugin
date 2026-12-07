@@ -22,7 +22,7 @@ import { renamePair } from "./review";
  * check. It never writes a file and is never shown to a model as code.
  */
 
-/** One call to make in both copies. `args` is JavaScript source made only of literals, checked by literalArgs. */
+/** One call to make in both copies. `args` is JavaScript source made only of literals, checked by literalArgs (parseLiteralArgs). */
 export interface ProbeCall {
   id: string;
   /** The module, as a path in the project. */
@@ -85,8 +85,122 @@ export function exportedNames(text: string): string[] {
   return [...out];
 }
 
-/** Only literals: numbers, quoted strings, arrays and objects of them, true/false/null/undefined, with commas and a unary minus. */
-const LITERALS_ONLY = /^(?:\s|,|-|\d|\.|\[|\]|\{|\}|:|true|false|null|undefined|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|[A-Za-z_$][\w$]*\s*(?=:))*$/;
+/** A parsed literal, in a form JSON carries whole: ["p", value], ["u"] for undefined, ["a", items], ["o", [key, value] pairs]. */
+export type Literal = ["p", string | number | boolean | null] | ["u"] | ["a", Literal[]] | ["o", [string, Literal][]];
+
+const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", "0": "\0", "'": "'", '"': '"', "\\": "\\", "/": "/" };
+
+/**
+ * An argument list made only of literals, parsed: numbers (with a unary minus), quoted strings, true, false, null,
+ * undefined, and arrays and plain objects of them. Undefined for anything else. Third audit of 0.7.0 (Gemini),
+ * F-06: this used to be one pattern, which could take minutes on a crafted line of a project file (its alternatives
+ * overlapped), and what it let through was run with eval in the probe, where `[]["flat"]["constructor"]` is made of
+ * "literals" only and is the Function constructor. This reads each character once, and what it returns is data: the
+ * probe never evaluates source text.
+ */
+export function parseLiteralArgs(text: string): Literal[] | undefined {
+  let i = 0;
+  const space = () => {
+    while (i < text.length && /\s/.test(text[i]!)) i++;
+  };
+  const string = (): string | undefined => {
+    const quote = text[i++]!;
+    let out = "";
+    while (i < text.length) {
+      const ch = text[i++]!;
+      if (ch === quote) return out;
+      if (ch === "\n") return undefined;
+      if (ch !== "\\") {
+        out += ch;
+        continue;
+      }
+      const e = text[i++];
+      if (e === undefined) return undefined;
+      if (e === "u" || e === "x") {
+        const hex = text.slice(i, i + (e === "u" ? 4 : 2));
+        if (!new RegExp(`^[0-9a-fA-F]{${e === "u" ? 4 : 2}}$`).test(hex)) return undefined;
+        out += String.fromCharCode(parseInt(hex, 16));
+        i += hex.length;
+      } else if (e in ESCAPES) out += ESCAPES[e];
+      else return undefined;
+    }
+    return undefined;
+  };
+  /** Items with commas between (one may trail), up to `close`, or to the end of the text when `close` is "". */
+  const list = (close: string, item: () => boolean): boolean => {
+    const atEnd = () => (close === "" ? i >= text.length : text[i] === close);
+    space();
+    while (i < text.length && !atEnd()) {
+      if (!item()) return false;
+      space();
+      if (text[i] === ",") {
+        i++;
+        space();
+      } else if (!atEnd()) return false;
+    }
+    if (!atEnd()) return false;
+    if (close !== "") i++;
+    return true;
+  };
+  const value = (depth: number): Literal | undefined => {
+    space();
+    const ch = text[i];
+    if (ch === undefined || depth > 8) return undefined;
+    if (ch === "'" || ch === '"') {
+      const s = string();
+      return s === undefined ? undefined : ["p", s];
+    }
+    if (ch === "[") {
+      i++;
+      const items: Literal[] = [];
+      return list("]", () => {
+        const v = value(depth + 1);
+        return v !== undefined && items.push(v) > 0;
+      })
+        ? ["a", items]
+        : undefined;
+    }
+    if (ch === "{") {
+      i++;
+      const pairs: [string, Literal][] = [];
+      return list("}", () => {
+        space();
+        let key: string | undefined;
+        if (text[i] === "'" || text[i] === '"') key = string();
+        else {
+          key = /^[A-Za-z_$][\w$]*/.exec(text.slice(i, i + 80))?.[0];
+          if (key) i += key.length;
+        }
+        // A key named __proto__ would set what the object inherits from, not a value.
+        if (key === undefined || key === "__proto__") return false;
+        space();
+        if (text[i++] !== ":") return false;
+        const v = value(depth + 1);
+        return v !== undefined && pairs.push([key, v]) > 0;
+      })
+        ? ["o", pairs]
+        : undefined;
+    }
+    const word = /^(?:true|false|null|undefined)(?![\w$])/.exec(text.slice(i, i + 10))?.[0];
+    if (word) {
+      i += word.length;
+      return word === "undefined" ? ["u"] : ["p", word === "null" ? null : word === "true"];
+    }
+    const num = /^-?\s*(?:\d+(?:\.\d*)?|\.\d+)(?![\w$.])/.exec(text.slice(i, i + 40))?.[0];
+    if (num) {
+      i += num.length;
+      return ["p", Number(num.replace(/\s+/g, ""))];
+    }
+    return undefined;
+  };
+  const out: Literal[] = [];
+  return list("", () => {
+    const v = value(0);
+    return v !== undefined && out.push(v) > 0;
+  })
+    ? out
+    : undefined;
+}
 
 /** The text between a function's opening parenthesis and the one that closes it, or undefined when it does not close on the line's text. */
 function argumentText(text: string, open: number): string | undefined {
@@ -121,7 +235,7 @@ export function literalArgs(texts: string[], name: string, max = 6): string[] {
   for (const text of texts) {
     for (const m of text.matchAll(re)) {
       const args = argumentText(text, m.index! + m[0].length - 1);
-      if (args === undefined || !LITERALS_ONLY.test(args)) continue;
+      if (args === undefined || parseLiteralArgs(args) === undefined) continue;
       const norm = args.replace(/\s+/g, " ").trim();
       if (!out.includes(norm)) out.push(norm);
       if (out.length >= max) return out;
@@ -298,13 +412,18 @@ const MARK = "@@probe ";
  * alike (a CommonJS module's exports come as named exports and as `default`).
  */
 export function probeScript(calls: ProbeCall[]): string {
-  const safe = calls.filter((c) => /^[\w./-]+$/.test(c.file) && !c.file.includes("..") && (c.name === "*" || /^[A-Za-z_$][\w$]*$/.test(c.name)) && LITERALS_ONLY.test(c.args));
+  // Each call carries its arguments as parsed data (`a`), never as source text to evaluate (Gemini audit, F-06).
+  const safe = calls.flatMap((c) => {
+    const a = /^[\w./-]+$/.test(c.file) && !c.file.includes("..") && (c.name === "*" || /^[A-Za-z_$][\w$]*$/.test(c.name)) ? parseLiteralArgs(c.args) : undefined;
+    return a ? [{ id: c.id, file: c.file, name: c.name, a }] : [];
+  });
   return [
     "'use strict';",
     "const path = require('path');",
     "const { pathToFileURL } = require('url');",
     `const calls = ${JSON.stringify(safe)};`,
     "const show = (v) => { try { if (v === undefined) return 'undefined'; if (typeof v === 'function') return '[function]'; if (typeof v === 'number' && !Number.isFinite(v)) return String(v); if (typeof v === 'bigint') return v.toString() + 'n'; const s = JSON.stringify(v, (k, x) => (typeof x === 'number' && !Number.isFinite(x)) ? String(x) : typeof x === 'bigint' ? x.toString() + 'n' : x); return s === undefined ? String(v) : s.length > 400 ? s.slice(0, 400) + '…' : s; } catch (e) { return String(v); } };",
+    "const lit = (e) => e[0] === 'p' ? e[1] : e[0] === 'u' ? undefined : e[0] === 'a' ? e[1].map(lit) : Object.fromEntries(e[1].map((kv) => [kv[0], lit(kv[1])]));",
     "const mods = new Map();",
     "(async () => {",
     "  for (const c of calls) {",
@@ -314,7 +433,7 @@ export function probeScript(calls: ProbeCall[]): string {
     "      const m = mods.get(c.file);",
     "      const fn = c.name === '*' ? (typeof m.default === 'function' ? m.default : m) : (m[c.name] !== undefined ? m[c.name] : (m.default && m.default[c.name]));",
     "      if (typeof fn !== 'function') out = { id: c.id, error: 'not a function: ' + c.name };",
-    "      else { const args = (0, eval)('[' + c.args + ']'); let v = fn(...args); if (v && typeof v.then === 'function') v = await Promise.race([v, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 5000))]); out = { id: c.id, value: show(v) }; }",
+    "      else { const args = c.a.map(lit); let v = fn(...args); if (v && typeof v.then === 'function') v = await Promise.race([v, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 5000))]); out = { id: c.id, value: show(v) }; }",
     "    } catch (e) { out = { id: c.id, error: String((e && e.message) || e).split('\\n')[0].slice(0, 200) }; }",
     `    process.stdout.write(${JSON.stringify(MARK)} + JSON.stringify(out) + '\\n');`,
     "  }",

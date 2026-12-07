@@ -1,7 +1,7 @@
 import picomatch from "picomatch";
 import { PendingChange } from "../state/types";
 import { normalizeWorkspacePath } from "../tools/paths";
-import { FileHead, ProjectFiles, SandboxError, WorkspaceSandbox } from "../tools/sandbox";
+import { FileHead, ProjectFiles, readIfThere, SandboxError, WorkspaceSandbox } from "../tools/sandbox";
 
 /** One draft of a sub-agent, as saved in its checkpoint. */
 export interface DraftSnapshot {
@@ -61,7 +61,8 @@ export class OverlayFiles implements ProjectFiles {
     const p = this.norm(relPath);
     // Confinement is checked against the real folder even though nothing is written yet.
     await this.disk.resolveForWrite(p);
-    if (!this.originals.has(p)) this.originals.set(p, await this.disk.readFile(p).catch(() => null));
+    // Null only for a file that is not there. One that cannot be read whole is not a new file (Gemini audit, F-11).
+    if (!this.originals.has(p)) this.originals.set(p, await readIfThere(this.disk, p));
     if (!this.bases.has(p)) this.bases.set(p, this.base.get(p) ?? this.originals.get(p) ?? null);
     this.writes.set(p, content);
   }

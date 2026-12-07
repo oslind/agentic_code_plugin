@@ -1,5 +1,5 @@
 import type { OversightLevel } from "../userSettings";
-import { RunOutcome } from "../coordinator/orchestrator";
+import { ChangesWhen, RunOutcome } from "../coordinator/orchestrator";
 import { ModelProvider } from "../providers/types";
 import { PendingChange, Task } from "../state/types";
 import { CheckConfig } from "../checks/runner";
@@ -12,6 +12,7 @@ import { ReviewSkip, ReviewVerdict } from "../coordinator/review";
 import { ChatMode } from "./types";
 import { SkillCatalog } from "../skills/catalog";
 import { SkillsView } from "../skills/service";
+import { DraftsNow } from "../changes/draftsNow";
 
 /** What the chat needs from VS Code. Kept small so the controller can be tested without it. */
 export interface ChatHost {
@@ -32,8 +33,10 @@ export interface ChatHost {
   /**
    * Checks for a folder: the ones the user approved for it before (if any),
    * the defaults from settings, and suggestions from the project's files.
+   * `userDefaults` are the defaults from the user's own settings; the rest of `defaults` came from the project's
+   * .vscode/settings.json (second audit of 0.7.0, F3). Unset: all defaults count as the project's.
    */
-  checksFor(workspaceRoot: string): Promise<{ saved?: CheckConfig[]; defaults: CheckConfig[]; detected: DetectedCheck[] }>;
+  checksFor(workspaceRoot: string): Promise<{ saved?: CheckConfig[]; defaults: CheckConfig[]; userDefaults?: CheckConfig[]; detected: DetectedCheck[] }>;
   saveChecks(workspaceRoot: string, checks: CheckConfig[]): Promise<void>;
   /** The auto-approve switches. */
   permissions(): AutoApprove;
@@ -108,9 +111,10 @@ export interface ChatHost {
 export interface RunHooks {
   /** The checks approved for this run. They replace the settings for it. */
   checks: CheckConfig[];
-  approveTool: (task: Task, reason: string, call: ToolCall, preview?: string) => Promise<boolean>;
+  /** `drafts`: the drafted files in the copy a command would run in, so the card can say so and a remembered approval is tied to them. */
+  approveTool: (task: Task, reason: string, call: ToolCall, preview?: string, drafts?: DraftsNow) => Promise<boolean>;
   /** Asked before every check command runs, unless commands are auto-approved. */
-  approveCommand: (task: Task, check: CheckConfig) => Promise<boolean>;
+  approveCommand: (task: Task, check: CheckConfig, drafts?: DraftsNow) => Promise<boolean>;
   askUser: (task: Task, question: string) => Promise<string>;
   /** A sub-agent's question to the coordinator. The coordinator answers, or asks the user. */
   askCoordinator: (task: Task, question: string, signal: AbortSignal) => Promise<CoordinatorReply>;
@@ -120,7 +124,7 @@ export interface RunHooks {
   /** Called once the run has started, with what the coordinator may do to its sub-agents while it supervises them. */
   attach?: (control: RunControl) => void;
   /** A task finished with file changes. They are pending until accepted here or by an auto-approve switch. */
-  onChanges: (task: Task, changes: PendingChange[]) => Promise<void>;
+  onChanges: (task: Task, changes: PendingChange[], when?: ChangesWhen) => Promise<void>;
   /** The model a sub-agent uses, wrapped so the chat can show its calls live. */
   wrapProvider?: (task: Task, provider: ModelProvider) => ModelProvider;
   /** Skills the sub-agents may use. */

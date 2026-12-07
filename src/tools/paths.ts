@@ -3,10 +3,26 @@ import { promises as fs } from "fs";
 import picomatch from "picomatch";
 
 /**
+ * Line breaks, tabs and other control characters, Unicode format characters
+ * (bidi overrides, zero-width) and line/paragraph separators. External audit
+ * of 0.7.0, finding 1: picomatch (through 4.0.7, the latest release, CVE-2026-138148)
+ * lets "**" skip a path segment that holds a line break, so "src/a\n/.env"
+ * did not match "**\/.env". Such names are refused before any glob sees them.
+ */
+const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+
+/** Whether a path holds a character that glob matching cannot be trusted with (see CONTROL). */
+export function hasControlChars(p: string): boolean {
+  return CONTROL.test(p);
+}
+
+/**
  * Normalizes a model-supplied path to a POSIX path relative to the workspace.
- * Returns undefined for anything that could escape it.
+ * Returns undefined for anything that could escape it, and for any path with
+ * a control character (hasControlChars), so no policy check ever matches one.
  */
 export function normalizeWorkspacePath(p: string): string | undefined {
+  if (hasControlChars(p)) return undefined;
   const trimmed = p.trim().replace(/\\/g, "/");
   if (trimmed === "" || path.posix.isAbsolute(trimmed) || /^[a-zA-Z]:/.test(trimmed)) {
     return undefined;

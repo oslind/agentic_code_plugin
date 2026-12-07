@@ -41,7 +41,7 @@ async function setup(draft: string) {
     host: { openFolder: async () => root, scratchLinkDirs: () => [], permissions: () => ({ editFiles: false, sensitiveFiles: false, commands: false }), terminal: () => undefined, log: (_l: string, m: string) => void logs.push(m) },
     tasks,
     conversations: {},
-    allowedFor: () => new Set(["node test.js", "node index.js"]),
+    allowedFor: () => ({ allows: () => true, stale: () => false, remember: () => undefined, allowsBySwitch: () => false, rememberSwitch: () => undefined }),
     append: async (_c: string, e: { tag?: string; text: string }) => void appended.push(e),
   } as unknown as ChatSession;
   return { verifier: new Verifier(session), root, runId: run.id, appended, tasks };

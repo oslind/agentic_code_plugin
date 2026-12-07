@@ -3,7 +3,7 @@ import { ConflictChoice, PendingChange } from "../state/types";
 import { DISK_LABEL, draftLabel } from "./combine";
 import { merge3 } from "./merge";
 import { isProtectedPath } from "../tools/policy";
-import { WorkspaceSandbox } from "../tools/sandbox";
+import { readIfThere, WorkspaceSandbox } from "../tools/sandbox";
 
 export type AcceptResult =
   /** `combined`: the file had changed on disk, and the draft was combined with the newer version. */
@@ -11,8 +11,9 @@ export type AcceptResult =
   /**
    * changed_on_disk: the file was removed on disk since the sub-agent read it; accept again with `overwrite` to write it anyway.
    * conflict: the draft and another version changed the same lines; the user resolves it first (see resolveConflict).
+   * unreadable: the file on disk is there but cannot be read (too large to read whole, say), so it cannot be compared and is left alone.
    */
-  | { ok: false; reason: "changed_on_disk" | "conflict" | "not_pending" | "protected"; message: string };
+  | { ok: false; reason: "changed_on_disk" | "conflict" | "not_pending" | "protected" | "unreadable"; message: string };
 
 /**
  * Writes one pending change to the project. This is the only place a
@@ -32,7 +33,13 @@ export async function acceptChange(
   if (isProtectedPath(change.path)) return { ok: false, reason: "protected", message: `${filePath} is protected and is never written.` };
   if (change.conflict) return { ok: false, reason: "conflict", message: conflictMessage(change) };
   const sandbox = await WorkspaceSandbox.create(workspaceRoot);
-  const onDisk = await sandbox.readFile(change.path).catch(() => null);
+  let onDisk: string | null;
+  try {
+    onDisk = await readIfThere(sandbox, change.path);
+  } catch (err) {
+    // Not "no file": writing now would replace a file nobody could compare the draft with (Gemini audit, F-11).
+    return { ok: false, reason: "unreadable", message: `${filePath} is on disk but cannot be read, so the draft is not written over it: ${(err as Error).message}` };
+  }
   let text = change.proposed;
   let combined = false;
   if (!opts.overwrite && onDisk !== change.original && onDisk !== change.proposed) {
@@ -113,7 +120,7 @@ export async function resolveConflict(store: TaskStore, runId: string, filePath:
 export type RevertResult =
   | { ok: true; change: PendingChange; deleted: boolean }
   /** The file on disk is no longer the accepted draft. Revert again with `overwrite` to put the old version back anyway. */
-  | { ok: false; reason: "changed_on_disk" | "not_accepted" | "protected"; message: string };
+  | { ok: false; reason: "changed_on_disk" | "not_accepted" | "protected" | "unreadable"; message: string };
 
 /**
  * Undoes an accept: puts the file back as it was before the sub-agent's
@@ -134,7 +141,12 @@ export async function revertChange(
   if (!change) return { ok: false, reason: "not_accepted", message: `${filePath} has no accepted change to revert.` };
   if (isProtectedPath(change.path)) return { ok: false, reason: "protected", message: `${filePath} is protected and is never written.` };
   const sandbox = await WorkspaceSandbox.create(workspaceRoot);
-  const onDisk = await sandbox.readFile(change.path).catch(() => null);
+  let onDisk: string | null;
+  try {
+    onDisk = await readIfThere(sandbox, change.path);
+  } catch (err) {
+    return { ok: false, reason: "unreadable", message: `${filePath} is on disk but cannot be read, so it is not reverted: ${(err as Error).message}` };
+  }
   if (!opts.overwrite && onDisk !== change.proposed && onDisk !== change.original) {
     return {
       ok: false,

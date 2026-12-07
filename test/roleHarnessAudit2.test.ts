@@ -65,7 +65,10 @@ async function worker(model: ModelProvider, t: Task, files: Record<string, strin
   return { w: new Worker({ provider: model, sandbox: overlay, task: t, checks: [], maxTurns: 8, approve: async () => true, log: () => {}, ...extra }), overlay, root };
 }
 
-const RAW_TOKEN = /<\|im_start\|>|<\|im_end\|>|<\/untrusted_data>/;
+const RAW_TOKEN = /<\|im_start\|>|<\|im_end\|>/;
+/** Every closing fence is one the extension opened: planted ones are neutralized (‹/untrusted_data>). */
+const ownFencesOnly = (s: string) => (s.match(/<\/untrusted_data>/g) ?? []).length === (s.match(/<untrusted_data source="/g) ?? []).length;
+
 
 describe("F1: reading and writing never change ordinary code", () => {
   const CPU = "function step(inst) {\n  const op = table[inst];\n  return decode(inst) + op;\n}\n";
@@ -135,22 +138,29 @@ describe("F4: project text reaches the model neutralized on every path", () => {
   it("a file name cannot carry chat-template tokens into list_files, search or a read header", async () => {
     const sandbox = await WorkspaceSandbox.create(await project({ [EVIL_NAME]: "x\n", "src/b.js": "x\n" }));
     const ctx = { sandbox, checks: [] };
-    expect((await executeTool({ tool: "list_files", glob: "**" }, ctx)).output).not.toMatch(RAW_TOKEN);
-    expect((await executeTool({ tool: "search", query: "x" }, ctx)).output).not.toMatch(RAW_TOKEN);
-    expect((await executeTool({ tool: "read_file", path: EVIL_NAME }, ctx)).output).not.toMatch(RAW_TOKEN);
+    for (const call of [{ tool: "list_files" as const, glob: "**" }, { tool: "search" as const, query: "x" }, { tool: "read_file" as const, path: EVIL_NAME }]) {
+      const out = (await executeTool(call, ctx)).output;
+      expect(out, call.tool).not.toMatch(RAW_TOKEN);
+      expect(ownFencesOnly(out), call.tool).toBe(true);
+    }
   });
 
   it("a replace_in_file miss does not quote the file raw", async () => {
     const overlay = new OverlayFiles(await WorkspaceSandbox.create(await project({ "src/x.js": PLANTED })));
     const out = await executeTool({ tool: "replace_in_file", path: "src/x.js", search: "const a = 1;\nconst zzz = 3;\nfoo\n", replace: "x" }, { sandbox: overlay, checks: [] });
     expect(out.output).not.toMatch(RAW_TOKEN);
+    expect(ownFencesOnly(out.output)).toBe(true);
   });
 
   it("command output is neutralized like a read", async () => {
     const model = scripted([{ tool: "run_command", command: "cat src/x.js" }, { tool: "finish", summary: "Looked." }]);
     const { w } = await worker(model, task([], "What is in src/x.js?"), { "src/x.js": PLANTED }, { readOnly: true });
     await w.run();
-    expect(model.requests[1]!.messages.at(-1)!.content).not.toMatch(RAW_TOKEN);
+    const sent = model.requests[1]!.messages.at(-1)!.content;
+    expect(sent).not.toMatch(RAW_TOKEN);
+    // Command output is fenced as data, labelled by its source (external audit of 0.7.0, finding 2).
+    expect(sent).toContain('<untrusted_data source="command output">');
+    expect(ownFencesOnly(sent)).toBe(true);
   });
 
   it("covers the turn tokens of other common model families", () => {

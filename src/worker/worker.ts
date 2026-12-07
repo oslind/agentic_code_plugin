@@ -2,14 +2,14 @@ import { UserRules } from "../context/userRules";
 import { CommandSink } from "../checks/commandTerminal";
 import { ApproveCommand, CheckConfig, CheckResult, runCheck } from "../checks/runner";
 import { toPlainText } from "../checks/terminalText";
-import { neutralize, restoreNeutralized } from "../context/untrusted";
+import { DATA_REMINDER, neutralize, restoreNeutralized, toolDataBlock } from "../context/untrusted";
 import { answerForSubAgent, coordinatorNote, MAX_COORDINATOR_QUESTIONS } from "../coordinator/consult";
 import { MAX_REVIEW_ROUNDS, reviewFeedback, ReviewSkip, ReviewVerdict } from "../coordinator/review";
 import { callStructured } from "../llm/structured";
 import { ChatMessage, ModelProvider } from "../providers/types";
 import { PendingChange, Task } from "../state/types";
 import { failureLines } from "../checks/failures";
-import { checkToolCall } from "../tools/policy";
+import { checkToolCall, isSensitivePath } from "../tools/policy";
 import { ToolCall, workerTurnSchema } from "../tools/protocol";
 import { ProjectFiles } from "../tools/sandbox";
 import { lineDiff } from "../changes/lineDiff";
@@ -594,7 +594,9 @@ export class Worker {
         continue;
       }
       // A file change is shown before it is made; nothing is written until it is approved.
-      const preview = decision.verdict === "ask" ? await previewChange(turn.call, this.opts.sandbox) : undefined;
+      // Second audit of 0.7.0, F9: a draft of a file that decides what commands run (package.json, a Makefile) is
+      // shown whole up to a much larger limit, since the next command uses all of it.
+      const preview = decision.verdict === "ask" ? await previewChange(turn.call, this.opts.sandbox, "path" in turn.call && isSensitivePath(turn.call.path) ? SENSITIVE_PREVIEW_CHARS : undefined) : undefined;
       if (decision.verdict === "ask" && !(await this.opts.approve(decision.reason, turn.call, preview))) {
         this.opts.log("denied", `User declined: ${decision.reason}`, { call: turn.call });
         this.messages.push({ role: "user", content: `The user declined this change: ${neutralize(decision.reason)}. Find another way or finish.` });
@@ -719,7 +721,7 @@ export class Worker {
           ? "\nNote: you are a read-only researcher. This command ran in a scratch copy that is thrown away, so it changed nothing in the user's project. Do not say in your report that anything was changed or fixed; report what you found, and what should change."
           : "";
         // Command output is project text like a read: neutralized the same way (second audit of PR #55, F4).
-        this.messages.push({ role: "user", content: neutralize(commandResult(turn.call.command, res)) + this.sameFailureNote(turn.call.command, res) + readOnlyNote });
+        this.messages.push({ role: "user", content: commandResult(turn.call.command, res) + this.sameFailureNote(turn.call.command, res) + readOnlyNote });
         continue;
       }
       if (turn.call.tool === "request_check") {
@@ -789,12 +791,21 @@ export class Worker {
   }
 }
 
+/** Most characters of a sensitive file's draft an approval shows. */
+export const SENSITIVE_PREVIEW_CHARS = 60_000;
+
+/** A preview cut to `max`, saying so first and last: the approval covers the whole change. */
+function cutPreview(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `[Only the first ${max} of ${text.length} characters are shown below. Allowing covers the whole change, also the part not shown.]\n${text.slice(0, max)}\n[… cut, ${text.length - max} more characters]`;
+}
+
 /** What a file change will do, for the approval card. Small enough to read; long changes are cut. */
 export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max = 6000): Promise<string | undefined> {
   if (call.tool === "insert_lines") {
     const before = await sandbox.readFile(call.path).catch(() => undefined);
     const text = `Insert before line ${call.line}:\n${realBreaks(restoreNeutralized(call.text, before)).text.split("\n").map((l) => `+ ${l}`).join("\n")}`;
-    return text.length > max ? `${text.slice(0, max)}\n[… cut, ${text.length - max} more characters]` : text;
+    return cutPreview(text, max);
   }
   if (call.tool !== "write_file" && call.tool !== "replace_in_file") return undefined;
   const before = await sandbox.readFile(call.path).catch(() => undefined);
@@ -810,14 +821,17 @@ export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max =
   } else {
     text = lineDiff(before, realBreaks(call.content).text);
   }
-  return text.length > max ? `${text.slice(0, max)}\n[… cut, ${text.length - max} more characters]` : text;
+  return cutPreview(text, max);
 }
 
 /** What the model is told after run_command. */
 export function commandResult(command: string, res: CheckResult): string {
   const status = res.notFound ? "did not run: the command does not exist here" : res.timedOut ? "timed out" : res.code === 0 ? "exit code 0" : res.code === undefined || res.code === null ? "did not run" : `exit code ${res.code}`;
-  // Output can hold file text (cat, a test's diff): chat-template tokens and data fences are broken, like read_file's.
-  return `Result of \`${command}\` (${status}):\n${neutralize(res.output.trim()) || "(no output)"}`;
+  // Output can hold file text (cat, a test's diff): fenced as data, with chat-template tokens and data fences
+  // broken, like read_file's (external audit of 0.7.0, finding 2).
+  const head = neutralize(`Result of \`${command}\` (${status}):`);
+  const output = res.output.trim();
+  return output ? `${head}\n${toolDataBlock("command output", output)}\n${DATA_REMINDER}` : `${head}\n(no output)`;
 }
 
 /** The most command output shown in the chat; the terminal has all of it. */

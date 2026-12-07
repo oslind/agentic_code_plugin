@@ -333,7 +333,10 @@
     // Gemini audit MED-5: the row cuts long text with an ellipsis, so one-click Run/Allow is offered only when the
     // row shows the whole command, and never for a change with a diff to look at. Otherwise the row opens first.
     const cmd = e.kind === "approval" ? /`([^`]+)`/.exec(e.text || "") : null;
-    const shownWhole = e.kind === "approval" && !e.preview && (cmd ? cmd[1].length <= 60 && !/\s{2,}/.test(cmd[1]) : !e.rememberable);
+    // Second audit of 0.7.0, F1: a request whose text holds a code block (a check script) is never "shown whole":
+    // the script is what runs, so the row always opens first.
+    // F2: a command that can run drafted files nobody accepted says so in its text, so that row opens first too.
+    const shownWhole = e.kind === "approval" && !e.preview && !e.draftCount && !/```/.test(e.text || "") && (cmd ? cmd[1].length <= 60 && !/\s{2,}/.test(cmd[1]) : !e.rememberable);
     const quick =
       shownWhole
         ? el("button", { class: "primary small", title: e.rememberable ? "Run this command once" : "Allow this change", onclick: (ev) => { ev.stopPropagation(); decide(e, { kind: "allow" }); } }, e.rememberable ? "Run" : "Allow")
@@ -347,7 +350,9 @@
         el("button", { class: "need-main", "aria-expanded": expanded ? "true" : "false", title: expanded ? "Hide" : "Show the whole request", onclick: toggle },
           el("span", { class: "need-chevron", "aria-hidden": "true" }, expanded ? "▾" : "▸"),
           el("span", { class: "need-kind" }, needKind(e)),
-          el("span", { class: "need-text" }, needText(e)),
+          // Third audit of 0.7.0 (Gemini), F-08: a command of 60 characters does not fit a narrow sidebar, and the
+          // row cut it with an ellipsis next to a one-click Run. A row that offers one click wraps instead.
+          el("span", { class: "need-text" + (shownWhole ? " whole" : "") }, needText(e)),
         ),
         expanded ? null : quick,
       ),
@@ -1407,7 +1412,8 @@
 
   function checksForm(entry, scope) {
     const list = (checkDrafts[entry.id] ||= {
-      rows: (entry.checks || []).map((c) => ({ on: true, name: c.name, command: c.command, source: c.source })),
+      // Second audit of 0.7.0, F3: a check from the project's own settings starts unticked and says where it came from.
+      rows: (entry.checks || []).map((c) => ({ on: !c.fromProject, name: c.name, command: c.command, source: c.source, fromProject: !!c.fromProject })),
       remember: true,
     });
     const rows = list.rows.map((r, i) =>
@@ -1418,6 +1424,7 @@
         el("div", { class: "check-fields" },
           el("input", { id: `${scope}-cn-${entry.id}-${i}`, class: "check-name-input", value: r.name, placeholder: "Name, e.g. test", "aria-label": "Check name", oninput: (e) => (r.name = e.target.value) }),
           el("input", { id: `${scope}-cc-${entry.id}-${i}`, class: "check-cmd", value: r.command, placeholder: "Command, e.g. npm test", "aria-label": "Command to run", title: r.source ? "Suggested from " + r.source : "", oninput: (e) => (r.command = e.target.value) }),
+          r.fromProject ? el("div", { class: "check-source" }, "From this project's .vscode/settings.json, not your settings. Read the command before you tick it.") : null,
         ),
         el("button", { class: "icon-btn", title: "Remove", onclick: () => { list.rows.splice(i, 1); render(); } }, "✕"),
       ),

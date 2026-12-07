@@ -8,12 +8,12 @@ import { setExtraSecretPatterns } from "./tools/policy";
 import { removeStaleScratch, setScratchBase, setScratchLimits } from "./changes/scratch";
 import { setCommandIsolation } from "./checks/runner";
 import { API_KEY_SECRET, createProvider, ignoredProjectSettings, readProtectedFiles, readScratchLimits, readCommandIsolation, PERMISSION_KEYS, readCoordinatorHistoryTokens, readAutoCompact, readCompactSubAgents, readModelConfig, readVerificationModel, readOversightLimits, readPermissions, readRetiredOversightSettings, readRunConfig, readSkillSettings, setSecretApiKey } from "./config";
-import { legacyApiKeyFrom, OVERSIGHT_LEVELS } from "./userSettings";
+import { isNumber, legacyApiKeyFrom, OVERSIGHT_LEVELS, userValue } from "./userSettings";
 import { fileTree } from "./context/budget";
 import { parallelWaves } from "./coordinator/plan";
 import { planRequest } from "./coordinator/planner";
 import { callStructured } from "./llm/structured";
-import { OpenAICompatibleProvider } from "./providers/openaiCompatible";
+import { keyTransportProblem, OpenAICompatibleProvider } from "./providers/openaiCompatible";
 import { RetryingProvider } from "./providers/retrying";
 import { TaskStore } from "./state/taskStore";
 import { WorkspaceSandbox } from "./tools/sandbox";
@@ -176,8 +176,10 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   const runs = registerRunCommands(context, store, tree, output, views, terminals, skillsFor, () => chat);
 
+  // Third audit of 0.7.0 (Gemini), F-12: conversations are kept for all projects together, so a project's own
+  // settings could set this to 3 and have the user's other conversations deleted. The user's settings only.
   const conversations = new ConversationStore(context.globalStorageUri.fsPath, () =>
-    vscode.workspace.getConfiguration("agentic.chat").get<number>("historySize", 10),
+    userValue(vscode.workspace.getConfiguration("agentic.chat"), "historySize", 10, (v): v is number => typeof v === "number" && Number.isFinite(v)),
   );
   const chat = new ChatController(conversations, store, {
     // Gateway errors (a 504 from a proxy) and brief outages are retried after a wait, as for runs.
@@ -251,7 +253,9 @@ export function activate(context: vscode.ExtensionContext): void {
     // Checks the user approved are kept per folder, so switching projects switches checks.
     checksFor: async (root) => {
       const folder = await confinedFolder({ workspaceRoot: root }).catch(() => undefined);
-      const defaults = readRunConfig(folder?.uri).checks;
+      const run = readRunConfig(folder?.uri);
+      const defaults = run.checks;
+      const userDefaults = defaults.filter((c) => run.trustedCommands.has(c.command));
       const saved = context.workspaceState.get<CheckConfig[]>(checksKey(root));
       let detected: DetectedCheck[] = [];
       if (folder) {
@@ -259,7 +263,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const files = await sandbox.listFiles("**", FILE_LIMIT).catch(() => [] as string[]);
         detected = await detectChecks(files, (p) => sandbox.readFile(p).catch(() => undefined));
       }
-      return { saved, defaults, detected };
+      return { saved, defaults, userDefaults, detected };
     },
     permissions: () => readPermissions(),
     setPermission: async (key, value) => {
@@ -279,7 +283,7 @@ export function activate(context: vscode.ExtensionContext): void {
     cancelRun: (runId) => runs.cancel(runId),
     defaultMode: () =>
       context.globalState.get<ChatMode>("agentic.chatMode") ??
-      vscode.workspace.getConfiguration("agentic.chat").get<ChatMode>("defaultMode", "plan"),
+      userValue(vscode.workspace.getConfiguration("agentic.chat"), "defaultMode", "plan" as ChatMode, (v): v is ChatMode => v === "plan" || v === "act"),
     setDefaultMode: (mode) => void context.globalState.update("agentic.chatMode", mode),
     log: (level, message) => output[level](message),
     openFolder: async (root) => (await confinedFolder({ workspaceRoot: root }).catch(() => undefined))?.uri.fsPath,
@@ -302,9 +306,9 @@ export function activate(context: vscode.ExtensionContext): void {
     delegationLimits: () => {
       const c = vscode.workspace.getConfiguration("agentic.delegation");
       return {
-        maxTasks: c.get<number>("maxTasks", 12),
-        maxResearchers: c.get<number>("maxResearchers", 8),
-        maxResearchRounds: c.get<number>("maxResearchRounds", 3),
+        maxTasks: userValue(c, "maxTasks", 12, isNumber),
+        maxResearchers: userValue(c, "maxResearchers", 8, isNumber),
+        maxResearchRounds: userValue(c, "maxResearchRounds", 3, isNumber),
         // The oversight level adds model calls on its own, so only user settings count (a project cannot raise it).
         ...readOversightLimits(),
       };
@@ -376,7 +380,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (key.trim()) await context.secrets.store(API_KEY_SECRET, key.trim());
       else await context.secrets.delete(API_KEY_SECRET);
       setSecretApiKey(key);
-      vscode.window.showInformationMessage(key.trim() ? "API key saved in secret storage." : "API key removed.");
+      const problem = keyTransportProblem(readModelConfig().baseUrl, key.trim() || undefined);
+      if (problem) vscode.window.showWarningMessage(`API key saved in secret storage. ${problem}`);
+      else vscode.window.showInformationMessage(key.trim() ? "API key saved in secret storage." : "API key removed.");
     }),
     vscode.commands.registerCommand("agentic.testModelConnection", async () => {
       const config = readModelConfig();
@@ -426,7 +432,7 @@ export function activate(context: vscode.ExtensionContext): void {
               {
                 request,
                 fileTree: paths.length ? fileTree(paths) : undefined,
-                maxTasks: vscode.workspace.getConfiguration("agentic.delegation").get<number>("maxTasks", 12),
+                maxTasks: userValue(vscode.workspace.getConfiguration("agentic.delegation"), "maxTasks", 12, isNumber),
                 skills: await skills.catalog(folder.uri.fsPath).catch(() => undefined),
               },
               { signal: abort.signal, onAttempt: (n, err) => n > 0 && output.warn(`Plan retry ${n}: ${err}`) },

@@ -59,6 +59,30 @@ export interface SilenceEvent {
 /** The request fields that ask local servers for a reply without thinking. Servers ignore fields they do not know. */
 export const NO_THINKING_FIELDS: Record<string, unknown> = { reasoning_effort: "none", think: false, chat_template_kwargs: { enable_thinking: false } };
 
+/** Hosts that never leave the machine: localhost, 127.0.0.0/8 and ::1. */
+function isLoopback(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+/**
+ * Why an API key may not be sent to this address, or undefined when it may. External audit of 0.7.0, finding 3:
+ * a key sent over plain http to another machine can be read on the way. Plain http stays allowed to the user's
+ * own machine (Ollama, LM Studio), and to any address when no key is set. Fails closed on an address that does not parse.
+ */
+export function keyTransportProblem(baseUrl: string, apiKey: string | undefined): string | undefined {
+  if (!apiKey) return undefined;
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    return `The model address "${baseUrl}" (agentic.model.baseUrl) is not a valid URL, so your API key is not sent.`;
+  }
+  if (url.protocol === "https:") return undefined;
+  if (url.protocol === "http:" && isLoopback(url.hostname)) return undefined;
+  return `Your API key is not sent to ${url.protocol}//${url.host}: it is not https, so anyone on the network between you and that server could read the key. Use an https address in agentic.model.baseUrl (user settings), or remove the key ("Agentic: Set API key" with an empty value) if that server needs none. Plain http is allowed only to this machine (localhost).`;
+}
+
 export class ProviderError extends Error {
   constructor(
     message: string,
@@ -238,6 +262,8 @@ export class OpenAICompatibleProvider implements ModelProvider {
     const signal = request.signal ? AbortSignal.any([request.signal, timeout.signal]) : timeout.signal;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (this.config.apiKey) {
+      const problem = keyTransportProblem(this.config.baseUrl, this.config.apiKey);
+      if (problem) throw new ProviderError(problem, undefined, false);
       headers.Authorization = `Bearer ${this.config.apiKey}`;
     }
 
@@ -248,6 +274,8 @@ export class OpenAICompatibleProvider implements ModelProvider {
         headers,
         body: JSON.stringify(body),
         signal,
+        // With a key, a redirect is refused rather than followed: the key goes only to the address the user set.
+        ...(this.config.apiKey ? { redirect: "error" as const } : {}),
       });
     } catch (err) {
       throw this.networkError(err, request.signal, timeout);

@@ -10,6 +10,7 @@ import { CallBudget } from "./callBudget";
 import { ChatEntry, ChatMode } from "./types";
 import { ChatHost } from "./host";
 import { Decision, DoneBar } from "./viewState";
+import { RunApprovals } from "./runApprovals";
 
 /**
  * What every part of the chat shares: the stores, the host, what the chat is
@@ -38,8 +39,8 @@ export class ChatSession {
   readonly inboxes = new Map<string, InboxMessage[]>();
   /** Why an Accept did not go through, by "runId:path". Cleared once the change is decided. */
   readonly changeNotes = new Map<string, string>();
-  /** Commands the user allowed for the rest of a run, keyed by run id. */
-  readonly allowedCommands = new Map<string, Set<string>>();
+  /** Commands the user allowed for the rest of a run, keyed by run id: by who asked and for which drafts. */
+  readonly allowedCommands = new Map<string, RunApprovals>();
   readonly deniedCommands = new Map<string, Set<string>>();
   /** What every model call is doing right now, so a long "thinking" shows that it is still working. */
   readonly live = new LiveTracker();
@@ -144,9 +145,9 @@ export class ChatSession {
     return set;
   }
 
-  allowedFor(runId: string): Set<string> {
+  allowedFor(runId: string): RunApprovals {
     let set = this.allowedCommands.get(runId);
-    if (!set) this.allowedCommands.set(runId, (set = new Set()));
+    if (!set) this.allowedCommands.set(runId, (set = new RunApprovals()));
     return set;
   }
 
