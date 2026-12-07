@@ -617,9 +617,20 @@ export class Orchestrator {
             waiting = siblings.filter((_, i) => uses[i]);
           }
         }
+        // Comparison on tomlkit, the rerun: a new file with a syntax error stopped every test from starting. The
+        // output named that file and, in the import chain above it, files of tasks still to run, so the failure was
+        // left to verification, and the four tasks after it each worked on a project whose tests could not run
+        // (13 failed check runs, two fix-up rounds). What is in a file this sub-agent wrote is its own to fix: a
+        // failure whose output names such a file gets one fix round before it is left to the others.
+        let ownFirst: string[] = [];
         if (waiting.length) {
-          await this.log("checks_deferred", `Checks failed (${failed.map((c) => c.name).join(", ")}) while ${waiting.map((t) => `"${t.title}"`).join(", ")} still has to finish; left to verification on all drafts together`, task.id, { waiting: waiting.map((t) => t.id) });
-          break;
+          const output = failed.map((c) => c.output).join("\n");
+          ownFirst = round === 0 && this.o.maxFixRounds > 0 && !w.endedOutOfSteps ? [...overlay.writes.keys()].filter((p) => mentionsFile(output, p)) : [];
+          if (!ownFirst.length) {
+            await this.log("checks_deferred", `Checks failed (${failed.map((c) => c.name).join(", ")}) while ${waiting.map((t) => `"${t.title}"`).join(", ")} still has to finish; left to verification on all drafts together`, task.id, { waiting: waiting.map((t) => t.id) });
+            break;
+          }
+          await this.log("checks_own_file", `Checks failed (${failed.map((c) => c.name).join(", ")}) and the output names ${ownFirst.join(", ")}, which this sub-agent wrote; it gets one fix round before the failure is left to the tasks still to finish`, task.id, { files: ownFirst, waiting: waiting.map((t) => t.id) });
         }
         // Run 17, old-test-pins-value: the one task could only change src/thermostat.js, the old test expects the old
         // value, and the saved check failed every attempt (18 spawns), so the user's change was thrown away each time
@@ -659,6 +670,10 @@ export class Orchestrator {
             // of values: a crash (TypeError, "is not a function") is the sub-agent's own bug and gets no such way out.
             pinned
               ? " You may not change test files. Only if a failing test compares against the old value that the user asked to change: do not undo the change to make it pass; keep it, finish, and say which test needs updating. Any other failure is yours to fix."
+              : ""
+          }${
+            ownFirst.length
+              ? ` The output names ${ownFirst.join(", ")}, which you wrote. If the failure is in your own lines (a file that cannot be loaded, a name that is missing), fix it there. If it fails only because a file of another task is not changed yet, change nothing, finish again and say which file that is.`
               : ""
           }${
             baseline?.length && !fixing ? ` Failures that were already there before your changes (${failed.flatMap((c) => splitFailures(c.output, baseline!.find((x) => x.name === c.name) ?? { passed: true, output: "" }).before).slice(0, 4).join(" | ") || "none"}) are not yours to fix.` : ""

@@ -192,7 +192,7 @@ export function changeFact(c: Change): ChangeFact {
     changed.push(`\`${m.decl.name}\` (${delta(d)}${why ? `; it now has no body, ${why}` : ""})`);
   }
   // A function whose lines are all still there under another name was moved, not written: a class that is renamed
-  // or split takes its methods with it (the first comparison run's draft put 50 methods of one class under another).
+  // or split takes its methods with it (the first comparison run's draft put 45 methods of one class under another).
   const same = (m: Measured) => m.own.map((l) => l.trim()).join("\n");
   const left = new Map<string, Measured[]>();
   for (const m of [...was.values()].flat()) if (m.decl.kind === "function") left.set(same(m), [...(left.get(same(m)) ?? []), m]);

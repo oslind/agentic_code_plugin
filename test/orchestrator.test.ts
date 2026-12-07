@@ -274,6 +274,36 @@ describe("Orchestrator without git", () => {
     expect(log.some((e) => e.type === "checks_deferred" && e.taskId === "a")).toBe(true);
   });
 
+  it("gives a failure that names a file the sub-agent wrote one fix round before leaving it to the others (tomlkit comparison, the rerun)", async () => {
+    // A new file that cannot be loaded stops every test; the output names it and, above it, a file of a later task.
+    const checks: CheckConfig[] = [{ name: "test", command: node("if(require('fs').readFileSync('a.txt','utf8')==='x'){console.log('ERROR tests/test_b.py\\n  b.txt:3: in <module>\\n  a.txt:26: SyntaxError: unterminated string');process.exit(1)}") }];
+    const seen: ChatRequest[] = [];
+    const runId = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
+    const outcome = await make(runId, scripted({ a: [write("a.txt", "x"), finish, write("a.txt", "ok"), finish], b: [write("b.txt", "y"), finish] }, seen), { checks, maxFixRounds: 1 }).o.run();
+    expect(outcome.done).toEqual(expect.arrayContaining(["a", "b"]));
+    expect((await changesOf(runId)).find((c) => c.path === "a.txt")?.proposed).toBe("ok");
+    const log = await store.readLog(runId);
+    expect(log.some((e) => e.type === "checks_deferred")).toBe(false);
+    expect(log.find((e) => e.type === "checks_own_file")).toMatchObject({ taskId: "a", data: { files: ["a.txt"], waiting: ["b"] } });
+    const told = seen.flatMap((r) => r.messages.map((m) => m.content)).find((c) => c.startsWith("Your work is not done. These checks failed:"))!;
+    expect(told).toContain("Fix the problems, then finish. The output names a.txt, which you wrote. If the failure is in your own lines (a file that cannot be loaded, a name that is missing), fix it there. If it fails only because a file of another task is not changed yet, change nothing, finish again and say which file that is.");
+  });
+
+  it("leaves it to the others after that one round, and at once when there are no fix rounds or the output names only their files", async () => {
+    const both = "console.log('FAIL: a.txt and b.txt disagree'); process.exit(1)";
+    const kept = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
+    await make(kept, scripted({ a: [write("a.txt", "x"), finish, finish], b: [write("b.txt", "y"), finish, finish] }), { checks: [{ name: "test", command: node(both) }], maxFixRounds: 1 }).o.run();
+    const log = await store.readLog(kept);
+    expect(log.filter((e) => e.taskId === "a" && (e.type === "checks_own_file" || e.type === "checks_deferred")).map((e) => e.type)).toEqual(["checks_own_file", "checks_deferred"]);
+    expect((await store.load(kept)).tasks.find((t) => t.id === "a")!.status).toBe("done");
+    const none = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
+    await make(none, scripted({ a: [write("a.txt", "x"), finish], b: [write("b.txt", "y"), finish] }), { checks: [{ name: "test", command: node(both) }], maxFixRounds: 0 }).o.run();
+    expect((await store.readLog(none)).filter((e) => e.taskId === "a" && (e.type === "checks_own_file" || e.type === "checks_deferred")).map((e) => e.type)).toEqual(["checks_deferred"]);
+    const theirs = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
+    await make(theirs, scripted({ a: [write("a.txt", "x"), finish], b: [write("b.txt", "y"), finish, finish] }), { checks: [{ name: "test", command: node("console.log('FAIL: b.txt still uses the old name'); process.exit(1)") }], maxFixRounds: 1 }).o.run();
+    expect((await store.readLog(theirs)).filter((e) => e.taskId === "a" && (e.type === "checks_own_file" || e.type === "checks_deferred")).map((e) => e.type)).toEqual(["checks_deferred"]);
+  });
+
   it("leaves a 'name is not a function' failure to the unfinished task whose file still uses the name (run 20)", async () => {
     await writeFile(path.join(repo, "a.txt"), "function toCelsius() {}\n");
     await writeFile(path.join(repo, "b.txt"), "toCelsius(32)\n");
