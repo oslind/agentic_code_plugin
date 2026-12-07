@@ -35,6 +35,12 @@ export function mentionsFile(text: string, file: string): boolean {
 export const RESUME_NOTE =
   "VS Code was restarted (or the run was stopped) while you were working, and you now continue where you left off. Everything above is your own earlier work on this task. Your drafts are kept. Files on disk may have changed in the meantime, so read a file again before you change it. Then continue with your task.";
 
+/**
+ * When a task's drafts are shown: before a question it asks ("asking"), with its work finished (left out), or with
+ * its work finished for drafts the user was already shown before a question ("shown").
+ */
+export type ChangesWhen = "asking" | "shown";
+
 export interface OrchestratorOptions {
   store: TaskStore;
   runId: string;
@@ -63,7 +69,12 @@ export interface OrchestratorOptions {
   /** The extension's terminal for this project, where every command is shown as it runs. */
   terminal?: CommandSink;
   /** Called when a task has finished with file changes. They are pending: nothing is written until accepted. */
-  onChanges?: (task: Task, changes: PendingChange[]) => Promise<void>;
+  /**
+   * Shows the user a task's new drafts and applies the auto-approve switches. `when` is "asking" for drafts shown
+   * before a question of the sub-agent: its work is not finished, checked or reviewed then, so nothing may be
+   * written for it (third audit of 0.7.0, Gemini, F-03). The same drafts come again at the end, as "shown".
+   */
+  onChanges?: (task: Task, changes: PendingChange[], when?: ChangesWhen) => Promise<void>;
   /** The user's go-ahead for a call the policy flagged, such as a new check command. */
   approveTool: (task: Task, reason: string, call: ToolCall, preview?: string, drafts?: DraftsNow) => Promise<boolean>;
   /**
@@ -252,6 +263,8 @@ export class Orchestrator {
     let worker: Worker | undefined;
     // Drafts already put up for review while the task ran, by path, so they are not announced twice.
     const published = new Map<string, string>();
+    /** Drafts shown before a question of this sub-agent, by path: recorded, never written at that point. */
+    const shownAtAsk = new Set<string>();
     try {
       const fresh = (await this.current(task.id)) ?? task;
       // A sub-agent cut off by a restart or Stop continues its own conversation instead of starting over.
@@ -329,7 +342,10 @@ export class Orchestrator {
         doneWhen: mine.length ? doneWhen : undefined,
         draftsNow: () => overlay.pending(task.id),
         // A question is usually about the drafts ("is this what you wanted?"), so show them first.
-        beforeAsk: async () => void (await this.publishDrafts(task, overlay, published)),
+        // Shown only: the work is not finished, checked or reviewed, so no switch writes it yet (Gemini audit, F-03).
+        beforeAsk: async () => {
+          for (const c of await this.publishDrafts(task, overlay, published)) shownAtAsk.add(c.path);
+        },
         inbox: this.o.inbox && (() => this.o.inbox!(task.id)),
         log: (type, message, data) => void this.log(type, message, task.id, data),
         history: checkpoint?.history,
@@ -478,6 +494,11 @@ export class Orchestrator {
       await this.o.store.deleteCheckpoint(this.o.runId, task.id).catch(() => undefined);
       await this.setStatus(task, "done");
       if (changes.length) await this.o.onChanges?.(task, changes);
+      // Drafts shown before a question were not written then. With the work finished and reviewed, the switches
+      // apply to them now; the user has seen them, so they are not announced as new.
+      const earlier = [...shownAtAsk].filter((p) => !changes.some((c) => c.path === p));
+      const due = earlier.length ? ((await this.o.store.load(this.o.runId)).changes ?? []).filter((c) => c.status === "pending" && c.taskId === task.id && earlier.includes(c.path)) : [];
+      if (due.length) await this.o.onChanges?.(task, due, "shown");
     } catch (err) {
       if (files?.writes.size) {
         const unfinished = [...files.writes].map(([p, content]) => ({ path: p, content: content.slice(0, 20000) })).slice(0, 20);
@@ -519,12 +540,13 @@ export class Orchestrator {
 
   /**
    * Records this task's drafts that are new since the last call as pending
-   * changes. With `announce`, the user is shown them right away (and the
-   * auto-approve switches apply), which is what happens before a question.
+   * changes. With `announce`, the user is shown them right away, which is
+   * what happens before a question; no auto-approve switch applies then.
    * Returns the changes it recorded.
    */
   private publishDrafts(task: Task, overlay: OverlayFiles, published: Map<string, string>, announce = true): Promise<PendingChange[]> {
-    return publishDrafts(this.o.store, this.o.runId, task, overlay, published, announce ? this.o.onChanges : undefined);
+    const onChanges = this.o.onChanges;
+    return publishDrafts(this.o.store, this.o.runId, task, overlay, published, announce && onChanges ? (t, c) => onChanges(t, c, "asking") : undefined);
   }
 
   private async handleFailure(task: Task, err: unknown, taskCancelled: boolean, kept: string[] = []): Promise<void> {

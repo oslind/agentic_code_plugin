@@ -176,8 +176,10 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   const runs = registerRunCommands(context, store, tree, output, views, terminals, skillsFor, () => chat);
 
+  // Third audit of 0.7.0 (Gemini), F-12: conversations are kept for all projects together, so a project's own
+  // settings could set this to 3 and have the user's other conversations deleted. The user's settings only.
   const conversations = new ConversationStore(context.globalStorageUri.fsPath, () =>
-    vscode.workspace.getConfiguration("agentic.chat").get<number>("historySize", 10),
+    userValue(vscode.workspace.getConfiguration("agentic.chat"), "historySize", 10, (v): v is number => typeof v === "number" && Number.isFinite(v)),
   );
   const chat = new ChatController(conversations, store, {
     // Gateway errors (a 504 from a proxy) and brief outages are retried after a wait, as for runs.

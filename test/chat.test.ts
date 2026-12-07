@@ -20,7 +20,7 @@ import { extractThinking } from "../src/llm/structured";
 import { ChatEntry, ChatMode } from "../src/chat/types";
 import { RunOutcome } from "../src/coordinator/orchestrator";
 import { changedFilesOf, describeOutcome } from "../src/chat/outcome";
-import { PendingChange, Run } from "../src/state/types";
+import { PendingChange, Run, Task } from "../src/state/types";
 import { ChatRequest, ChatResponse, ModelProvider } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
 import { draftsOf, NO_DRAFTS } from "../src/changes/draftsNow";
@@ -336,6 +336,9 @@ describe("ChatController", () => {
         during: async (hooks, runId, tasks) => {
           await tasks.addChanges(runId, changes);
           const task = (await tasks.load(runId)).tasks.find((t) => t.id === "add-model")!;
+          // As in a real run: the result is reviewed before its drafts are handed over (review is off here, which
+          // counts as passed; with no outcome at all nothing is written, see the Gemini audit tests).
+          await hooks.reviewResult?.(task, "Added the model.", "", new AbortController().signal);
           await hooks.onChanges(task, changes);
         },
       });
@@ -453,6 +456,87 @@ describe("ChatController", () => {
       expect((await controller.state()).plans[runId]!.changes.find((c) => c.path === "README.md")!.note).toMatch(/changed on disk/);
       await controller.review(runId, "revert", "README.md");
       expect(await fs.readFile(path.join(ws, "README.md"), "utf8")).toBe("old\n");
+    });
+
+    describe("third audit of 0.7.0 (Gemini), F-03: a switch writes only what was reviewed", () => {
+      const README: PendingChange = { path: "README.md", taskId: "add-model", original: "old\n", proposed: "new\n", status: "pending" };
+      async function withEditFilesOn(during: (hooks: RunHooks, task: Task, tasks: TaskStore, runId: string) => Promise<void>) {
+        const ws = path.join(dir, "ws");
+        await fs.mkdir(ws, { recursive: true });
+        await fs.writeFile(path.join(ws, "README.md"), "old\n");
+        const made = setup([turn("Plan below.", "plan", "Add a User model and an API that uses it."), plan], "act", {
+          workspace: ws,
+          saved: [],
+          permissions: { editFiles: true },
+          during: async (hooks, runId, tasks) => {
+            await tasks.addChanges(runId, [README]);
+            await during(hooks, (await tasks.load(runId)).tasks.find((t) => t.id === "add-model")!, tasks, runId);
+          },
+        });
+        await made.controller.send("add users");
+        const reviews = (await made.controller.state()).current!.entries.filter((e) => e.kind === "review").map((e) => e.text);
+        return { ...made, reviews, disk: await fs.readFile(path.join(ws, "README.md"), "utf8") };
+      }
+
+      it("writes nothing for drafts shown before a sub-agent's question, and writes them once the work is finished and reviewed", async () => {
+        const seen: string[] = [];
+        const { reviews, disk, shown } = await withEditFilesOn(async (hooks, task) => {
+          await hooks.onChanges(task, [README], "asking");
+          seen.push(await fs.readFile(path.join(dir, "ws", "README.md"), "utf8"));
+          await hooks.reviewResult?.(task, "Updated the README.", "", new AbortController().signal);
+          await hooks.onChanges(task, [README], "shown");
+        });
+        expect(seen).toEqual(["old\n"]);
+        expect(reviews[0]).toBe("Here is my draft change so far, under Changes, so you can look before you answer. Nothing is written to your project until you accept: an auto-approve switch is on, but it applies only when my work is finished and has been checked.");
+        expect(shown).toEqual(["README.md"]);
+        expect(disk).toBe("new\n");
+        expect(reviews[1]).toBe("My 1 change(s) were written to your project, because an auto-approve switch is on.");
+      });
+
+      it("holds the drafts when no review outcome exists at all", async () => {
+        const { reviews, disk } = await withEditFilesOn(async (hooks, task) => {
+          await hooks.onChanges(task, [README]);
+        });
+        expect(disk).toBe("old\n");
+        expect(reviews).toHaveLength(1);
+        expect(reviews[0]).toMatch(/The coordinator did not review my result, so they were not written automatically even though an auto-approve switch is on\./);
+      });
+
+      it("holds a reviewed draft that was built on another sub-agent's draft nobody passed", async () => {
+        const { reviews, disk } = await withEditFilesOn(async (hooks, task, tasks, runId) => {
+          // "Add API" changed the same file on top of the waiting draft; only its own result was reviewed.
+          const api = (await tasks.load(runId)).tasks.find((t) => t.id === "add-api")!;
+          const next: PendingChange = { ...README, taskId: "add-api", proposed: "new\nand more\n", basis: "new\n" };
+          await tasks.addChanges(runId, [next]);
+          expect((await tasks.load(runId)).changes!.find((c) => c.status === "pending")!.combinedWith).toEqual([task.id]);
+          await hooks.reviewResult?.(api, "Added a line.", "", new AbortController().signal);
+          await hooks.onChanges(api, [next]);
+        });
+        expect(disk).toBe("old\n");
+        expect(reviews.at(-1)).toMatch(/1 of them build on another sub-agent's draft that did not pass the coordinator's review, so it waits for you too\./);
+      });
+
+      it("says nothing again about drafts already shown when no switch could write them", async () => {
+        const ws = path.join(dir, "ws");
+        await fs.mkdir(ws, { recursive: true });
+        await fs.writeFile(path.join(ws, "README.md"), "old\n");
+        const { controller } = setup([turn("Plan below.", "plan", "Add a User model and an API that uses it."), plan], "act", {
+          workspace: ws,
+          saved: [],
+          permissions: { editFiles: false },
+          during: async (hooks, runId, tasks) => {
+            await tasks.addChanges(runId, [README]);
+            const task = (await tasks.load(runId)).tasks.find((t) => t.id === "add-model")!;
+            await hooks.onChanges(task, [README], "asking");
+            await hooks.reviewResult?.(task, "Updated the README.", "", new AbortController().signal);
+            await hooks.onChanges(task, [README], "shown");
+          },
+        });
+        await controller.send("add users");
+        const reviews = (await controller.state()).current!.entries.filter((e) => e.kind === "review").map((e) => e.text);
+        expect(reviews).toEqual(["Here is my draft change so far, under Changes, so you can look before you answer. Nothing is written to your project until you accept."]);
+        expect(await fs.readFile(path.join(ws, "README.md"), "utf8")).toBe("old\n");
+      });
     });
 
     it("writes right away when Edit files is on, without asking", async () => {

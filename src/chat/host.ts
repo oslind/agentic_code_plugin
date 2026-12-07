@@ -1,5 +1,5 @@
 import type { OversightLevel } from "../userSettings";
-import { RunOutcome } from "../coordinator/orchestrator";
+import { ChangesWhen, RunOutcome } from "../coordinator/orchestrator";
 import { ModelProvider } from "../providers/types";
 import { PendingChange, Task } from "../state/types";
 import { CheckConfig } from "../checks/runner";
@@ -124,7 +124,7 @@ export interface RunHooks {
   /** Called once the run has started, with what the coordinator may do to its sub-agents while it supervises them. */
   attach?: (control: RunControl) => void;
   /** A task finished with file changes. They are pending until accepted here or by an auto-approve switch. */
-  onChanges: (task: Task, changes: PendingChange[]) => Promise<void>;
+  onChanges: (task: Task, changes: PendingChange[], when?: ChangesWhen) => Promise<void>;
   /** The model a sub-agent uses, wrapped so the chat can show its calls live. */
   wrapProvider?: (task: Task, provider: ModelProvider) => ModelProvider;
   /** Skills the sub-agents may use. */

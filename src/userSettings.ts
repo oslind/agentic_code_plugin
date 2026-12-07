@@ -38,7 +38,7 @@ export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 export const USER_ONLY_MODEL_KEYS = ["baseUrl", "apiKey", "maxConcurrentRequests", "maxOutputTokens", "name", "contextWindow", "temperature", "structuredOutput"] as const;
 
 /** Keys under "agentic.chat" that limit how much of your conversation is sent to the model. */
-export const USER_ONLY_CHAT_KEYS = ["coordinatorHistoryTokens", "autoCompact", "defaultMode"] as const;
+export const USER_ONLY_CHAT_KEYS = ["coordinatorHistoryTokens", "autoCompact", "defaultMode", "historySize"] as const;
 
 /**
  * Keys under "agentic.delegation" that decide how many extra model calls the

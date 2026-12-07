@@ -3,7 +3,7 @@ import { DATA_REMINDER, DATA_RULE, dataBlock } from "../context/untrusted";
 import { replyReserve } from "../llm/unfinished";
 import { ChatMessage, ModelProvider } from "../providers/types";
 import { compactionOf, liveEntries } from "./compactState";
-import { conversationTurns } from "./coordinatorChat";
+import { conversationTurns, turnMessage } from "./coordinatorChat";
 import { cleanAnswer } from "./synthesis";
 import { ChatEntry } from "./types";
 
@@ -40,7 +40,8 @@ export interface CompactionPlan {
   earlier?: string;
 }
 
-const cost = (e: ChatEntry) => estimateTokens(e.text) + 4;
+// As the coordinator's prompt holds it: a note about a run carries its fence.
+const cost = (e: ChatEntry) => estimateTokens(turnMessage(e).content) + 4;
 
 /** Tokens the conversation takes in the coordinator's prompt now: the summary and the messages after it. */
 export function conversationTokens(entries: ChatEntry[]): number {

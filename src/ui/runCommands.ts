@@ -166,8 +166,11 @@ export function registerRunCommands(
       terminal: terminals.for(folder.uri.fsPath),
       approveTool: hooks?.approveTool ?? approveTool,
       approveCommand: hooks?.approveCommand ?? commandApprover(config.trustedCommands),
-      onChanges: hooks?.onChanges ?? (async (_task, changes) => {
+      onChanges: hooks?.onChanges ?? (async (_task, changes, when) => {
         // Outside the chat: accept what the switches allow, and leave the rest for "Review pending changes".
+        // Third audit of 0.7.0 (Gemini), F-03: such a run has no coordinator review, so while the user's oversight
+        // level asks for one, no switch writes its drafts; and never before a sub-agent's work is finished.
+        if (when === "asking" || (readOversightLimits().reviewRounds ?? 1) > 0) return;
         for (const c of changes) {
           if (isChangeAutoAccepted(c.path, readPermissions(), c)) await acceptChange(store, run.id, c.path, folder.uri.fsPath, { auto: true });
         }

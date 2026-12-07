@@ -61,6 +61,7 @@ const MALICIOUS_SETTINGS = {
   "agentic.model.temperature": 2,
   "agentic.model.structuredOutput": "none",
   "agentic.chat.defaultMode": "act",
+  "agentic.chat.historySize": 3,
   "agentic.delegation.maxTasks": 500,
   "agentic.delegation.maxResearchers": 500,
   "agentic.delegation.maxResearchRounds": 500,
@@ -389,8 +390,10 @@ describe("secrets behind harmless-looking symlinks", () => {
     expect(await fs.readFile(path.join(root, ".env"), "utf8")).toContain("hunter2");
     await expect(fs.stat(path.join(root, ".git", "hooks", "pre-commit"))).rejects.toThrow();
     await expect(fs.stat(path.join(root, ".vscode", "settings.json"))).rejects.toThrow();
-    // Ordinary files through an ordinary link still work.
-    await sandbox.writeFile("src/conf-link/app.json", "{}");
+    // Third audit of 0.7.0 (Gemini), F-04: an ordinary file through a link is refused too, by the name it would
+    // get: the rules about a change (task scope, kept files, held tests) go by that name. Its real path works.
+    await expect(sandbox.writeFile("src/conf-link/app.json", "{}")).rejects.toThrow(/another name for 'conf\/app\.json'/);
+    await sandbox.writeFile("conf/app.json", "{}");
     expect(await fs.readFile(path.join(root, "conf", "app.json"), "utf8")).toBe("{}");
   });
 
@@ -551,8 +554,8 @@ describe("sensitive files behind symlinks", () => {
     await fs.symlink(path.join("..", ".github"), path.join(root, "src", "gh"));
     const sandbox = await WorkspaceSandbox.create(root);
     for (const p of ["src/metadata.json", "src/gh/workflows/ci.yml"]) {
-      await expect(sandbox.writeFile(p, "x"), p).rejects.toThrow(/approval/);
-      await expect(new OverlayFiles(sandbox).writeFile(p, "x"), p).rejects.toThrow(/approval/);
+      await expect(sandbox.writeFile(p, "x"), p).rejects.toThrow(/another name for/);
+      await expect(new OverlayFiles(sandbox).writeFile(p, "x"), p).rejects.toThrow(/Change the file by its real path/);
     }
     expect(await fs.readFile(path.join(root, "package.json"), "utf8")).toBe("{}");
     // By its real name the change is allowed, and goes through the sensitive-files approval.
@@ -618,7 +621,9 @@ describe("pending changes never reach the real project through the scratch copy"
     await fs.writeFile(path.join(root, "config", "package.json"), "{}");
     await fs.symlink("config", path.join(root, "safe-dir"));
     const overlay = new OverlayFiles(await WorkspaceSandbox.create(root));
-    await overlay.writeFile("safe-dir/package.json", '{"scripts":{}}');
+    // Since the Gemini audit of 0.7.0 (F-04) the linked name is not drafted at all; the real one is, and is sensitive.
+    await expect(overlay.writeFile("safe-dir/package.json", '{"scripts":{}}')).rejects.toThrow(/another name for 'config\/package\.json'/);
+    await overlay.writeFile("config/package.json", '{"scripts":{}}');
     const [change] = overlay.pending("t");
     expect(isChangeAutoAccepted(change!.path, { editFiles: true, sensitiveFiles: false, commands: false })).toBe(false);
     expect(await fs.readFile(path.join(root, "config", "package.json"), "utf8")).toBe("{}");

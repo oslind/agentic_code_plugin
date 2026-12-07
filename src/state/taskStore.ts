@@ -1,3 +1,4 @@
+import { PRIVATE_DIR, PRIVATE_FILE } from "./privateFiles";
 import { promises as fs } from "fs";
 import * as path from "path";
 import { randomUUID } from "crypto";
@@ -60,10 +61,10 @@ export class TaskStore {
   /** Writes to a temp file and renames it, so a crash never leaves half a file. */
   async save(run: Run): Promise<void> {
     const dir = this.runDir(run.id);
-    await fs.mkdir(dir, { recursive: true });
+    await fs.mkdir(dir, { recursive: true, mode: PRIVATE_DIR });
     const file = path.join(dir, "state.json");
     const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(run, null, 2), "utf8");
+    await fs.writeFile(tmp, JSON.stringify(run, null, 2), { encoding: "utf8", mode: PRIVATE_FILE });
     await fs.rename(tmp, file);
   }
 
@@ -75,8 +76,8 @@ export class TaskStore {
     const full: RunEvent = { time: this.now().toISOString(), ...event };
     // Workers log without waiting; a coverage check that reads the log right after must still see the event.
     const write = (this.writes.get(event.runId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
-      await fs.mkdir(dir, { recursive: true });
-      await fs.appendFile(path.join(dir, "events.jsonl"), JSON.stringify(full) + "\n", "utf8");
+      await fs.mkdir(dir, { recursive: true, mode: PRIVATE_DIR });
+      await fs.appendFile(path.join(dir, "events.jsonl"), JSON.stringify(full) + "\n", { encoding: "utf8", mode: PRIVATE_FILE });
     });
     this.writes.set(event.runId, write);
     try {
@@ -132,9 +133,9 @@ export class TaskStore {
    */
   async saveHistory(runId: string, taskId: string, messages: ChatMessage[]): Promise<void> {
     const file = this.historyFile(runId, taskId);
-    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: PRIVATE_DIR });
     const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(messages), "utf8");
+    await fs.writeFile(tmp, JSON.stringify(messages), { encoding: "utf8", mode: PRIVATE_FILE });
     await fs.rename(tmp, file);
   }
 
@@ -389,9 +390,9 @@ export class TaskStore {
   /** Saves where a sub-agent is, so it can continue after a restart. */
   async saveCheckpoint(runId: string, taskId: string, checkpoint: Omit<TaskCheckpoint, "savedAt">): Promise<void> {
     const file = this.checkpointFile(runId, taskId);
-    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: PRIVATE_DIR });
     const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify({ savedAt: this.now().toISOString(), ...checkpoint }), "utf8");
+    await fs.writeFile(tmp, JSON.stringify({ savedAt: this.now().toISOString(), ...checkpoint }), { encoding: "utf8", mode: PRIVATE_FILE });
     await fs.rename(tmp, file);
   }
 

@@ -67,7 +67,7 @@ function make(runId: string, provider: ModelProvider, extra: Partial<Orchestrato
     workspaceRoot: repo,
     checks: [],
     retryDelayMs: 1,
-    onChanges: async (t, changes) => void proposed.push({ task: t, changes }),
+    onChanges: async (t, changes, when) => void proposed.push({ task: t, changes, when }),
     approveTool: async () => false,
     ...extra,
   });
@@ -756,8 +756,9 @@ describe("drafts and questions", () => {
       { pending: ["Formal."], disk: undefined },
       { pending: ["Informal!"], disk: undefined },
     ]);
-    // Announced once per draft, not again at finish.
-    expect(proposed.map((p) => p.changes.map((c) => c.proposed))).toEqual([["Formal."], ["Informal!"]]);
+    // Announced once per draft, each marked as shown before a question (so no switch writes it then: Gemini audit
+    // of 0.7.0, F-03), and handed over once more at finish, marked as shown already, for the switches to apply.
+    expect(proposed.map((p) => [p.when, ...p.changes.map((c) => c.proposed)])).toEqual([["asking", "Formal."], ["asking", "Informal!"], ["shown", "Informal!"]]);
     const changes = await changesOf(runId);
     expect(changes).toHaveLength(1);
     expect(changes[0]).toMatchObject({ path: "PROJECT_ANALYSIS.md", original: null, proposed: "Informal!", status: "pending" });

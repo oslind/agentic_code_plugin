@@ -7,7 +7,7 @@ import { isAutoApproved, isCheckAutoApproved, isChangeAutoAccepted } from "../to
 import { acceptChange } from "../changes/review";
 import { COMMAND_RISK, COMMAND_RISK_PLAIN, commandLeavesProject } from "../tools/commandGuard";
 import { ConversationStore } from "./conversationStore";
-import { isUnreviewed } from "../coordinator/review";
+import { isUnreviewed, PASSED_OUTCOMES, ReviewOutcome } from "../coordinator/review";
 import { AgentMonitor } from "../coordinator/monitor";
 import { ChatHost, RunHooks } from "./host";
 import { ChatSession } from "./session";
@@ -131,20 +131,37 @@ export class Approvals {
         }
         return true;
       },
-      onChanges: async (task, changes) => {
+      onChanges: async (task, changes, when) => {
         const auto = this.host.permissions();
-        // Nobody checked this result although a review was due: the user decides, whatever the switches say.
+        // Third audit of 0.7.0 (Gemini), F-03: drafts shown before a sub-agent's question were written at once when
+        // a switch was on, before any check or review. Shown only now; they come again when the work is finished.
+        const asking = when === "asking";
+        // Shown before a question already: nothing to say again unless a switch could write them now.
+        if (when === "shown" && !changes.some((ch) => isChangeAutoAccepted(ch.path, auto, ch))) return;
+        // A switch writes a draft only when the coordinator's review passed it (or the user turned review off). No
+        // outcome at all counts as not reviewed (fail closed). And a draft built on another sub-agent's draft that
+        // was held is held too: a later task's pass must not carry an earlier, rejected change to disk with it.
+        const passed = (taskId: string) => PASSED_OUTCOMES.has(this.oversight.reviewOutcomes.get(`${runId}:${taskId}`) as ReviewOutcome);
         const outcome = this.oversight.reviewOutcomes.get(`${runId}:${task.id}`);
-        const held = isUnreviewed(outcome) ? changes.filter((ch) => isChangeAutoAccepted(ch.path, auto)).length : 0;
+        const stored = asking ? [] : ((await this.tasks.load(runId).catch(() => undefined))?.changes ?? []).filter((c) => c.status === "pending");
+        const builtOnHeld = (p: string) => (stored.find((c) => c.path === p)?.combinedWith ?? []).some((id) => id !== task.id && !passed(id));
+        let held = 0;
+        let onOthers = 0;
+        let early = 0;
         const written: string[] = [];
         // Changes to existing test files, snapshots, fixtures and test configs wait for the user even with
         // auto-approve on. (Not a changeNotes entry: a note there makes the next accept overwrite the file on disk.)
         const weakening = changes.flatMap((ch) => (isHeldTestChange(ch.path, ch.original) ? [{ path: ch.path }] : []));
         for (const ch of changes) {
-          if (held || !isChangeAutoAccepted(ch.path, auto, ch)) continue;
-          const res = await acceptChange(this.tasks, runId, ch.path, workspaceRoot, { auto: true });
-          if (res.ok) written.push(ch.path);
-          else this.s.changeNotes.set(`${runId}:${ch.path}`, res.message);
+          if (!isChangeAutoAccepted(ch.path, auto, ch)) continue;
+          if (asking) early++;
+          else if (!passed(task.id)) held++;
+          else if (builtOnHeld(ch.path)) onOthers++;
+          else {
+            const res = await acceptChange(this.tasks, runId, ch.path, workspaceRoot, { auto: true });
+            if (res.ok) written.push(ch.path);
+            else this.s.changeNotes.set(`${runId}:${ch.path}`, res.message);
+          }
         }
         const waiting = changes.filter((ch) => !written.includes(ch.path));
         await this.s.append(conversationId, {
@@ -154,8 +171,10 @@ export class Approvals {
           taskId: task.id,
           agentName: task.title,
           tone: waiting.length ? "warning" : "success",
-          text: waiting.length
-            ? `I have ${waiting.length} draft change(s) for you to review under Changes. Nothing is written to your project until you accept.${written.length ? ` ${written.length} other change(s) were accepted and written right away because an auto-approve switch is on.` : ""}${held ? " My result did not pass the coordinator's review, so they were not written automatically even though an auto-approve switch is on." : ""}${weakening.length ? ` ${weakening.length} of them change existing tests, snapshots, fixtures or test settings, so ${weakening.length === 1 ? "it waits" : "they wait"} for you whatever the switches say: ${weakening.map((x) => x.path).join(", ")}.` : ""}`
+          text: asking
+            ? `Here ${changes.length === 1 ? "is my draft change" : `are my ${changes.length} draft changes`} so far, under Changes, so you can look before you answer. Nothing is written to your project until you accept${early ? ": an auto-approve switch is on, but it applies only when my work is finished and has been checked" : ""}.`
+            : waiting.length
+            ? `I have ${waiting.length} draft change(s) for you to review under Changes. Nothing is written to your project until you accept.${written.length ? ` ${written.length} other change(s) were accepted and written right away because an auto-approve switch is on.` : ""}${held ? (isUnreviewed(outcome) ? " My result did not pass the coordinator's review, so they were not written automatically even though an auto-approve switch is on." : " The coordinator did not review my result, so they were not written automatically even though an auto-approve switch is on.") : ""}${onOthers ? ` ${onOthers} of them build on another sub-agent's draft that did not pass the coordinator's review, so ${onOthers === 1 ? "it waits" : "they wait"} for you too.` : ""}${weakening.length ? ` ${weakening.length} of them change existing tests, snapshots, fixtures or test settings, so ${weakening.length === 1 ? "it waits" : "they wait"} for you whatever the switches say: ${weakening.map((x) => x.path).join(", ")}.` : ""}`
             : `My ${written.length} change(s) were written to your project, because an auto-approve switch is on.`,
         });
         // Open what waits for review, so the user sees it right away.

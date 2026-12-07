@@ -49,6 +49,13 @@ export type ReviewOutcome = "accepted" | "sent_back" | "not_accepted" | "off" | 
 /** Outcomes where the final result did not pass a review. Its drafts are never written without the user, whatever the auto-approve switches say. */
 export const UNREVIEWED_OUTCOMES: ReadonlySet<ReviewOutcome> = new Set(["not_accepted", "failed", "unclear", "over_budget"]);
 
+/**
+ * The only outcomes after which an auto-approve switch may write a task's drafts: the review passed them, or the
+ * user turned review off. Third audit of 0.7.0 (Gemini), F-03: no outcome at all (a review that never ran) used to
+ * count as a pass.
+ */
+export const PASSED_OUTCOMES: ReadonlySet<ReviewOutcome> = new Set(["accepted", "off"]);
+
 export function isUnreviewed(outcome: ReviewOutcome | undefined): boolean {
   return outcome !== undefined && UNREVIEWED_OUTCOMES.has(outcome);
 }

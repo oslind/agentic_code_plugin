@@ -277,7 +277,8 @@
           "default": 10,
           "minimum": 3,
           "maximum": 100,
-          "description": "How many recent chat conversations are kept. At least 3 are always kept. Older ones are deleted; their runs stay in the Tasks view."
+          "description": "How many recent chat conversations are kept. At least 3 are always kept. Older ones are deleted; their runs stay in the Tasks view. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.chat.defaultMode": {
           "type": "string",

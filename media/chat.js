@@ -350,7 +350,9 @@
         el("button", { class: "need-main", "aria-expanded": expanded ? "true" : "false", title: expanded ? "Hide" : "Show the whole request", onclick: toggle },
           el("span", { class: "need-chevron", "aria-hidden": "true" }, expanded ? "▾" : "▸"),
           el("span", { class: "need-kind" }, needKind(e)),
-          el("span", { class: "need-text" }, needText(e)),
+          // Third audit of 0.7.0 (Gemini), F-08: a command of 60 characters does not fit a narrow sidebar, and the
+          // row cut it with an ellipsis next to a one-click Run. A row that offers one click wraps instead.
+          el("span", { class: "need-text" + (shownWhole ? " whole" : "") }, needText(e)),
         ),
         expanded ? null : quick,
       ),

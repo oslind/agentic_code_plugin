@@ -129,6 +129,10 @@ const PROTECTED_EXTRA = [
   // The scripts of a run's acceptance checks (coordinator/acceptance.ts) are written into copies of the project
   // under this name. A sub-agent that could draft one could pass a check by rewriting it.
   "**/.agentic-check-*",
+  // The behaviour probe's script (coordinator/probe.ts), written into copies under this name and run there. Third
+  // audit of 0.7.0 (Gemini), F-02: a sub-agent could draft a file of that name, and an approval of
+  // `node .agentic-probe.cjs` named no script.
+  "**/.agentic-probe*",
   "**/.vscode/settings.json",
   "**/.vscode/tasks.json",
   "**/*.code-workspace",
@@ -163,23 +167,33 @@ const SENSITIVE = [
   "**/.mocharc.*",
   "**/ava.config.*",
   "**/eslint.config.*",
-  "**/.eslintrc.js",
-  "**/.eslintrc.cjs",
-  "**/.eslintrc.mjs",
-  // Their "parser" and "plugins" can name a local file that lint then runs (second audit of 0.7.0, F11)
-  "**/.eslintrc",
-  "**/.eslintrc.json",
-  "**/.eslintrc.yml",
-  "**/.eslintrc.yaml",
+  // Every form of these, not only the .js ones: the JSON, YAML and extensionless forms name a "parser" or "plugins"
+  // that can be a local file, which lint, a formatter or an editor extension then loads and runs (second audit of
+  // 0.7.0, F11; third audit, Gemini, F-05).
+  "**/.eslintrc*",
   "**/prettier.config.*",
-  "**/.prettierrc.js",
-  "**/.prettierrc.cjs",
-  "**/.prettierrc.mjs",
+  "**/.prettierrc*",
+  "**/.stylelintrc*",
+  "**/stylelint.config.*",
+  "**/.swcrc",
+  // ts-node, ts-jest and bundlers read options from these, some of which name files to load first
+  "**/tsconfig.json",
+  "**/tsconfig.*.json",
+  "**/jsconfig.json",
+  "**/.lintstagedrc*",
+  "**/lint-staged.config.*",
+  "**/commitlint.config.*",
+  "**/.commitlintrc*",
+  "**/lefthook*.yml",
+  "**/lefthook*.yaml",
+  "**/.lefthook*.yml",
+  "**/.lefthook*.yaml",
+  "**/.mise.toml",
+  "**/mise.toml",
   "**/webpack.config.*",
   "**/rollup.config.*",
   "**/babel.config.*",
-  "**/.babelrc.js",
-  "**/.babelrc.cjs",
+  "**/.babelrc*",
   "**/postcss.config.*",
   "**/tailwind.config.*",
   "**/svelte.config.*",
@@ -227,6 +241,10 @@ const SENSITIVE = [
   "**/noxfile.py",
   "**/pytest.ini",
   "**/conftest.py",
+  // Python runs these by itself when it starts with their folder on its path
+  "**/sitecustomize.py",
+  "**/usercustomize.py",
+  "**/*.pth",
   "**/requirements*.txt",
   "**/Pipfile",
   "**/Pipfile.lock",
@@ -259,6 +277,10 @@ const SENSITIVE = [
   "**/*.csproj",
   "**/composer.json",
   "**/composer.lock",
+  "**/phpunit.xml*",
+  "**/.rubocop.yml",
+  "**/.gdbinit",
+  "**/.lldbinit",
   "**/Dockerfile",
   "**/Dockerfile.*",
   "**/docker-compose*.yml",
@@ -283,6 +305,17 @@ const SENSITIVE = [
   "**/.githooks/**",
   "**/.vscode/**",
   "**/.gitmodules",
+  // Standing instructions for this and other coding assistants. A sub-agent that could write one unasked could
+  // leave orders for the next run or the next tool (third audit of 0.7.0, Gemini, F-05). Project skills under
+  // .agentic are protected outright, and are trusted per content hash.
+  "**/AGENTS.md",
+  "**/CLAUDE.md",
+  "**/GEMINI.md",
+  "**/.clinerules",
+  "**/.clinerules/**",
+  "**/.cursorrules",
+  "**/.cursor/**",
+  "**/.windsurfrules",
 ];
 
 /**

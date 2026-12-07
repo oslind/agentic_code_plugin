@@ -2,7 +2,7 @@ import { docInsideBody, droppedCalls, duplicateDeclarations, duplicateFunctions,
 import { CommandSink } from "../checks/commandTerminal";
 import { CheckConfig, CheckResult, runCheck } from "../checks/runner";
 import { withAssertNotes } from "../checks/failures";
-import { ProjectFiles } from "../tools/sandbox";
+import { ProjectFiles, readIfThere } from "../tools/sandbox";
 import { ToolCall } from "../tools/protocol";
 import { isSecretPath } from "../tools/policy";
 import { DATA_REMINDER, neutralize, restoreNeutralized, safeFileName, toolDataBlock } from "../context/untrusted";
@@ -199,7 +199,8 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         return { ok: true, output: hits.length ? [{ source: "search results", data: hits.join("\n") }, partial] : `No matches for '${call.query}'.${partial}` };
       }
       case "write_file": {
-        const existing = await ctx.sandbox.readFile(call.path).catch(() => null);
+        // Null only when no file is there: one that cannot be read whole must not be replaced unseen (Gemini audit, F-11).
+        const existing = await readIfThere(ctx.sandbox, call.path);
         const before = /\.(c|m)?js$/i.test(call.path) ? existing : null;
         // Run 13, new-module-used: qwen wrote "\\n" in its JSON, so src/format.js became one line starting with
         // "//": the whole module was a comment, exported nothing, and the next task failed for 30 minutes.

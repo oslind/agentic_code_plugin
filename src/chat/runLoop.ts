@@ -648,7 +648,8 @@ export class RunLoop {
     // Let queued sub-agent messages land before the summary.
     await this.s.settle();
     signal.throwIfAborted();
-    await this.s.append(c.id, { author: "coordinator", runId: run.id, text: `Research finished.${await this.reports(run.id)}` });
+    // The reports are the sub-agents' words, so the coordinator model gets this entry as fenced data (Gemini audit, F-10).
+    await this.s.append(c.id, { author: "coordinator", runId: run.id, quoted: true, text: `Research finished.${await this.reports(run.id)}` });
     return run.id;
   }
 

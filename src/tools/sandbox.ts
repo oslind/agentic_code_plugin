@@ -3,14 +3,30 @@ import * as path from "path";
 import picomatch from "picomatch";
 import { hasControlChars, normalizeWorkspacePath } from "./paths";
 import { safeFileName } from "../context/untrusted";
-import { isProtectedPath, isSecretPath, isSensitivePath } from "./policy";
+import { isProtectedPath, isSecretPath } from "./policy";
 
 export class SandboxError extends Error {
+  /** Set when the reason is that nothing is at the path. */
+  missing?: boolean;
   constructor(message: string) {
     // Messages name paths, and a path can hold a line break: escaped like any file name shown to a model, so a
     // name cannot start a line of its own in a tool result.
     super(safeFileName(message));
     this.name = "SandboxError";
+  }
+}
+
+/**
+ * A file's text, or null when no file is there, and only then. Third audit of 0.7.0 (Gemini), F-11: every failed
+ * read used to count as "no file", so a file too large to read whole (over 16 MB) was drafted as a new file,
+ * accepting the draft overwrote it without a word, and Revert then deleted it. Any other failure is thrown.
+ */
+export async function readIfThere(files: { readFile(relPath: string): Promise<string> }, relPath: string): Promise<string | null> {
+  try {
+    return await files.readFile(relPath);
+  } catch (err) {
+    if ((err instanceof SandboxError && err.missing) || (err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
   }
 }
 
@@ -110,7 +126,9 @@ export class WorkspaceSandbox implements ProjectFiles {
       real = await fs.realpath(absolute);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      throw new SandboxError(code === "ENOENT" ? `'${shown}' does not exist` : `'${shown}' cannot be resolved (${code})`);
+      const failure = new SandboxError(code === "ENOENT" ? `'${shown}' does not exist` : `'${shown}' cannot be resolved (${code})`);
+      failure.missing = code === "ENOENT";
+      throw failure;
     }
     if (!this.contains(real)) {
       throw new SandboxError(`'${shown}' resolves outside the workspace`);
@@ -146,11 +164,14 @@ export class WorkspaceSandbox implements ProjectFiles {
     if (isProtectedPath(relPath) || isProtectedPath(realRel)) {
       throw new SandboxError(`'${relPath}' is protected and is never written`);
     }
-    // package.json, lockfiles, CI and git hooks have their own approval switch, which goes by the name of the change.
-    // A link with another name would slip past it, so such files are written only by their real name.
+    // Every rule about a change goes by the name it is drafted under: the files a sub-agent may change, the files the
+    // user said to keep, the approval for package.json and CI files, the hold on existing tests, and the name the
+    // user sees on the draft. Third audit of 0.7.0 (Gemini), F-04: a folder link inside the project (docs/ref -> ..)
+    // gave a file a second name that none of them matched, and only sensitive files were refused. A file is now
+    // written by its real path only (also when just the letter case differs, on disks that ignore case).
     const lexicalRel = normalizeWorkspacePath(relPath);
-    if (realRel !== lexicalRel && isSensitivePath(realRel) && !isSensitivePath(lexicalRel ?? "")) {
-      throw new SandboxError(`'${relPath}' links to '${realRel}', which needs your approval to change. Change it by its real name, '${realRel}'.`);
+    if (realRel.normalize("NFC") !== lexicalRel?.normalize("NFC")) {
+      throw new SandboxError(`'${relPath}' is another name for '${realRel}' (a link, or other letter case). Change the file by its real path, '${realRel}'.`);
     }
     return target;
   }

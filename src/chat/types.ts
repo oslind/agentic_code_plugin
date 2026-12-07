@@ -15,6 +15,11 @@ export interface ChatEntry {
   /** What the entry shows besides its text. A plan or outcome entry refers to a run. */
   kind?: "message" | "plan" | "outcome" | "error" | "spawn" | "report" | "research" | "answer" | "checks" | "approval" | "question" | "direct" | "review" | "consult" | "checkin" | "command" | "compact";
   runId?: string;
+  /**
+   * Set on a coordinator entry whose text holds what the coordinator did not write: sub-agent reports, a
+   * diagnosis' quoted lines. The coordinator model gets such an entry fenced, as data (see isRunNote).
+   */
+  quoted?: boolean;
   /** For agent entries: the task the sub-agent works on. */
   taskId?: string;
   agentName?: string;

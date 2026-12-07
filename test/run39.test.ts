@@ -74,7 +74,7 @@ describe("the verifier tries a diagnosed fix before handing it on (run 39, valid
     if (tmp) await fs.rm(tmp, { recursive: true, force: true });
   });
 
-  async function setup(replies: unknown[]) {
+  async function setup(replies: unknown[], trial: { allow?: boolean; commands?: boolean; userWords?: string } = {}) {
     tmp = await fs.mkdtemp(path.join(os.tmpdir(), "run39-"));
     const root = path.join(tmp, "project");
     await fs.mkdir(path.join(root, "src"), { recursive: true });
@@ -87,8 +87,11 @@ describe("the verifier tries a diagnosed fix before handing it on (run 39, valid
     await tasks.save(run);
     const appended: { tag?: string; text: string; kind?: string }[] = [];
     const seen: ChatMessage[][] = [];
+    const cards: { kind?: string; text: string; preview?: string; rememberable?: boolean; draftCount?: number }[] = [];
     const session = {
-      host: { openFolder: async () => root, scratchLinkDirs: () => [], permissions: () => ({ editFiles: true, sensitiveFiles: false, commands: false }), terminal: () => undefined, log: () => undefined },
+      host: { openFolder: async () => root, scratchLinkDirs: () => [], permissions: () => ({ editFiles: true, sensitiveFiles: false, commands: trial.commands ?? false }), terminal: () => undefined, log: () => undefined },
+      // Gemini audit of 0.7.0, F-01: with "Run commands" off, each trial is asked about first.
+      waitFor: async (_c: string, e: (typeof cards)[number]) => (cards.push(e), { entry: e, decision: { kind: trial.allow === false ? "deny" : "allow" } }),
       tasks,
       conversations: {},
       allowedFor: () => ({ allows: () => true, stale: () => false, remember: () => undefined, allowsBySwitch: () => false, rememberSwitch: () => undefined }),
@@ -104,8 +107,8 @@ describe("the verifier tries a diagnosed fix before handing it on (run 39, valid
       evidence: "",
       broken: [{ line: "node test.js", output: "FAIL default target is 21: Invalid mode\nFAIL average of three", before: "FAIL average of three" }],
     };
-    const note = await (verifier as unknown as { diagnoseBroken(...a: unknown[]): Promise<string> }).diagnoseBroken("c", root, run.id, v, "Make targetTemp throw an Error for any mode other than no mode, 'day' or 'night'.", new AbortController().signal);
-    return { note, seen, appended, root };
+    const note = await (verifier as unknown as { diagnoseBroken(...a: unknown[]): Promise<string> }).diagnoseBroken("c", root, run.id, v, trial.userWords ?? "Make targetTemp throw an Error for any mode other than no mode, 'day' or 'night'.", new AbortController().signal);
+    return { note, seen, appended, root, cards };
   }
   const reply = (line: string) => ({ causes: [{ path: FILE.path, quote: CHECK.trim(), kind: "added", why: "It throws when no mode is given.", fix: "Let no mode through.", line }] });
 
@@ -126,6 +129,42 @@ describe("the verifier tries a diagnosed fix before handing it on (run 39, valid
     const { note, seen } = await setup([reply(RIGHT)]);
     expect(seen).toHaveLength(1);
     expect(note).toMatch(/the failing command no longer fails\. Use exactly this line/);
+  });
+
+  describe("third audit of 0.7.0 (Gemini), F-01: the trial runs a line the model just wrote", () => {
+    it("asks before each trial when Run commands is off, shows the line, and offers nothing to remember", async () => {
+      const { cards, appended } = await setup([reply(RIGHT)]);
+      expect(cards).toHaveLength(1);
+      expect(cards[0]).toMatchObject({ kind: "approval", draftCount: 1 });
+      expect(cards[0]!.rememberable).toBeUndefined();
+      expect(cards[0]!.preview!.split("\n")).toEqual([FILE.path, `- ${CHECK.trim()}`, `+ ${RIGHT.trim()}`]);
+      expect(cards[0]!.text).toMatch(/run `node test\.js` on a copy of the project with all drafts and the one line below changed in src\/thermostat\.js/);
+      expect(cards[0]!.text).toMatch(/written by the model from the failing output/);
+      expect(cards[0]!.text).toMatch(/that copy is not a sandbox/);
+      expect(appended.filter((e) => e.tag === "fix trial")).toHaveLength(1);
+    });
+
+    it("tries nothing when the user says no, and hands the fix on as untried", async () => {
+      const { note, seen, cards, appended } = await setup([reply(RIGHT)], { allow: false });
+      expect(cards).toHaveLength(1);
+      expect(seen).toHaveLength(1);
+      expect(appended.filter((e) => e.tag === "fix trial")).toEqual([]);
+      expect(note).toContain("Let no mode through");
+      expect(note).not.toMatch(/Tried by code/);
+    });
+
+    it("runs without a card when Run commands is on", async () => {
+      const { note, cards } = await setup([reply(RIGHT)], { commands: true });
+      expect(cards).toEqual([]);
+      expect(note).toMatch(/the failing command no longer fails\. Use exactly this line/);
+    });
+
+    it("tries nothing, and asks nothing, in a file the user said not to change", async () => {
+      const { note, cards, appended } = await setup([reply(RIGHT)], { userWords: "Make targetTemp throw an Error for other modes. Do not change src/thermostat.js." });
+      expect(cards).toEqual([]);
+      expect(appended.filter((e) => e.tag === "fix trial")).toEqual([]);
+      expect(note).not.toMatch(/Tried by code/);
+    });
   });
 
   it("says by rule that a fix does not work when the second diagnosis has nothing better", async () => {
