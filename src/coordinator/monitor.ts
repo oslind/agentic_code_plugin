@@ -97,6 +97,26 @@ interface Tracked {
 
 const RECENT = 8;
 
+/**
+ * Comparison run of 2026-12-07 (tomlkit, attempt 4): a check-in on a task's second attempt said "after 58 of at most
+ * 30 steps", and that attempt was stopped at its first check-in, three minutes in, because of a note the first
+ * attempt had been sent. An attempt is a new sub-agent with none of the earlier one's conversation, so what is
+ * counted for one attempt starts again with the next: its steps, drafts, failed checks, questions, and the notes
+ * it was sent ("stop" needs a note that this attempt got). What the coordinator already looked into stays as it
+ * is: each kind of trouble is looked into at most once per task, however many attempts it takes.
+ */
+function startsAgain(t: Tracked): void {
+  t.turns = 0;
+  t.lastLookTurn = 0;
+  t.steps = [];
+  t.drafts = new Set();
+  t.writes = 0;
+  t.checksFailed = 0;
+  t.questions = 0;
+  t.notes = 0;
+  t.guess = undefined;
+}
+
 function callLabel(call: Record<string, unknown> | undefined, tool: string): string {
   if (!call) return tool;
   for (const key of ["path", "glob", "query", "name", "question"]) {
@@ -159,8 +179,10 @@ export class AgentMonitor {
     const data = event.data ?? {};
     switch (event.type) {
       case "status":
-        // A new attempt or fix round starts over: earlier steps say little about it.
+        // A fix round goes on within the same budget of steps; the earlier steps say little about it.
         if (event.message === "running") t.steps = [];
+        // Back in the queue: the next attempt starts from nothing, with its whole budget of steps.
+        if (event.message === "pending") startsAgain(t);
         return;
       case "tool_call": {
         const call = data.call as Record<string, unknown> | undefined;
