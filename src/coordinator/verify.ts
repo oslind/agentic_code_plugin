@@ -5,6 +5,7 @@ import { toPlainText } from "../checks/terminalText";
 import { estimateTokens, truncateToTokens } from "../context/budget";
 import { dataBlock, DATA_REMINDER, DATA_RULE } from "../context/untrusted";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
+import { changeFact } from "./runFacts";
 import { draftProblemsOf } from "../changes/moduleStyle";
 import { AcceptanceRun, unmetWhy } from "./acceptance";
 import { BehaviourDiff, diffLine, explainedBy, giveLine, NewResult, unaccountedDiffs } from "./probe";
@@ -88,7 +89,7 @@ export interface VerifyTask {
    * When set and the task drafted a file, the verifier is shown these and not the report: a report is a claim,
    * and run 20 was verified from a report that named a test line the drafts no longer had.
    */
-  facts?: { drafted: string[]; commands: string[] };
+  facts?: { drafted: string[]; commands: string[]; measured?: string[] };
   /** Set for a task of the latest round that did not finish, with why. */
   unfinished?: string;
   /** Set for a task of the latest round whose review did not accept its drafts, with the review's feedback. Untrusted. */
@@ -105,6 +106,8 @@ export interface VerifyContext {
   /** What the coordinator asked the sub-agents to do. */
   request: string;
   tasks: VerifyTask[];
+  /** The drafted files that are documents, when the run also drafted files that are not: what they say of the work is checked against the records. Paths are model-chosen. */
+  documents?: string[];
   /** Every draft of the run as diffs, from draftsForReview(). Untrusted. */
   drafts: string;
   /** The checks that ran on all drafts together. Empty when none are set up. Their names come from settings: untrusted. */
@@ -448,13 +451,22 @@ export function buildVerifyMessages(ctx: VerifyContext, contextWindow: number): 
     if (t.facts?.drafted.length) {
       // Recorded by the plugin, so nothing here is the sub-agent's word for it.
       const ran = t.facts.commands.length ? `\nCommands it ran: ${t.facts.commands.slice(0, 6).join("; ")}` : "\nCommands it ran: none";
-      evidence.push(dataBlock(`task ${i + 1} (${t.status}): its title, and what the plugin recorded of its work`, `${title}\nFiles it drafted: ${t.facts.drafted.slice(0, 12).join("; ")}${ran}${review}`));
+      const measured = t.facts.measured?.length ? `\nMeasured in those drafts: ${t.facts.measured.slice(0, 6).join(" ").slice(0, 400)}` : "";
+      evidence.push(dataBlock(`task ${i + 1} (${t.status}): its title, and what the plugin recorded of its work`, `${title}\nFiles it drafted: ${t.facts.drafted.slice(0, 12).join("; ")}${measured}${ran}${review}`));
     } else {
       // Nothing was drafted, so its own account is all there is: a claim to weigh, never evidence of a change.
       const none = t.facts ? "\nChecked by rule: this task drafted no file." : "";
       evidence.push(dataBlock(`task ${i + 1} (${t.status}): its title and its sub-agent's report`, `${title}${none}\nReport: ${fit(t.summary, each) ?? "(no report)"}${review}`));
     }
   });
+  // A drafted document that tells of the request's own work is held to what was recorded of that work, not to the
+  // reports it was written from (comparison on tomlkit: CHANGES.md named three refactorings the drafts did not hold).
+  const docs = (ctx.documents ?? []).slice(0, 3);
+  if (docs.length) {
+    evidence.push(
+      `Checked by rule: this request drafted ${docs.length === 1 ? "a document" : "documents"} (${docs.map((d) => d.replace(/\s+/g, " ").slice(0, 80)).join(", ")}) and also changed other files. Where such a document says what this request changed, in which file, or how a command ended, the statement must be shown by what the plugin recorded for the tasks above or by the drafts below. One that is not shown (a change the drafts do not hold, a file that has no draft, a result that no command printed) goes into "missing", with the statement and what the records show instead.`,
+    );
+  }
   evidence.push(dataBlock("all drafts of the run", fit(ctx.drafts, 3000) ?? "(no drafts: no files were changed)"));
   if (ctx.noDrafts && ctx.unchangedFiles?.trim()) evidence.push(`Checked by rule: no file was changed. "done" is only right when these files already do what the user asked; copy the line that shows it.\n${dataBlock("the files the request names, as they are now (unchanged)", fit(ctx.unchangedFiles, 2500) ?? "")}`);
   ctx.checks.forEach((c, i) => {
@@ -701,7 +713,13 @@ export function taskFacts(
     const d = e.data ?? {};
     last.set(line, d.timedOut ? "timed out" : d.passed ? "exit code 0" : typeof d.code === "number" ? `failed, exit code ${d.code}` : "did not run");
   }
-  return { drafted, commands: [...last].map(([line, how]) => `\`${line}\` ${how}`) };
+  // For code, which functions and classes each draft adds, removes or changes (coordinator/runFacts.ts): a report
+  // that says "refactored" next to "no function or class was added, removed or changed" is a claim, not a change.
+  const measured = [...newest.values()].flatMap((c) => {
+    const f = changeFact(c);
+    return f.detail ? [`${c.path}: ${f.detail}`] : [];
+  });
+  return { drafted, commands: [...last].map(([line, how]) => `\`${line}\` ${how}`), ...(measured.length ? { measured } : {}) };
 }
 
 /** ": <first failure line>" of a command's output, for a missing-work item. */
@@ -1006,7 +1024,7 @@ function guardByRules(
     // caught, the fix-up plan's one task was for the old average failure, and a task for a file the missing work does
     // not name is left out (offTargetTasks), so nothing was put back.
     ...unasked.slice(0, 3).map((x) => `Not tied to the request: ${diffLine(x, 120)}.${x.file ? ` The function is in ${x.file}.` : ""} Nothing in the user's words was found to ask for this. If the request does ask for it, keep it and say which words do; otherwise put back what the code did without the drafts, keeping every change the request does ask for.`),
-    ...madeUp.slice(0, 2).map((u) => `Not from the request or the project: ${u.path} adds ${u.numbers.length === 1 ? "the number" : "the numbers"} ${u.numbers.join(", ")} (${u.lines.slice(0, 2).join(" | ").slice(0, 160)}). A value must come from the project's files or the user's words: read the files the value is about and use what they hold, or say which words of the request give it.`),
+    ...madeUp.slice(0, 2).map((u) => `Not from the request or the project: ${u.path} adds ${u.numbers.length === 1 ? "the number" : "the numbers"} ${u.numbers.join(", ")} (${u.lines.slice(0, 2).join(" | ").slice(0, 160)}). A value must come from the project's files, the user's words or what a command of this request printed: read the files the value is about and use what they hold, copy the line a command printed, or say which words of the request give it.`),
   ];
   // Run 20, rename-everywhere: three verdicts were "done" with every part met and shown in the drafts, and each was
   // overruled because a task's review had not accepted its drafts (it wanted another task's file changed; a fix-up

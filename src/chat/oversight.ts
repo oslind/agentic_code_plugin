@@ -2,6 +2,7 @@ import { checkCitations, citationFeedback } from "../context/citations";
 import { TaskStore } from "../state/taskStore";
 import { unaskedFixes } from "../coordinator/verify";
 import { WorkspaceSandbox } from "../tools/sandbox";
+import { hasFacts, measureRun, runFactsText, writesDocumentsOnly } from "../coordinator/runFacts";
 import { draftProblemsOf } from "../changes/moduleStyle";
 import { PendingChange, Run, RunEvent, Task } from "../state/types";
 import { ConversationStore } from "./conversationStore";
@@ -349,6 +350,8 @@ export class Oversight {
       const c = await this.conversations.load(conversationId);
       const run = await this.tasks.load(runId);
       const scope = runScope(c.entries, runId);
+      // A document about the work is read against the work as the extension measured it (coordinator/runFacts.ts).
+      const facts = !research && writesDocumentsOnly(task.fileScope) ? measureRun(run, await this.tasks.readLog(runId).catch(() => []), task.id) : undefined;
       let result;
       try {
         result = await reviewSubAgentResult(
@@ -363,6 +366,7 @@ export class Oversight {
             team: this.supervised.get(runId)?.monitor.teamStatus(run.tasks, task.id, this.reviewOf(runId)),
             conventions: conventionsText(await this.host.skills?.(c.workspaceRoot).catch(() => undefined)),
             declined: [...this.s.deniedFor(runId)],
+            ...(facts && hasFacts(facts) ? { measured: runFactsText(facts, 2000) } : {}),
             round,
             final,
           },

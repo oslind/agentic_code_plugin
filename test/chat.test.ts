@@ -607,6 +607,40 @@ describe("ChatController", () => {
     expect(entries[1]).toMatch(/^not accepted: Reviewed "Add model"'s result and it still falls short[\s\S]*Its drafts wait for you under Changes and are not written automatically/);
   });
 
+  it("reviews a document about the work against the work as the extension measured it (tomlkit comparison, the rerun)", async () => {
+    await fs.mkdir(path.join(dir, "ws"), { recursive: true });
+    const verdicts: unknown[] = [];
+    const withReport = JSON.stringify({
+      tasks: [
+        { id: "add-model", title: "Add model", instructions: "Create src/model.py with a User class.", dependsOn: [], fileScope: ["src/model.py"] },
+        { id: "add-api", title: "Write the changes file", instructions: "Write CHANGES.md: what was changed and how the tests ended.", dependsOn: ["add-model"], fileScope: ["CHANGES.md"] },
+      ],
+    });
+    const sendBack = JSON.stringify({ thought: "The document says an API was added; the facts list one file.", verdict: "revise", feedback: "CHANGES.md says the API was added, but only src/model.py has a draft. Say what was measured." });
+    const accept = JSON.stringify({ thought: "The class is there.", verdict: "accept", feedback: "Model added." });
+    const { controller, provider } = setup([turn("On it.", "plan", "Add a User model and report."), withReport, sendBack, accept], "act", {
+      reviewRounds: 1,
+      during: async (hooks, runId, store) => {
+        await store.addChanges(runId, [{ path: "src/model.py", taskId: "add-model", original: null, proposed: "class User:\n    def name(self):\n        pass\n", status: "pending" }]);
+        await store.log({ runId, taskId: "add-model", type: "command", message: "pytest -q", data: { command: "pytest -q", passed: true, code: 0, output: "...\n3 passed in 0.02s" } });
+        const run = await store.load(runId);
+        const signal = new AbortController().signal;
+        verdicts.push(await hooks.reviewResult?.(run.tasks.find((t) => t.id === "add-api")!, "Wrote CHANGES.md.", "## CHANGES.md\nNew file:\n+ Added the User model and the API.", signal));
+        verdicts.push(await hooks.reviewResult?.(run.tasks.find((t) => t.id === "add-model")!, "Added the model.", "## src/model.py\nNew file:\n+ class User:", signal));
+      },
+    });
+    await controller.send("add users and report");
+    const reviews = provider.requests.filter((r) => r.messages[0]!.content.startsWith("You are the coordinator of a team of coding sub-agents. You gave each one a task."));
+    expect(reviews).toHaveLength(2);
+    const user = reviews[0]!.messages[1]!.content;
+    expect(user).toMatch(/What this request has changed so far, measured by the extension from the drafts and the run's own log\. These are facts, not a report:\n<untrusted_data source="what the request has changed so far, measured">\nFiles this request has changed so far \(1\):\n- src\/model\.py \(waiting for review\): new file, 3 lines\. It declares `User` \(3 lines\), `User\.name` \(2 lines; no body, only `pass`\)\.\nNo other file of the project was changed\./);
+    expect(user).toContain("- `pytest -q`: exit code 0. Its last line: 3 passed in 0.02s");
+    expect(verdicts[0]).toMatchObject({ accept: false, outcome: "sent_back", feedback: expect.stringContaining("only src/model.py has a draft") });
+    // The review of a task that writes code is as it was.
+    expect(reviews[1]!.messages[1]!.content).not.toContain("measured by the extension");
+    expect(verdicts[1]).toMatchObject({ accept: true, outcome: "accepted" });
+  });
+
   it("tells a researcher what the user asked, word for word, when the coordinator's question is only a file name (run 55)", async () => {
     await fs.mkdir(path.join(dir, "ws", "src"), { recursive: true });
     await fs.writeFile(path.join(dir, "ws", "src", "convert.js"), "function toCelsius(f) {\n  return ((f - 32) * 5) / 9;\n}\nmodule.exports = { toCelsius };\n");

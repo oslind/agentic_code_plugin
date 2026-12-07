@@ -22,6 +22,7 @@ import { roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarg
 import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
+import { hasFacts, measureRun, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly } from "./runFacts";
 import { commandEventData, ContextNote, CoordinatorReply, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
 import { DraftsNow, draftsOf } from "../changes/draftsNow";
 
@@ -260,6 +261,22 @@ export class Orchestrator {
       return `- [report from sub-agent "${t.title}"] ${said.length > each ? `${said.slice(0, each)} [… cut: no room in the context window]` : said}`;
     });
     if (reports.length) parts.push({ name: "the reports of the tasks it builds on", priority: 60, text: untrustedSection("The tasks you build on are done. Their reports:", "reports from the tasks you build on", reports.join("\n")) });
+    // A task that writes a document gets the work so far as the extension measured it, not only as the reports tell
+    // it (coordinator/runFacts.ts): what each draft changes, how each command last ended, which tasks failed.
+    if (writesDocumentsOnly(task.fileScope)) {
+      const facts = measureRun(run, await this.o.store.readLog(this.o.runId).catch(() => []), task.id);
+      if (hasFacts(facts)) {
+        parts.push({
+          name: "what the request has changed so far, measured",
+          priority: 75,
+          text: untrustedSection(
+            "What this request has changed so far, measured by the extension from the drafts and the run's own log. These are facts; a report is a sub-agent's own account. Where your document says what was changed, in which files, or how a command ended, write only what these facts show, with each file's path as it is written here. Where a report says more than the facts show, the facts are right: say what was measured, and say plainly what was not done:",
+            "what the request has changed so far, measured",
+            runFactsText(facts, digestChars(this.o.provider.contextWindow, HEAD_SHARE * 0.2)),
+          ),
+        });
+      }
+    }
     // Run 6: another sub-agent's draft that cannot load was in this one's files, and its tests failed on it.
     const broken = moduleStyleProblems((run.changes ?? []).filter((c) => c.status === "pending" && c.taskId !== task.id), await moduleStyleOf(this.root));
     if (broken.length) {
@@ -499,7 +516,10 @@ export class Orchestrator {
               void this.log("compare_failed", (err as Error).message, task.id);
               return [];
             });
-            return this.o.reviewResult!(task, summary, draftsForReview(overlay.pending(task.id), undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(overlay.pending(task.id), (p) => overlay.readFile(p))), signal, skip, overlay.pending(task.id), added);
+            const mine = overlay.pending(task.id);
+            // A drafted document's file paths, looked up in the project with every draft in it.
+            const noted = mine.some((c) => writesDocumentsOnly([c.path])) ? pathHints(pathsNotThere(mine, await overlay.listFiles("**", 5000).catch(() => []))) : [];
+            return this.o.reviewResult!(task, summary, draftsForReview(mine, undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(mine, (p) => overlay.readFile(p)), noted), signal, skip, mine, added);
           }),
         doneWhen: mine.length ? doneWhen : undefined,
         draftsNow: () => overlay.pending(task.id),

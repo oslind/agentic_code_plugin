@@ -26,6 +26,7 @@ import { commandEventData } from "../worker/worker";
 import { draftsForReview, leftoverRename, renameLeftovers, renamesEverywhere } from "../coordinator/review";
 import { filesMentioning } from "../context/outline";
 import { conventionFilesOf, conventionsText } from "../skills/catalog";
+import { commandOutputs, pathHints, pathsNotThere, writesDocumentsOnly } from "../coordinator/runFacts";
 import { aboutOldFailures, AnswerCheck, checkAnswer, claimOf, factsOnlyVerification, fixUpNotes, fixUpRequest, MANUAL_REVIEW, asksForFix, renameChecks, stillUnknown, taskFacts, unmetVerification, Verification, VerifyContext, verifyRoundLimit, verifyRun, VerifyTask } from "../coordinator/verify";
 import { behaviourDiffs, newCalls, newResults, PROBE_FILE, probeCalls, ProbeFile, probeScript, programDiffs, programVariants, parseProbeOutput, renamedCalls } from "../coordinator/probe";
 import { unsourcedNumbers } from "../coordinator/sourced";
@@ -438,7 +439,10 @@ export class Verifier {
     const catalog = await this.host.skills?.(workspaceRoot).catch(() => undefined);
     // What the code does differently with the drafts, found by calling it (coordinator/probe.ts), and the numbers
     // the drafts add from nowhere (coordinator/sourced.ts). Runs 57 and 58: six wrong results passed a reading.
-    const probed = await this.behaviourOf(conversationId, workspaceRoot, runId, run, newest, said, signal);
+    // What the request's own commands printed is a source for a number too: a results file that quotes the tests'
+    // real summary line is not making the count up, and one whose count no command printed is.
+    const printed = [...commandOutputs(events), ...results.filter((r) => !r.skipped).map((r) => r.output), ...ranChecks.map((a) => a.output ?? "")].filter((t) => t.trim());
+    const probed = await this.behaviourOf(conversationId, workspaceRoot, runId, run, newest, said, signal, printed);
     // A passing check that asks a renamed function for a new value asked for what a rename does not change (run 64,
     // rename-everywhere): it is set aside for this round and the ones after, and its part is read only.
     const acceptance = renameChecks(ranChecks, probed.behaviour);
@@ -451,9 +455,10 @@ export class Verifier {
       userMessages: userMessagesOf(runScope(c.entries, runId)),
       request: run.request,
       tasks,
-      drafts: draftsForReview([...newest.values()], undefined, await moduleStyleOf(workspaceRoot), await this.testText(workspaceRoot, run.changes ?? []), said, [...(await this.renameLeftovers(workspaceRoot, run.changes ?? [], said, newest)), ...(await this.importProblems(workspaceRoot, run.changes ?? [], newest)), ...lostExports([...newest.values()], said), ...changedExportShape([...newest.values()], said), ...droppedImports([...newest.values()])]),
+      drafts: draftsForReview([...newest.values()], undefined, await moduleStyleOf(workspaceRoot), await this.testText(workspaceRoot, run.changes ?? []), said, [...(await this.renameLeftovers(workspaceRoot, run.changes ?? [], said, newest)), ...(await this.importProblems(workspaceRoot, run.changes ?? [], newest)), ...lostExports([...newest.values()], said), ...changedExportShape([...newest.values()], said), ...droppedImports([...newest.values()])], await this.pathHints(workspaceRoot, newest)),
       checks: results,
       round,
+      ...([...newest.keys()].some((f) => !writesDocumentsOnly([f])) && [...newest.keys()].some((f) => writesDocumentsOnly([f])) ? { documents: [...newest.keys()].filter((f) => writesDocumentsOnly([f])) } : {}),
       fileTree: await this.host.fileTree(workspaceRoot, signal).catch(() => undefined),
       findings: researchFindings(runScope(c.entries, runId)),
       findingsCode: await this.findingsCode(workspaceRoot, researchEntries(runScope(c.entries, runId)).map((e) => e.text).join("\n")),
@@ -865,6 +870,18 @@ export class Verifier {
   }
 
   /** The project's own test command (package.json, pytest, cargo...), found the way suggested checks are. */
+  /** File paths the run's drafted documents name that the project (with the drafts) does not have: for the reader. */
+  private async pathHints(workspaceRoot: string, newest: Map<string, PendingChange>): Promise<string[]> {
+    const drafts = [...newest.values()];
+    if (!drafts.some((c) => writesDocumentsOnly([c.path]))) return [];
+    try {
+      const project = await WorkspaceSandbox.create(workspaceRoot);
+      return pathHints(pathsNotThere(drafts, await project.listFiles("**", 5000)));
+    } catch {
+      return [];
+    }
+  }
+
   private async testCommand(workspaceRoot: string): Promise<string | undefined> {
     try {
       const sandbox = await WorkspaceSandbox.create(workspaceRoot);
@@ -1068,7 +1085,7 @@ export class Verifier {
    * script is written into the copies only. With it, the numbers the drafts add that are in neither the user's
    * words nor the project (VerifyContext.unsourced). Nothing here calls a model.
    */
-  async behaviourOf(conversationId: string, workspaceRoot: string, runId: string, run: Run, newest: Map<string, PendingChange>, said: string, signal: AbortSignal): Promise<Pick<VerifyContext, "behaviour" | "gives" | "unsourced">> {
+  async behaviourOf(conversationId: string, workspaceRoot: string, runId: string, run: Run, newest: Map<string, PendingChange>, said: string, signal: AbortSignal, printed: string[] = []): Promise<Pick<VerifyContext, "behaviour" | "gives" | "unsourced">> {
     if (!newest.size || !this.host.delegationLimits().verify) return {};
     const root = await this.host.openFolder(workspaceRoot);
     if (!root) return {};
@@ -1088,7 +1105,7 @@ export class Verifier {
       // Without the project's texts the lookup has only the user's words and the originals: it says more, never less.
     }
     for (const c of drafted) if (c.original !== null) texts.push(c.original);
-    const unsourced = unsourcedNumbers(drafted, [said, ...texts]);
+    const unsourced = unsourcedNumbers(drafted, [said, ...texts, ...printed]);
     // The checks written from the user's words call the code with the inputs the user named (targetTemp('away')): those
     // calls are probed too, so a program's change for that input has the call's change behind it (explainedBy).
     const sources = [...texts, ...drafted.map((c) => c.proposed), ...(run.acceptance ?? []).flatMap((a) => (a.script?.code ? [a.script.code] : []))];

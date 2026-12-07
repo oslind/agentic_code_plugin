@@ -8,7 +8,9 @@ import { PendingChange } from "../state/types";
  * of them, passed it. Nothing compared the numbers in the document with the code.
  *
  * This is a lookup, not a reading and not a rule about documents: every number a draft adds is looked for in the
- * user's words and in the project as it was. A number found in neither is a fact for the reader ("the drafts hold
+ * user's words, in the project as it was, and in what the request's own commands printed (comparison on tomlkit,
+ * 2026-12-07: a results file may quote "801 passed, 1 skipped", which is in no file; without the commands' output
+ * as a source the honest count was "from nowhere" and "all tests passed" was not). A number found in neither is a fact for the reader ("the drafts hold
  * 22 and 15, which are in neither your request nor the project") and must be accounted for like a behaviour
  * difference; one the verifier cannot tie to the request is missing work. A number the request implies (17 for
  * "4 degrees instead of 3" below 21) is for the verifier to tie to the request; the lookup does not guess.
@@ -94,7 +96,7 @@ export function unsourcedNumbers(changes: Pick<PendingChange, "path" | "original
 
 /** One line per file, for the reader and the user. */
 export function unsourcedLine(u: Unsourced): string {
-  return `${u.path} has ${u.numbers.length === 1 ? "the number" : "the numbers"} ${u.numbers.join(", ")}, found in neither the request nor the project before the work (in: ${u.lines.slice(0, 3).join(" | ")})`;
+  return `${u.path} has ${u.numbers.length === 1 ? "the number" : "the numbers"} ${u.numbers.join(", ")}, found in neither the request, the project before the work, nor the output of a command of this request (in: ${u.lines.slice(0, 3).join(" | ")})`;
 }
 
 const squeeze = (t: string) => t.replace(/\s+/g, "").toLowerCase();

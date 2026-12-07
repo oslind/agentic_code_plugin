@@ -1,4 +1,5 @@
 import { escapeRegExp } from "../context/outline";
+import { changeFact, keptDrafts } from "../coordinator/runFacts";
 import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
 import { planRequest, planSizedMessage } from "../coordinator/planner";
@@ -1015,6 +1016,12 @@ export class RunLoop {
     const of = (status: string, aside = false) => [...new Set(changes.filter((ch) => ch.status === status && !!ch.setAside === aside).map((ch) => ch.path))];
     // The commands whose latest run in this request failed: given to the model, and named by rule if it leaves one out.
     const failed = failedCommandsOf(runScope(c.entries, run.id));
+    // What each task's kept drafts change, measured: the reply is written from the reports, and a report can say more.
+    const measured = new Map<string, string[]>();
+    for (const ch of keptDrafts(changes)) {
+      const f = changeFact(ch);
+      measured.set(ch.taskId, [...(measured.get(ch.taskId) ?? []), `${ch.path}: ${f.text}`]);
+    }
     const result = await summarizeRun(
       this.s.coordinatorProvider(workspaceRoot),
       {
@@ -1025,6 +1032,7 @@ export class RunLoop {
           status: outcome.blocked.includes(t.id) ? "did not start" : t.status.replace("_", " "),
           text: t.summary ?? (t.error ? `No report: ${t.error}` : ""),
           files: [...new Set(changes.filter((ch) => ch.taskId === t.id && ch.status !== "rejected").map((ch) => ch.path))],
+          ...(measured.has(t.id) ? { measured: measured.get(t.id)!.slice(0, 6) } : {}),
         })),
         drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected"), setAside: of("rejected", true) },
         failedCommands: failed,

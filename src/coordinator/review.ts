@@ -7,6 +7,7 @@ import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { assignmentBlock } from "./assignment";
 import { matchesAny, normalizeWorkspacePath } from "../tools/paths";
 import { ChatMessage, ModelProvider } from "../providers/types";
+import { hollowHints } from "./runFacts";
 import { PendingChange } from "../state/types";
 
 /**
@@ -119,6 +120,11 @@ export interface ReviewContext {
   conventions?: string;
   /** Commands the user declined in this run. A fact. */
   declined?: string[];
+  /**
+   * For a task whose files are documents: what the request has changed so far, measured by the extension
+   * (coordinator/runFacts.ts). Paths, command lines and output in it are model- or project-written: fenced.
+   */
+  measured?: string;
   /** Times it was already sent back in this task. */
   round: number;
   /** Set when it cannot be sent back this time, and why. A "revise" then goes to the user instead. */
@@ -148,7 +154,7 @@ Reply with JSON only. Examples:
 const REPLY_RESERVE = 1024;
 
 /** A sub-agent's drafts as compact diffs for the reviewer, longest files cut first. */
-export function draftsForReview(changes: Pick<PendingChange, "path" | "original" | "proposed">[], maxChars = 6000, style?: ModuleStyle, tests?: string, said?: string, extra: string[] = []): string {
+export function draftsForReview(changes: Pick<PendingChange, "path" | "original" | "proposed">[], maxChars = 6000, style?: ModuleStyle, tests?: string, said?: string, extra: string[] = [], noted: string[] = []): string {
   if (changes.length === 0) return "";
   const per = Math.max(600, Math.floor(maxChars / changes.length));
   const parts = changes.map((c) => {
@@ -170,6 +176,11 @@ export function draftsForReview(changes: Pick<PendingChange, "path" | "original"
     ...changes.flatMap((c) => [...halfIndexHints(c.path, c.proposed), ...exportStyleHints(c.path, c.original, c.proposed)]),
     ...unaskedFunctionChanges(changes, said),
     ...droppedCalls(changes, said),
+    // A function a draft adds that does nothing when called (comparison on tomlkit: "Split parser.py into tokenizer
+    // and parser" was a new file whose `tokenize` had the body `pass`, and three reviews accepted the report).
+    ...hollowHints(changes),
+    // And what the caller looked up, such as a file path a drafted document names that the project does not have.
+    ...noted,
     ...(untested.length ? [`No test file mentions ${untested.join(", ")}, so a passing test command says nothing about ${untested.length === 1 ? "it" : "them"}. Only a command that called ${untested.length === 1 ? "it" : "them"} (for example node -e) shows ${untested.length === 1 ? "it" : "them"} working; never say the tests checked ${untested.length === 1 ? "it" : "them"}.`] : []),
   ];
   const withHints = hints.length ? `${text}\n\nChecked by rule, look at these before you accept:\n${hints.map((h) => `- ${h}`).join("\n")}` : text;
@@ -431,6 +442,14 @@ export function buildReviewMessages(ctx: ReviewContext, contextWindow: number): 
   const team = fit(ctx.team, 600);
   if (team) notes.push(dataBlock("what the other sub-agents are doing", team));
   if (notes.length) parts.push(`Your notes:\n${DATA_RULE}\n${notes.join("\n")}`);
+
+  // A document about the work is checked against the work as measured, not against the reports it was written from.
+  const measured = a.research ? undefined : fit(ctx.measured, 700);
+  if (measured) {
+    parts.push(
+      `What this request has changed so far, measured by the extension from the drafts and the run's own log. These are facts, not a report:\n${dataBlock("what the request has changed so far, measured", measured)}\nThis sub-agent's drafts are a document. Where the document says what was changed, in which files, or how a command ended, compare each such statement with these facts. A statement the facts do not show (a change that is not listed, a file that has no draft, a result no command printed) is "revise": quote the statement and give the fact. A document that says plainly what was not done is right.`,
+    );
+  }
 
   // Fixed source labels: the title is model-written and stays inside the fence above.
   const result: string[] = [dataBlock("the sub-agent's report", fit(ctx.summary, 1000) ?? "(empty report)")];
