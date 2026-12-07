@@ -5,6 +5,7 @@ import { assignmentBlock } from "./assignment";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { ChatMessage, ModelProvider } from "../providers/types";
 import { RunEvent, Task } from "../state/types";
+import { ToolCall, WRITE_TOOLS } from "../tools/protocol";
 
 /**
  * How the coordinator keeps tabs on its sub-agents. Every step a sub-agent
@@ -155,7 +156,7 @@ export class AgentMonitor {
         const call = data.call as Record<string, unknown> | undefined;
         t.turns++;
         if (event.message === "ask_coordinator") t.questions++;
-        if (event.message === "write_file" || event.message === "replace_in_file" || event.message === "insert_lines") t.writes++;
+        if (WRITE_TOOLS.has(event.message as ToolCall["tool"])) t.writes++;
         if (typeof data.thought === "string" && !t.guess && event.message !== "ask_coordinator" && event.message !== "finish" && GUESSING.test(data.thought)) {
           t.guess = data.thought.replace(/\s+/g, " ").slice(0, 300);
         }
@@ -171,7 +172,7 @@ export class AgentMonitor {
         const lastStep = t.steps.at(-1);
         if (lastStep && !lastStep.denied) {
           lastStep.denied = true;
-          if (/^(write_file|replace_in_file|insert_lines)\b/.test(lastStep.label)) t.writes = Math.max(0, t.writes - 1);
+          if (WRITE_TOOLS.has(lastStep.label.split(" ")[0] as ToolCall["tool"])) t.writes = Math.max(0, t.writes - 1);
         }
         return;
       }

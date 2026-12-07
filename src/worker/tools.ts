@@ -245,6 +245,21 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         await ctx.sandbox.writeFile(call.path, edited);
         return { ok: true, output: draftNote(call.path, `${added.length} line(s) inserted at line ${call.line}`) + note + (await writeWarning(ctx, call.path, text, edited)), wrote: call.path };
       }
+      case "replace_lines": {
+        const text = await ctx.sandbox.readFile(call.path);
+        const { text: written, note } = realBreaks(restoreNeutralized(call.text, text));
+        const r = replaceLines(text, { from: call.from, to: call.to, first: restoreNeutralized(call.first, text), last: call.last === undefined ? undefined : restoreNeutralized(call.last, text), text: written });
+        if (!r.ok) {
+          const name = safeFileName(call.path);
+          return { ok: false, output: r.show ? [`Nothing was changed in ${name}. ${r.why} The file has these lines there now:\n`, { source: `file ${name}`, data: r.show }, `\nTake the line numbers and the two texts from these lines and send the call again.`] : `Nothing was changed in ${name}. ${r.why}` };
+        }
+        await ctx.sandbox.writeFile(call.path, r.edited);
+        const what = r.added ? `lines ${r.from}-${r.to} replaced with ${r.added} line(s)` : `lines ${r.from}-${r.to} deleted`;
+        const moved = r.moved ? ` Your line numbers were from before an earlier change: the lines that read as your "first" and "last" are at ${r.from}-${r.to} now, and were replaced there.` : "";
+        const delta = r.added - (r.to - r.from + 1);
+        const shift = delta && r.to < r.total ? ` The lines that were after line ${r.to} are now ${Math.abs(delta)} line(s) further ${delta > 0 ? "down" : "up"}: read them again before you use their line numbers.` : "";
+        return { ok: true, output: draftNote(call.path, what) + moved + shift + note + (await writeWarning(ctx, call.path, text, r.edited)), wrote: call.path };
+      }
       case "replace_in_file": {
         const text = await ctx.sandbox.readFile(call.path);
         // Text the model copied from a neutralized read gets the file's own tokens back, so it still matches.
@@ -276,6 +291,10 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
             output:
               count === 0
                 ? `The search text was not found in ${call.path}.${breaksHint}${nearestMatch(text, unescaped ?? search) ?? " Read the file again and copy the text exactly, including indentation."}${
+                    // Final rerun of the 2026-12-07 comparison: 20 of one sub-agent's 30 edit calls were refused here,
+                    // on blocks of 10 to 40 lines copied nearly right, until its steps ran out.
+                    search.includes("\n") ? ` For a change of several lines, replace_lines needs no exact copy of them: it takes their line numbers and the text of the first and the last line.` : ""
+                  }${
                     // Run 10B, parallel-changes: the median task timed out re-reading a 20-line file to get a replace right.
                     text.split("\n").length <= 60 ? ` ${call.path} is short: you can also read it once and write it whole with write_file, keeping every line you do not need to change exactly as it is.` : ""
                   }`
@@ -364,6 +383,88 @@ export function loadWarning(path: string, before: string | null, after: string, 
   // Run 6H: a 15-line stats.js got seven replace_in_file patches, each making it worse. A small file is easier to write whole.
   const small = after.split("\n").length <= 80;
   return `${hint}\nWarning: ${problems.join(" ")} ${small ? `Read the whole file with read_file, then write it again whole with write_file, correct from top to bottom, instead of patching it further.` : "Read the file and fix it before you finish."}${exportNote}`;
+}
+
+/** A replace_lines call as the tool reads it. */
+export interface LineEdit {
+  from: number;
+  to: number;
+  /** The text of line `from`, and of line `to` (needed when `to` is after `from`). Compared without the spaces at their ends. */
+  first: string;
+  last?: string;
+  /** The new lines; empty deletes the range. */
+  text: string;
+}
+
+export type LineEditResult =
+  | { ok: true; edited: string; from: number; to: number; added: number; total: number; moved: boolean }
+  | { ok: false; why: string; show?: string };
+
+/** Lines `from`-`to` as a read shows them, with one line either side; of a long range only its two ends. */
+function numberedAround(lines: string[], from: number, to: number): string {
+  const row = (n: number) => `${String(n).padStart(4)}| ${shownLine(lines[n - 1]!)}`;
+  const span = (a: number, b: number) => Array.from({ length: Math.max(0, Math.min(lines.length, b) - Math.max(1, a) + 1) }, (_, i) => row(Math.max(1, a) + i));
+  return to - from <= 12 ? span(from - 1, to + 1).join("\n") : [...span(from - 1, from + 2), "   …", ...span(to - 2, to + 1)].join("\n");
+}
+
+/**
+ * Replaces lines by their numbers, for a model that cannot copy a block of lines exactly (final rerun of the
+ * 2026-12-07 comparison: 20 of one sub-agent's 30 replace_in_file calls were refused on a search text that was
+ * nearly right, and the task ran out of steps). The numbers alone would be unsafe: they go stale with every
+ * earlier change to the file. So the call also gives the text of the first and of the last line, compared
+ * without the spaces at their ends, and nothing is replaced unless both lines read as it says:
+ * - at the numbers given, or
+ * - at the one other place where both read so, the same distance apart: numbers from before an earlier change
+ *   that moved the lines as a block. More than one such place, or a range that grew or shrank, is refused.
+ * A refusal says which line differs and where the two texts are, and shows the lines as they are now.
+ */
+export function replaceLines(text: string, edit: LineEdit): LineEditResult {
+  const lines = text.split("\n");
+  const { from, to } = edit;
+  if (to < from || to > lines.length) return { ok: false, why: `The file has ${lines.length} lines: "from" and "to" must be between 1 and ${lines.length}, and "from" not after "to".` };
+  // One line of text each: the first line with text of "first", the last of "last", as a read shows a line
+  // (a "  12| " in front of it is the read's line number, not the line's text).
+  const oneLine = (s: string, end: boolean) => {
+    const rows = s.split("\n").map((l) => l.trim()).filter(Boolean);
+    return (end ? rows.at(-1) : rows[0]) ?? "";
+  };
+  const first = oneLine(edit.first, false);
+  const last = to === from && edit.last === undefined ? first : edit.last === undefined ? undefined : oneLine(edit.last, true);
+  const reads = (n: number, want: string) => {
+    const line = lines[n - 1];
+    if (line === undefined) return false;
+    const has = shownLine(line).trim();
+    return has === want || has === want.replace(/^\d+\|\s?/, "").trim();
+  };
+  if (last === undefined) {
+    return { ok: false, why: `"last" is missing: give the text of line ${to}, the last line you replace, so that a line number from before an earlier change is caught.`, show: numberedAround(lines, from, to) };
+  }
+  if (!first && !last) {
+    return { ok: false, why: `"first" and "last" are both empty, and an empty line cannot show that the line numbers are right. Start or end the range at a line with text, or add lines with insert_lines.` };
+  }
+  const span = to - from;
+  const fits = (at: number) => at >= 1 && at + span <= lines.length && reads(at, first) && reads(at + span, last);
+  let at = from;
+  let moved = false;
+  if (!fits(from)) {
+    const places = lines.map((_, i) => i + 1).filter(fits);
+    if (places.length !== 1) {
+      const where = (want: string) => {
+        const found = lines.map((_, i) => i + 1).filter((n) => reads(n, want));
+        return found.length === 0 ? "at no line" : `at line ${found.slice(0, 6).join(", ")}${found.length > 6 ? " and more" : ""}`;
+      };
+      const differs = [reads(from, first) ? "" : `line ${from} does not read as your "first"`, reads(to, last) ? "" : `line ${to} does not read as your "last"`].filter(Boolean).join(" and ");
+      const found = `Your "first" is ${where(first)} of the file${to === from ? "" : `, your "last" ${where(last)}`}.`;
+      return { ok: false, why: `${differs.charAt(0).toUpperCase()}${differs.slice(1)}. ${found}`, show: numberedAround(lines, from, to) };
+    }
+    at = places[0]!;
+    moved = true;
+  }
+  const added = edit.text === "" ? [] : edit.text.replace(/\n$/, "").split("\n");
+  const old = lines.slice(at - 1, at + span);
+  if (added.length === old.length && added.every((l, i) => l === old[i])) return { ok: false, why: `Your text is the same as lines ${at}-${at + span} are now, so there is nothing to change.` };
+  const edited = [...lines.slice(0, at - 1), ...added, ...lines.slice(at + span)].join("\n");
+  return { ok: true, edited, from: at, to: at + span, added: added.length, total: lines.length, moved };
 }
 
 /**

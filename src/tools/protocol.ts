@@ -31,6 +31,15 @@ export const toolCallSchema = z.discriminatedUnion("tool", [
     line: z.number().int().min(1).describe("Insert before this line number; 1 = the very top of the file"),
     text: z.string().min(1).describe("The lines to insert"),
   }),
+  z.object({
+    tool: z.literal("replace_lines"),
+    path: z.string(),
+    from: z.number().int().min(1).describe("First line to replace, as read_file numbers it"),
+    to: z.number().int().min(1).describe("Last line to replace; the same as from for one line"),
+    first: z.string().describe("The text of line from as the file has it now; spaces at its ends do not matter"),
+    last: z.string().optional().describe("The text of line to as the file has it now; needed when to is after from"),
+    text: z.string().describe("The lines that take their place; empty to delete the lines"),
+  }),
   z.object({ tool: z.literal("run_check"), name: z.string().describe("Name of a configured check, e.g. test or lint") }),
   z.object({
     tool: z.literal("request_check"),
@@ -59,4 +68,4 @@ export const workerTurnSchema = z.object({
 
 export type WorkerTurn = z.infer<typeof workerTurnSchema>;
 
-export const WRITE_TOOLS = new Set<ToolCall["tool"]>(["write_file", "replace_in_file", "insert_lines"]);
+export const WRITE_TOOLS = new Set<ToolCall["tool"]>(["write_file", "replace_in_file", "insert_lines", "replace_lines"]);

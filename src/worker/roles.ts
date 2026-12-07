@@ -49,8 +49,8 @@ type ToolName = ToolCall["tool"];
 /** The tools each role may use. A call to any other gets a plain "not available" step, never a retry. */
 const ROLE_TOOLS: Record<AgentRole, readonly ToolName[]> = {
   researcher: ["list_files", "read_file", "read_files", "search", "run_command", "ask_coordinator", "load_skill", "finish"],
-  editor: ["read_file", "list_files", "search", "write_file", "replace_in_file", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "load_skill", "finish", "read_files"],
-  tester: ["read_file", "list_files", "search", "write_file", "replace_in_file", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "load_skill", "finish", "read_files"],
+  editor: ["read_file", "list_files", "search", "write_file", "replace_in_file", "replace_lines", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "load_skill", "finish", "read_files"],
+  tester: ["read_file", "list_files", "search", "write_file", "replace_in_file", "replace_lines", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "load_skill", "finish", "read_files"],
 };
 
 export function roleAllows(role: AgentRole, tool: ToolName): boolean {

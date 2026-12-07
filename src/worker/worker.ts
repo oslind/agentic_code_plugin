@@ -20,7 +20,7 @@ export { isConventionSkill };
 import { Skill, SkillRole } from "../skills/skill";
 import { compactHistory } from "./history";
 import { compactSteps, planStepCompaction } from "./stepSummary";
-import { executeTool, realBreaks, resultChars } from "./tools";
+import { executeTool, realBreaks, replaceLines, resultChars } from "./tools";
 import { prepareContext } from "./prepare";
 import type { Target } from "../coordinator/targets";
 import { AgentRole, isPlainCheckName, isTestCommand, markForgedNotes, notAvailable, offeredTools, offeredTurnSchema, roleAllows, roleOf, UNMET_NOTE } from "./roles";
@@ -260,7 +260,7 @@ ${withSkills ? `${skillRules()}\n` : ""}- Read only what you need. When you can 
 }
 
 /** Every tool a coding agent can have, for callers that build the prompt without a worker. */
-const ALL_CODER_TOOLS = new Set<ToolCall["tool"]>(["read_file", "list_files", "search", "write_file", "replace_in_file", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "finish"]);
+const ALL_CODER_TOOLS = new Set<ToolCall["tool"]>(["read_file", "list_files", "search", "write_file", "replace_in_file", "replace_lines", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "finish"]);
 
 /** Added to the coding prompt for a test task: a change task whose files are all tests. */
 const TESTER_RULES = `
@@ -282,6 +282,7 @@ ${toolLines(
     ["search", `- {"tool":"search","query":"functionName"}  (searches the whole project; add "glob" only to narrow it)`],
     ["write_file", `- {"tool":"write_file","path":"src/a.ts","content":"full file content"}`],
     ["replace_in_file", `- {"tool":"replace_in_file","path":"src/a.ts","search":"exact old text","replace":"new text"}  (add "all":true to replace every occurrence, for a rename)`],
+    ["replace_lines", `- {"tool":"replace_lines","path":"src/a.ts","from":12,"to":14,"first":"function total(items) {","last":"}","text":"new lines"}  (puts the new lines in place of lines 12 to 14 as read_file numbers them; "first" and "last" are the text of line 12 and of line 14, so a wrong line number is caught)`],
     ["insert_lines", `- {"tool":"insert_lines","path":"src/a.ts","line":1,"text":"'use strict';"}  (inserts lines before a line number, 1 = the very top; no text to match)`],
     // Only plain check names reach the prompt: a project's settings can name a check anything (F7).
     ["run_check", `- {"tool":"run_check","name":"${checks.find((c) => isPlainCheckName(c.name))?.name ?? "test"}"}  (available: ${checks.filter((c) => isPlainCheckName(c.name)).map((c) => c.name).join(", ") || "none"})`],
@@ -295,7 +296,7 @@ ${toolLines(
 
 Rules:
 - You may only change files matching: ${task.fileScope.join(", ")}
-- Read a file before changing it. Prefer replace_in_file for small edits, and insert_lines to add lines at a known place (such as the top of a file).
+- Read a file before changing it. Prefer replace_in_file for small edits, and insert_lines to add lines at a known place (such as the top of a file). For a change of several lines (a function's body, a block), use replace_lines with the line numbers read_file showed: you write the new lines and the text of the first and the last old line, never a copy of the whole block.
 - Change only what your task asks for. If you notice another bug, do not fix it: name it in your finish summary.
 - Write code the way the project already does: keep its module style (require/module.exports or import/export), naming and formatting. "Import" in a request means to use something from another file, not to switch module styles. Before you create a new code file, read one of the project's existing files next to it to see that style. Tests too: add tests in the style the project's test file already uses, and never switch to another test framework or add a dependency your task does not ask for.
 - Paths are relative to the project root.
@@ -683,7 +684,7 @@ export class Worker {
           this.opts.log("no_writes", "Its report claims a change, but it has not written any file");
           this.messages.push({
             role: "user",
-            content: "You have not changed any file in this task: no write_file or replace_in_file call of yours succeeded, so nothing you describe exists yet. Make the change now with write_file or replace_in_file, then finish. If no change is needed, finish with a summary that says you changed nothing and why.",
+            content: "You have not changed any file in this task: no call of yours that changes a file succeeded, so nothing you describe exists yet. Make the change now with write_file, replace_in_file or replace_lines, then finish. If no change is needed, finish with a summary that says you changed nothing and why.",
           });
           continue;
         }
@@ -879,6 +880,18 @@ export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max =
     const before = await sandbox.readFile(call.path).catch(() => undefined);
     const text = `Insert before line ${call.line}:\n${realBreaks(restoreNeutralized(call.text, before)).text.split("\n").map((l) => `+ ${l}`).join("\n")}`;
     return cutPreview(text, max);
+  }
+  if (call.tool === "replace_lines") {
+    // What the tool will do, worked out the same way (tools.replaceLines): the lines it will take out, where it
+    // will find them, and the lines that take their place. A call the tool will refuse changes nothing.
+    const before = await sandbox.readFile(call.path).catch(() => undefined);
+    if (before === undefined) return undefined;
+    const written = realBreaks(restoreNeutralized(call.text, before)).text;
+    const r = replaceLines(before, { from: call.from, to: call.to, first: restoreNeutralized(call.first, before), last: call.last === undefined ? undefined : restoreNeutralized(call.last, before), text: written });
+    if (!r.ok) return `Lines ${call.from}-${call.to} do not read as this call says, so it will change nothing.`;
+    const old = before.split("\n").slice(r.from - 1, r.to);
+    const added = r.added ? written.replace(/\n$/, "").split("\n") : [];
+    return cutPreview([`Replace lines ${r.from}-${r.to}:`, ...old.map((l) => `- ${l}`), ...added.map((l) => `+ ${l}`)].join("\n"), max);
   }
   if (call.tool !== "write_file" && call.tool !== "replace_in_file") return undefined;
   const before = await sandbox.readFile(call.path).catch(() => undefined);
