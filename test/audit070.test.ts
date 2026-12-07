@@ -9,6 +9,8 @@ import * as os from "os";
 import * as path from "path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ScratchCopy } from "../src/changes/scratch";
+import { draftsLine, draftsOf, NO_DRAFTS } from "../src/changes/draftsNow";
+import { COORDINATOR, RunApprovals } from "../src/chat/runApprovals";
 import { checkEnv } from "../src/checks/runner";
 import { commandLeavesProject } from "../src/tools/commandGuard";
 import { checkedProposals, Proposal } from "../src/coordinator/acceptance";
@@ -257,5 +259,46 @@ describe("second audit F1: scripts small models really write still pass", () => 
       const out = checkedProposals([{ what: "w", kind: "script", language: "javascript", code: `${base}${bad};`, command: "", prints: "" }], ctx);
       expect(out.checks, bad).toEqual([]);
     }
+  });
+});
+
+describe("second audit F2: a remembered approval is for one asker and one set of drafts", () => {
+  const a = draftsOf(new Map([["src/a.js", "1"]]));
+  const b = draftsOf(new Map([["src/a.js", "2"]]));
+
+  it("holds for the same asker and drafts only", () => {
+    const r = new RunApprovals();
+    expect(r.allows("t1", "npm test", a)).toBe(false);
+    r.remember("t1", "npm test", a);
+    expect(r.allows("t1", "npm test", a)).toBe(true);
+    expect(r.allows("t1", "npm test", b)).toBe(false);
+    expect(r.stale("t1", "npm test", b)).toBe(true);
+    expect(r.allows("t2", "npm test", a)).toBe(false);
+    expect(r.allows("t1", "npm test -- --x", a)).toBe(false);
+    // No drafts in the copy: only the project's own files run, which the yes for the command covers.
+    expect(r.allows("t1", "npm test", NO_DRAFTS)).toBe(true);
+    // Never the other way round, and never when the drafts are not known.
+    r.remember(COORDINATOR, "node check.cjs", NO_DRAFTS);
+    expect(r.allows(COORDINATOR, "node check.cjs", a)).toBe(false);
+    expect(r.allows("t1", "npm test", undefined)).toBe(false);
+  });
+
+  it("a command the switch let through runs again only while the switch is on", () => {
+    const r = new RunApprovals();
+    r.rememberSwitch("pytest -q");
+    expect(r.allowsBySwitch(true, "pytest -q")).toBe(true);
+    expect(r.allowsBySwitch(false, "pytest -q")).toBe(false);
+    expect(r.allowsBySwitch(true, "npm test")).toBe(false);
+  });
+
+  it("the fingerprint follows every path and text, and cannot be confused by where one ends", () => {
+    expect(draftsOf(new Map([["ab", "c"]])).fingerprint).not.toBe(draftsOf(new Map([["a", "bc"]])).fingerprint);
+    expect(draftsOf(new Map([["x", "1"], ["y", "2"]])).fingerprint).toBe(draftsOf(new Map([["y", "2"], ["x", "1"]])).fingerprint);
+    expect(draftsLine(draftsOf(new Map([["a\nb.js", "1"]])))).toBe("The copy it runs in holds 1 drafted file you have not accepted (a\\u{a}b.js), and the command can run it. ");
+  });
+
+  it("a row for a command that can run drafts never gets a one-click Run", async () => {
+    const js = await fs.readFile(path.join(__dirname, "..", "media", "chat.js"), "utf8");
+    expect(js).toContain("!e.preview && !e.draftCount &&");
   });
 });

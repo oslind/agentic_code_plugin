@@ -335,7 +335,8 @@
     const cmd = e.kind === "approval" ? /`([^`]+)`/.exec(e.text || "") : null;
     // Second audit of 0.7.0, F1: a request whose text holds a code block (a check script) is never "shown whole":
     // the script is what runs, so the row always opens first.
-    const shownWhole = e.kind === "approval" && !e.preview && !/```/.test(e.text || "") && (cmd ? cmd[1].length <= 60 && !/\s{2,}/.test(cmd[1]) : !e.rememberable);
+    // F2: a command that can run drafted files nobody accepted says so in its text, so that row opens first too.
+    const shownWhole = e.kind === "approval" && !e.preview && !e.draftCount && !/```/.test(e.text || "") && (cmd ? cmd[1].length <= 60 && !/\s{2,}/.test(cmd[1]) : !e.rememberable);
     const quick =
       shownWhole
         ? el("button", { class: "primary small", title: e.rememberable ? "Run this command once" : "Allow this change", onclick: (ev) => { ev.stopPropagation(); decide(e, { kind: "allow" }); } }, e.rememberable ? "Run" : "Allow")

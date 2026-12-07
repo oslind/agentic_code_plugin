@@ -12,6 +12,9 @@ import { AgentMonitor } from "../coordinator/monitor";
 import { ChatHost, RunHooks } from "./host";
 import { ChatSession } from "./session";
 import { agentReason } from "./helpers";
+import { DraftsNow, draftsLine } from "../changes/draftsNow";
+
+import { REMEMBER_NOTE } from "./runApprovals";
 import { safeFileName } from "../context/untrusted";
 import { Oversight } from "./oversight";
 
@@ -38,10 +41,12 @@ export class Approvals {
    * A command a sub-agent wants to run with run_command. With "Run commands"
    * on it runs at once (the chat says so); otherwise a card shows the command
    * and nothing runs until the user allows it. "Allow for the rest of this
-   * run" covers the same command again, by any sub-agent of this run.
+   * run" covers the same command again by the same sub-agent, while the
+   * drafts in its copy stay as they are (second audit of 0.7.0, F2).
    */
-  async approveAgentCommand(conversationId: string, runId: string, task: Task, call: Extract<ToolCall, { tool: "run_command" }>): Promise<boolean> {
-    if (isAutoApproved(call, this.host.permissions()) || this.s.allowedFor(runId).has(call.command)) return true;
+  async approveAgentCommand(conversationId: string, runId: string, task: Task, call: Extract<ToolCall, { tool: "run_command" }>, drafts?: DraftsNow): Promise<boolean> {
+    const approvals = this.s.allowedFor(runId);
+    if (isAutoApproved(call, this.host.permissions()) || approvals.allows(task.id, call.command, drafts)) return true;
     const { decision } = await this.s.waitFor(conversationId, {
       author: "agent",
       kind: "approval",
@@ -50,13 +55,14 @@ export class Approvals {
       agentName: task.title,
       rememberable: true,
       rememberLabel: "Allow for the rest of this run",
-      text: `I'd like to run \`${call.command}\`.${agentReason(call.reason)}Nothing runs until you allow it. ${COMMAND_RISK} Turn on "Run commands" to stop being asked.`,
+      draftCount: drafts?.count,
+      text: `I'd like to run \`${call.command}\`.${agentReason(call.reason)}${draftsLine(drafts, approvals.stale(task.id, call.command, drafts))}Nothing runs until you allow it. ${COMMAND_RISK} ${REMEMBER_NOTE} Turn on "Run commands" to stop being asked.`,
     });
     if (decision?.kind !== "allow") {
       this.s.deniedFor(runId).add(call.command);
       return false;
     }
-    if (decision.remember) this.s.allowedFor(runId).add(call.command);
+    if (decision.remember) approvals.remember(task.id, call.command, drafts);
     return true;
   }
 
@@ -86,11 +92,11 @@ export class Approvals {
         });
         return decision?.kind === "answer" ? decision.text : "The user did not answer. Make a reasonable choice and say which in your summary.";
       },
-      approveTool: async (task, reason, call, preview) => {
-        if (call.tool === "run_command") return this.approveAgentCommand(conversationId, runId, task, call);
+      approveTool: async (task, reason, call, preview, drafts) => {
+        if (call.tool === "run_command") return this.approveAgentCommand(conversationId, runId, task, call, drafts);
         if (isAutoApproved(call, this.host.permissions())) {
           // "Run commands" is on: the user has given this authority for commands sub-agents request.
-          if (call.tool === "request_check") this.s.allowedFor(runId).add(call.command);
+          if (call.tool === "request_check") this.s.allowedFor(runId).rememberSwitch(call.command);
           await this.s.append(conversationId, {
             author: "system",
             runId,
@@ -108,9 +114,10 @@ export class Approvals {
           agentName: task.title,
           rememberable: isCommand,
           rememberLabel: isCommand ? "Allow, and keep it for this folder" : undefined,
+          draftCount: isCommand ? drafts?.count : undefined,
           preview,
           text: isCommand
-            ? `I'd like to run \`${call.command}\` as check "${safeFileName(call.name)}".${agentReason(call.reason)}Nothing runs until you allow it. ${COMMAND_RISK_PLAIN}`
+            ? `I'd like to run \`${call.command}\` as check "${safeFileName(call.name)}".${agentReason(call.reason)}${draftsLine(drafts)}Nothing runs until you allow it. ${COMMAND_RISK_PLAIN}`
             : `${reason}. Nothing is written until you allow it.`,
         });
         if (decision?.kind !== "allow") return false;
@@ -120,7 +127,7 @@ export class Approvals {
           // with it, never the project's settings, which the user may have removed or never seen.
           const base = (info.saved ?? info.userDefaults ?? []).filter((c) => c.name !== call.name && !commandLeavesProject(c.command));
           if (!commandLeavesProject(call.command)) await this.host.saveChecks(workspaceRoot, [...base, { name: call.name, command: call.command }]);
-          this.s.allowedFor(runId).add(call.command);
+          this.s.allowedFor(runId).remember(task.id, call.command, drafts);
         }
         return true;
       },
@@ -154,8 +161,10 @@ export class Approvals {
         // Open what waits for review, so the user sees it right away.
         for (const ch of waiting.slice(0, 3)) await this.host.showChange(runId, ch.path).catch((err) => this.host.log("warn", (err as Error).message));
       },
-      approveCommand: async (task, check) => {
-        if (isCheckAutoApproved(this.host.permissions().commands, trusted, check.command) || this.s.allowedFor(runId).has(check.command)) return true;
+      approveCommand: async (task, check, drafts) => {
+        const approvals = this.s.allowedFor(runId);
+        const commands = this.host.permissions().commands;
+        if (isCheckAutoApproved(commands, trusted, check.command) || approvals.allowsBySwitch(commands, check.command) || approvals.allows(task.id, check.command, drafts)) return true;
         const { decision } = await this.s.waitFor(conversationId, {
           author: "agent",
           kind: "approval",
@@ -164,13 +173,14 @@ export class Approvals {
           agentName: task.title,
           rememberable: true,
           rememberLabel: "Allow for the rest of this run",
-          text: `I'd like to run \`${check.command}\` (check "${check.name}") to verify my work. ${COMMAND_RISK_PLAIN} Turn on "Run commands" to stop being asked.`,
+          draftCount: drafts?.count,
+          text: `I'd like to run \`${check.command}\` (check "${check.name}") to verify my work. ${draftsLine(drafts, approvals.stale(task.id, check.command, drafts))}${COMMAND_RISK_PLAIN} ${REMEMBER_NOTE} Turn on "Run commands" to stop being asked.`,
         });
         if (decision?.kind !== "allow") {
           this.s.deniedFor(runId).add(check.command);
           return false;
         }
-        if (decision.remember) this.s.allowedFor(runId).add(check.command);
+        if (decision.remember) approvals.remember(task.id, check.command, drafts);
         return true;
       },
     };

@@ -37,6 +37,8 @@ import { researchEntries, researchFindings, runScope, userMessagesOf, userReques
 import { promises as fs } from "fs";
 import * as path from "path";
 import { normalizeWorkspacePath } from "../tools/paths";
+import { DraftsNow, draftsLine, draftsOf, NO_DRAFTS } from "../changes/draftsNow";
+import { COORDINATOR, REMEMBER_NOTE } from "./runApprovals";
 
 /** Whether a workspace-relative file exists. Never looks outside the workspace. */
 async function fileExists(root: string, rel: string): Promise<boolean> {
@@ -563,17 +565,19 @@ export class Verifier {
     }
     const allowed = this.s.allowedFor(runId);
     const approve = async (k: (typeof proposed)[number]): Promise<boolean> => {
-      if (!this.host.permissions().commands && !allowed.has(k.command)) {
+      if (!this.host.permissions().commands && !allowed.allows(COORDINATOR, k.command, NO_DRAFTS)) {
         const { decision } = await this.s.waitFor(conversationId, {
           author: "coordinator",
           kind: "approval",
           runId,
-          text: `I'd like to run \`${k.command}\` (check "done-when ${k.id}"), which I wrote from your request to show when it is done: ${k.what.replace(/[.\s]+$/, "")}. It runs now on a copy of your project as it is, where it should fail, and again on the drafts during this run.${k.script ? `\n\n${k.script.file}, which is written into the copies only:\n${fenced(k.script.code)}\n\n` : " "}${COMMAND_RISK_PLAIN} Turn on "Run commands" to stop being asked.`,
+          text: `I'd like to run \`${k.command}\` (check "done-when ${k.id}"), which I wrote from your request to show when it is done: ${k.what.replace(/[.\s]+$/, "")}. It runs now on a copy of your project as it is, where it should fail. Before it runs on drafts during this run, I ask again.${k.script ? `\n\n${k.script.file}, which is written into the copies only:\n${fenced(k.script.code)}\n\n` : " "}${COMMAND_RISK_PLAIN} Turn on "Run commands" to stop being asked.`,
         });
         if (decision?.kind !== "allow") return false;
       }
-      // For the rest of the run: the sub-agents and verification run the same check on the drafts.
-      allowed.add(k.command);
+      // Second audit of 0.7.0, F2: this yes is for the project as it is. The sub-agents and verification ask again
+      // before the same check runs on drafts, unless "Run commands" is on.
+      if (this.host.permissions().commands) allowed.rememberSwitch(k.command);
+      else allowed.remember(COORDINATOR, k.command, NO_DRAFTS);
       return true;
     };
     const scratch = new ScratchCopy(root, [`accept-${runId.slice(0, 8)}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
@@ -638,7 +642,7 @@ export class Verifier {
       // The scripts last, so no draft stands in for a check.
       const files = new Map([...pendingBase(run.changes), ...accept.flatMap((a) => (a.script ? [[a.script.file, a.script.code] as const] : []))]);
       let folder: string | undefined;
-      const results = await runAllChecks(accept.map((a) => ({ name: `done-when ${a.id}`, command: a.command, timeoutMs: ACCEPTANCE_TIMEOUT_MS })), async () => (folder = await scratch.sync(files)), signal, (check) => this.approveVerifyCheck(conversationId, runId, check, new Set()), this.host.terminal?.(workspaceRoot));
+      const results = await runAllChecks(accept.map((a) => ({ name: `done-when ${a.id}`, command: a.command, timeoutMs: ACCEPTANCE_TIMEOUT_MS })), async () => (folder = await scratch.sync(files)), signal, (check) => this.approveVerifyCheck(conversationId, runId, check, new Set(), draftsOf(pendingBase(run.changes))), this.host.terminal?.(workspaceRoot));
       signal.throwIfAborted();
       const out: AcceptanceRun[] = [];
       // The checks a sub-agent already had its fix rounds for (or its last steps), with the check still failing.
@@ -678,7 +682,8 @@ export class Verifier {
     const trusted = new Set(checks.map((c) => c.command));
     try {
       // The copy is made only once a check is approved, so nothing is copied for a check the user rejects.
-      const results = await runOnCopy(checks, () => scratch.sync(pendingBase(run.changes)), signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted), this.host.terminal?.(workspaceRoot));
+      const drafts = draftsOf(pendingBase(run.changes));
+      const results = await runOnCopy(checks, () => scratch.sync(pendingBase(run.changes)), signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted, drafts), this.host.terminal?.(workspaceRoot));
       for (const r of results) {
         const command = checks.find((k) => k.name === r.name)?.command;
         if ((r.skipped && !r.notFound) || !command) continue;
@@ -695,8 +700,8 @@ export class Verifier {
       }
       // When fixing a failure is the request itself, a check that still fails the old way is exactly what is missing,
       // and a check that passes now shows the failure it fixed on the project without the drafts (failuresBeforeTheFix).
-      if (asksForFix(said)) return await this.failuresBeforeTheFix(root, workspaceRoot, runId, checks, results, signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted));
-      return await this.compareChecksWithProject(root, workspaceRoot, runId, checks, results, signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted));
+      if (asksForFix(said)) return await this.failuresBeforeTheFix(root, workspaceRoot, runId, checks, results, signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted, drafts));
+      return await this.compareChecksWithProject(root, workspaceRoot, runId, checks, results, signal, (check) => this.approveVerifyCheck(conversationId, runId, check, trusted, drafts));
     } finally {
       await scratch.remove().catch(() => undefined);
     }
@@ -891,8 +896,8 @@ export class Verifier {
     }
   }
 
-  /** Commands the user allowed for the with/without comparison, per run. */
-  private readonly comparedApproved = new Map<string, Set<string>>();
+  /** Commands the user allowed for the with/without comparison, per run, with the drafts each yes was given for. */
+  private readonly comparedApproved = new Map<string, Map<string, string>>();
   /** What the programs must print, read once per run from the user's words (expectedOutput). */
   private readonly expected = new Map<string, Expectation[]>();
 
@@ -917,17 +922,19 @@ export class Verifier {
     const programRuns: NonNullable<VerifyContext["programRuns"]> = [];
     // One approval per command covers both runs: without the drafts, and again with all of them.
     const asked = new Map<string, Promise<boolean>>();
-    // An approval holds for the later verification rounds of the same run too: the same command, for the same
-    // comparison, is not asked about again after each fix-up round.
-    const earlier = this.comparedApproved.get(runId) ?? new Set<string>();
+    // An approval holds for the later verification rounds of the same run too, while the drafts are the ones it was
+    // given for: after a fix-up round changed them, the command would run other code, so it is asked about again
+    // (second audit of 0.7.0, F2).
+    const earlier = this.comparedApproved.get(runId) ?? new Map<string, string>();
     this.comparedApproved.set(runId, earlier);
+    const drafts = draftsOf(pendingBase((await this.tasks.load(runId)).changes));
     const approve = (check: CheckConfig) => {
-      if (earlier.has(check.command)) return Promise.resolve(true);
+      if (earlier.get(check.command) === drafts.fingerprint) return Promise.resolve(true);
       if (!asked.has(check.command)) {
         asked.set(
           check.command,
-          this.approveVerifyCheck(conversationId, runId, check, new Set(), "and again with all drafts, to see whether it failed already before the drafts (a failure that was there before is not this request's to fix)").then((ok) => {
-            if (ok) earlier.add(check.command);
+          this.approveVerifyCheck(conversationId, runId, check, new Set(), drafts, "and again with all drafts, to see whether it failed already before the drafts (a failure that was there before is not this request's to fix)").then((ok) => {
+            if (ok) earlier.set(check.command, drafts.fingerprint);
             return ok;
           }),
         );
@@ -1058,12 +1065,13 @@ export class Verifier {
     // extension's own script and the programs are the project's; otherwise the user is asked once per command, and
     // the yes holds for both copies and the later rounds of the run.
     const allowed = this.s.allowedFor(runId);
+    const drafts = draftsOf(pendingBase(run.changes));
     const asked = new Map<string, Promise<boolean>>();
     const approve = (check: CheckConfig): Promise<boolean> => {
-      if (this.host.permissions().commands || allowed.has(check.command)) return Promise.resolve(true);
+      if (this.host.permissions().commands || allowed.allows(COORDINATOR, check.command, drafts)) return Promise.resolve(true);
       if (!asked.has(check.command)) {
         const purpose = check.command === `node ${PROBE_FILE}` ? `and again with all drafts. It is a short script of mine, written into the copies only, that calls the changed functions with the inputs your project already uses, to see what the drafts changed in what the code does:\n${fenced(script)}\n` : "and again with all drafts, to see whether what it prints changed";
-        asked.set(check.command, this.approveVerifyCheck(conversationId, runId, check, new Set(), purpose).then((ok) => { if (ok) allowed.add(check.command); return ok; }));
+        asked.set(check.command, this.approveVerifyCheck(conversationId, runId, check, new Set(), drafts, purpose).then((ok) => { if (ok) allowed.remember(COORDINATOR, check.command, drafts); return ok; }));
       }
       return asked.get(check.command)!;
     };
@@ -1097,18 +1105,21 @@ export class Verifier {
   }
 
   /** Same rule as a sub-agent's checks: approved checks run when "Run commands" is on or allowed for this run, otherwise the user is asked. */
-  async approveVerifyCheck(conversationId: string, runId: string, check: CheckConfig, trusted: ReadonlySet<string>, purpose?: string): Promise<boolean> {
-    if (isCheckAutoApproved(this.host.permissions().commands, trusted, check.command) || this.s.allowedFor(runId).has(check.command)) return true;
+  async approveVerifyCheck(conversationId: string, runId: string, check: CheckConfig, trusted: ReadonlySet<string>, drafts: DraftsNow, purpose?: string): Promise<boolean> {
+    const approvals = this.s.allowedFor(runId);
+    const commands = this.host.permissions().commands;
+    if (isCheckAutoApproved(commands, trusted, check.command) || approvals.allowsBySwitch(commands, check.command) || approvals.allows(COORDINATOR, check.command, drafts)) return true;
     const { decision } = await this.s.waitFor(conversationId, {
       author: "coordinator",
       kind: "approval",
       runId,
       rememberable: true,
       rememberLabel: "Allow for the rest of this run",
-      text: `I'd like to run \`${check.command}\` ${purpose ? `on the project without the drafts, ${purpose}` : `(check "${check.name}") to verify the work with all drafts together`}. ${COMMAND_RISK} Turn on "Run commands" to stop being asked.`,
+      draftCount: drafts.count,
+      text: `I'd like to run \`${check.command}\` ${purpose ? `on the project without the drafts, ${purpose}` : `(check "${check.name}") to verify the work with all drafts together`}. ${draftsLine(drafts, approvals.stale(COORDINATOR, check.command, drafts))}${COMMAND_RISK} ${REMEMBER_NOTE} Turn on "Run commands" to stop being asked.`,
     });
     if (decision?.kind !== "allow") return false;
-    if (decision.remember) this.s.allowedFor(runId).add(check.command);
+    if (decision.remember) approvals.remember(COORDINATOR, check.command, drafts);
     return true;
   }
 

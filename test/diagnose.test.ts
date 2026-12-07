@@ -170,7 +170,7 @@ describe("the verifier diagnoses before a fix-up", () => {
       host: { openFolder: async () => root, scratchLinkDirs: () => [], permissions: () => ({ editFiles: false, sensitiveFiles: false, commands: false }), terminal: () => undefined, log: () => undefined },
       tasks,
       conversations: {},
-      allowedFor: () => new Set(["node test.js"]),
+      allowedFor: () => ({ allows: () => true, stale: () => false, remember: () => undefined, allowsBySwitch: () => false, rememberSwitch: () => undefined }),
       append: async (_c: string, e: { tag?: string; text: string }) => void appended.push(e),
       budget: { exhausted: () => false },
       changed: () => undefined,

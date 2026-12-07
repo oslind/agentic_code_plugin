@@ -19,6 +19,7 @@ import { PendingChange, Task } from "../state/types";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { commandEventData, CoordinatorReply, InboxMessage, Worker } from "../worker/worker";
+import { DraftsNow, draftsOf } from "../changes/draftsNow";
 
 
 /** True when a text names a file: its path, or its base name as a word (test.js, src/convert.js). */
@@ -64,9 +65,12 @@ export interface OrchestratorOptions {
   /** Called when a task has finished with file changes. They are pending: nothing is written until accepted. */
   onChanges?: (task: Task, changes: PendingChange[]) => Promise<void>;
   /** The user's go-ahead for a call the policy flagged, such as a new check command. */
-  approveTool: (task: Task, reason: string, call: ToolCall, preview?: string) => Promise<boolean>;
-  /** Asked before every check command runs, including verification. Without it, approved checks run freely. */
-  approveCommand?: (task: Task, check: CheckConfig) => Promise<boolean>;
+  approveTool: (task: Task, reason: string, call: ToolCall, preview?: string, drafts?: DraftsNow) => Promise<boolean>;
+  /**
+   * Asked before every check command runs, including verification. Without it, approved checks run freely.
+   * `drafts` are the drafted files in the copy the command runs in (second audit of 0.7.0, F2).
+   */
+  approveCommand?: (task: Task, check: CheckConfig, drafts?: DraftsNow) => Promise<boolean>;
   /** Lets a sub-agent ask the user a question. Without it, sub-agents decide on their own. */
   askUser?: (task: Task, question: string) => Promise<string>;
   /** Messages the user or the coordinator sent directly to a sub-agent. Each call drains them. */
@@ -272,9 +276,12 @@ export class Orchestrator {
       // The checks' scripts are in the copy where commands run, and only there. Written last, so no draft replaces one.
       const scripts = accept.flatMap((c) => (c.script ? [[c.script.file, c.script.code] as const] : []));
       const checkDir = () => scratch.sync(new Map([...overlay.allChanges(), ...scripts]));
+      // What a command in that copy can run that the user has not accepted: this sub-agent's drafts and those of
+      // earlier tasks. Read at the moment of asking, so an approval is for the drafts as they are then.
+      const draftsNow = () => draftsOf(overlay.allChanges());
       let sentBack = 0;
       const doneWhen = async (outOfSteps = false): Promise<string | undefined> => {
-        const approve = this.o.approveCommand && ((c: CheckConfig) => this.o.approveCommand!(task, c));
+        const approve = this.o.approveCommand && ((c: CheckConfig) => this.o.approveCommand!(task, c, draftsNow()));
         let folder: string | undefined;
         const results = await runAllChecks(mine.map((c) => ({ name: `done-when ${c.id}`, command: c.command, timeoutMs: ACCEPTANCE_TIMEOUT_MS })), async () => (folder = await checkDir()), signal, approve, this.o.terminal);
         signal.throwIfAborted();
@@ -313,8 +320,8 @@ export class Orchestrator {
         maxTurns: this.o.maxTurns,
         compactSteps: this.o.compactSteps,
         signal,
-        approve: (reason, call, preview) => this.o.approveTool(task, reason, call, preview),
-        approveCommand: this.o.approveCommand && ((check) => this.o.approveCommand!(task, check)),
+        approve: (reason, call, preview) => this.o.approveTool(task, reason, call, preview, draftsNow()),
+        approveCommand: this.o.approveCommand && ((check) => this.o.approveCommand!(task, check, draftsNow())),
         skills: this.o.skills,
         askUser: this.o.askUser && ((q) => this.o.askUser!(task, q)),
         askCoordinator: this.o.askCoordinator && ((q) => this.o.askCoordinator!(task, q, signal)),
@@ -343,12 +350,16 @@ export class Orchestrator {
           if (b === null || b === undefined) return [];
           before.set(p, b);
         }
-        return runAllChecks(w.checks, () => scratch.sync(before), signal, this.o.approveCommand && ((c) => this.o.approveCommand!(task, c)), this.o.terminal);
+        // The copy without this sub-agent's writes: what it still holds that the user has not accepted are drafts of
+        // earlier tasks that this sub-agent wrote over. Usually none, and an approval covers a copy with no drafts.
+        const earlier = pendingBase(run.changes);
+        const unaccepted = draftsOf(new Map([...before].filter(([p, text]) => earlier.get(p) === text)));
+        return runAllChecks(w.checks, () => scratch.sync(before), signal, this.o.approveCommand && ((c) => this.o.approveCommand!(task, c, unaccepted)), this.o.terminal);
       };
       for (let round = 0; w.checks.length > 0 && overlay.writes.size > 0; round++) {
         await this.setStatus(task, "verifying");
         // A worker saying it is done is not enough: the checks decide. They run on a scratch copy.
-        const checks: CheckResult[] = await runAllChecks(w.checks, checkDir, signal, this.o.approveCommand && ((c) => this.o.approveCommand!(task, c)), this.o.terminal);
+        const checks: CheckResult[] = await runAllChecks(w.checks, checkDir, signal, this.o.approveCommand && ((c) => this.o.approveCommand!(task, c, draftsNow())), this.o.terminal);
         signal.throwIfAborted();
         // Each check that ran is shown in the chat with its output, like a command a sub-agent ran.
         for (const c of checks) {

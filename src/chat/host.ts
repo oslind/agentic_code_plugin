@@ -12,6 +12,7 @@ import { ReviewSkip, ReviewVerdict } from "../coordinator/review";
 import { ChatMode } from "./types";
 import { SkillCatalog } from "../skills/catalog";
 import { SkillsView } from "../skills/service";
+import { DraftsNow } from "../changes/draftsNow";
 
 /** What the chat needs from VS Code. Kept small so the controller can be tested without it. */
 export interface ChatHost {
@@ -110,9 +111,10 @@ export interface ChatHost {
 export interface RunHooks {
   /** The checks approved for this run. They replace the settings for it. */
   checks: CheckConfig[];
-  approveTool: (task: Task, reason: string, call: ToolCall, preview?: string) => Promise<boolean>;
+  /** `drafts`: the drafted files in the copy a command would run in, so the card can say so and a remembered approval is tied to them. */
+  approveTool: (task: Task, reason: string, call: ToolCall, preview?: string, drafts?: DraftsNow) => Promise<boolean>;
   /** Asked before every check command runs, unless commands are auto-approved. */
-  approveCommand: (task: Task, check: CheckConfig) => Promise<boolean>;
+  approveCommand: (task: Task, check: CheckConfig, drafts?: DraftsNow) => Promise<boolean>;
   askUser: (task: Task, question: string) => Promise<string>;
   /** A sub-agent's question to the coordinator. The coordinator answers, or asks the user. */
   askCoordinator: (task: Task, question: string, signal: AbortSignal) => Promise<CoordinatorReply>;

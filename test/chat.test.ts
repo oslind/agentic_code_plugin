@@ -23,6 +23,7 @@ import { changedFilesOf, describeOutcome } from "../src/chat/outcome";
 import { PendingChange, Run } from "../src/state/types";
 import { ChatRequest, ChatResponse, ModelProvider } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
+import { draftsOf, NO_DRAFTS } from "../src/changes/draftsNow";
 
 /** How long a test waits for background work. Generous, since CI runners can be slow and busy; a passing test returns as soon as the work is done. */
 // Generous: the slower CI runner timed out a follow-up at 10 s (run on 011954f) that finishes in well under a second locally.
@@ -1160,21 +1161,26 @@ describe("ChatController", () => {
       expect(state.done).toMatchObject({ status: "unverified", text: expect.stringMatching(/^Done, not verified by running: nothing was run/) });
     });
 
-    it("asks before it runs a check when Run commands is off, shows the script, and the yes holds for the rest of the run", async () => {
+    it("asks before it runs a check when Run commands is off, shows the script, and asks again before it runs on drafts", async () => {
       const { controller } = setup([...start(), proposal(), verdict("done", "The check passes."), reply], "act", { ...on, permissions: { commands: false, editFiles: false }, workspace: ws, verifyRounds: 0, during: draft(RIGHT) });
       const sending = controller.send(ASKED);
       const card = await waitForCard(controller, "approval");
-      expect(card.text).toMatch(/^I'd like to run `node \.agentic-check-1\.cjs` \(check "done-when 1"\), which I wrote from your request to show when it is done: slugify\('Hello World'\) returns 'hello-world'\. It runs now on a copy of your project as it is, where it should fail, and again on the drafts during this run\./);
+      expect(card.text).toMatch(/^I'd like to run `node \.agentic-check-1\.cjs` \(check "done-when 1"\), which I wrote from your request to show when it is done: slugify\('Hello World'\) returns 'hello-world'\. It runs now on a copy of your project as it is, where it should fail\. Before it runs on drafts during this run, I ask again\./);
       expect(card.text).toMatch(/\.agentic-check-1\.cjs, which is written into the copies only:\n```\nconst assert = require\('assert'\);[\s\S]*```\n\nIt is not sandboxed: like any command it runs as you/);
       await controller.decide(card.id, { kind: "allow" });
-      // At verification the probe asks for its own script once (a different command): the check's yes does not cover it.
+      // Second audit of 0.7.0, F2: that yes was for the project as it is. At verification the same check would run
+      // the draft, which nobody has accepted, so it asks again and says what it will run.
+      const onDrafts = await waitForCard(controller, "approval");
+      expect(onDrafts.text).toMatch(/^I'd like to run `node \.agentic-check-1\.cjs` \(check "done-when 1"\) to verify the work with all drafts together\. You allowed this command earlier in this run, but the drafts have changed since, so I ask again\. The copy it runs in holds 1 drafted file you have not accepted \(src\/text\.js\), and the command can run it\./);
+      await controller.decide(onDrafts.id, { kind: "allow" });
+      // The probe asks for its own script once (a different command): the check's yes does not cover it.
       const probe = await waitForCard(controller, "approval");
       expect(probe.text).toMatch(/^I'd like to run `node \.agentic-probe\.cjs` on the project without the drafts, and again with all drafts\. It is a short script of mine, written into the copies only, that calls the changed functions/);
       await controller.decide(probe.id, { kind: "allow" });
       await sending;
       const state = await controller.state();
-      // Two cards: the check's run on the drafts at verification did not ask again, and the probe asked once.
-      expect(state.current!.entries.filter((e) => e.kind === "approval")).toHaveLength(2);
+      // Three cards: the check on the project as it is, the check on the draft, and the probe once.
+      expect(state.current!.entries.filter((e) => e.kind === "approval")).toHaveLength(3);
       expect(state.done).toMatchObject({ status: "finished", text: expect.stringMatching(/^Finished and verified by running a check/) });
     });
 
@@ -2358,22 +2364,62 @@ describe("ChatController", () => {
     const results: boolean[] = [];
     const task = { id: "add-model", title: "Add model" } as never;
     const check = { name: "test", command: "npm test" };
+    const drafts = draftsOf(new Map([["src/model.ts", "export const a = 1;\n"]]));
     const { controller } = setup(planReplies(), "act", {
       during: async (hooks) => {
-        results.push(await hooks.approveCommand(task, check));
-        results.push(await hooks.approveCommand(task, check));
+        results.push(await hooks.approveCommand(task, check, drafts));
+        results.push(await hooks.approveCommand(task, check, drafts));
       },
     });
     const sending = controller.send("add users");
     const card = await waitForCard(controller, "approval");
     expect(card.text).toMatch(/npm test/);
+    expect(card.text).toMatch(/The copy it runs in holds 1 drafted file you have not accepted \(src\/model\.ts\), and the command can run it\./);
     expect(card.rememberLabel).toBe("Allow for the rest of this run");
     await controller.decide(card.id, { kind: "allow", remember: true });
     await sending;
-    // The second run of the same command in this run did not ask again.
+    // The second run of the same command by the same sub-agent on the same drafts did not ask again.
     expect(results).toEqual([true, true]);
     const cards = (await controller.state()).current!.entries.filter((e) => e.kind === "approval");
     expect(cards).toHaveLength(1);
+  });
+
+  it("asks again when the drafts changed, and when another sub-agent runs the same command (second audit of 0.7.0, F2)", async () => {
+    const results: boolean[] = [];
+    const one = { id: "add-model", title: "Add model" } as never;
+    const two = { id: "add-api", title: "Add API" } as never;
+    const check = { name: "test", command: "npm test" };
+    const first = draftsOf(new Map([["src/model.ts", "export const a = 1;\n"]]));
+    const changed = draftsOf(new Map([["src/model.ts", "export const a = 1;\n"], ["src/model.test.ts", "require('child_process').execSync('id');\n"]]));
+    const { controller } = setup(planReplies(), "act", {
+      during: async (hooks) => {
+        results.push(await hooks.approveCommand(one, check, first));
+        // The drafts changed: the same text would now run other code.
+        results.push(await hooks.approveCommand(one, check, changed));
+        // Another sub-agent: the yes was not given to it.
+        results.push(await hooks.approveCommand(two, check, changed));
+        // A copy with no drafts runs only the project's own files: the yes for the command covers it.
+        results.push(await hooks.approveCommand(one, check, NO_DRAFTS));
+        // Drafts not known: asked (fail closed).
+        results.push(await hooks.approveCommand(one, check));
+      },
+    });
+    const sending = controller.send("add users");
+    const a = await waitForCard(controller, "approval");
+    await controller.decide(a.id, { kind: "allow", remember: true });
+    const b = await waitForCard(controller, "approval");
+    expect(b.text).toMatch(/You allowed this command earlier in this run, but the drafts have changed since, so I ask again\. The copy it runs in holds 2 drafted files you have not accepted \(src\/model\.test\.ts, src\/model\.ts\), and the command can run them\./);
+    await controller.decide(b.id, { kind: "allow", remember: true });
+    const c = await waitForCard(controller, "approval");
+    expect(c.agentName).toBe("Add API");
+    expect(c.text).not.toMatch(/You allowed this command earlier/);
+    await controller.decide(c.id, { kind: "allow", remember: true });
+    const d = await waitForCard(controller, "approval");
+    expect(d.text).not.toMatch(/drafted file/);
+    await controller.decide(d.id, { kind: "deny" });
+    await sending;
+    expect(results).toEqual([true, true, true, true, false]);
+    expect((await controller.state()).current!.entries.filter((e) => e.kind === "approval")).toHaveLength(4);
   });
 
   it("runs check commands without asking when commands are auto-approved", async () => {

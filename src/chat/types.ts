@@ -33,6 +33,8 @@ export interface ChatEntry {
   rememberable?: boolean;
   /** For an approval card: the label of that button. */
   rememberLabel?: string;
+  /** For a command approval: how many drafted files the command can run. Above 0 the row always opens before Allow. */
+  draftCount?: number;
   /** For an approval card: the file change waiting for approval, as removed (-) and added (+) lines. */
   preview?: string;
   /** For a run summary: what can be applied or retried. */
