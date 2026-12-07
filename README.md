@@ -82,7 +82,7 @@ What works now:
 ## Try it
 
 1. Start a local model, for example `ollama run qwen3.8:27b`.
-2. Install a released VSIX: the current version is <!-- release:version -->0.7.0<!-- /release:version -->. Download `agentic-code-plugin-<version>.vsix` from the repository's [Releases](https://github.com/oslind/agentic_code_plugin/releases) page, check it against the `.sha256` file next to it (`sha256sum -c agentic-code-plugin-<version>.vsix.sha256`), and run `code --install-extension agentic-code-plugin-<version>.vsix --force`.
+2. Install a released VSIX: the current version is <!-- release:version -->0.7.1<!-- /release:version -->. Download `agentic-code-plugin-<version>.vsix` from the repository's [Releases](https://github.com/oslind/agentic_code_plugin/releases) page, check it against the `.sha256` file next to it (`sha256sum -c agentic-code-plugin-<version>.vsix.sha256`), and run `code --install-extension agentic-code-plugin-<version>.vsix --force`.
    To work on the extension instead, run `npm install` and `npm run compile`, then press F5 in VS Code to open an Extension Development Host.
    To install your own build as a regular extension, build a `.vsix` and install that file:
    ```sh
