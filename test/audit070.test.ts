@@ -10,6 +10,7 @@ import * as path from "path";
 import picomatch from "picomatch";
 import { afterEach, describe, expect, it } from "vitest";
 import { ScratchCopy } from "../src/changes/scratch";
+import { keyTransportProblem, OpenAICompatibleProvider } from "../src/providers/openaiCompatible";
 import { hasControlChars, normalizeWorkspacePath } from "../src/tools/paths";
 import { checkToolCall, isProtectedPath, isSecretPath } from "../src/tools/policy";
 import { WorkspaceSandbox } from "../src/tools/sandbox";
@@ -87,5 +88,43 @@ describe("finding 1: secret files below a folder whose name holds a line break",
     }
     const copy = await new ScratchCopy(root, ["t"], []).sync(new Map());
     expect(await fs.readdir(path.join(copy, "src"))).toEqual(["ok.js"]);
+  });
+});
+
+describe("finding 3: an API key is never sent over plain http to another machine", () => {
+  const ok = () => new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+  const provider = (baseUrl: string, apiKey: string | undefined, calls: { url: string; init: RequestInit }[]) =>
+    new OpenAICompatibleProvider(
+      { baseUrl, apiKey, model: "m", contextWindow: 4096, temperature: 0, requestTimeoutMs: 1000, structuredOutput: "none" },
+      (async (url: string, init: RequestInit) => {
+        calls.push({ url, init });
+        return ok();
+      }) as unknown as typeof fetch,
+    );
+
+  it("refuses http to a remote host with a key, before anything is sent", async () => {
+    for (const url of ["http://models.example.com/v1", "http://192.168.1.20:11434/v1", "http://[2001:db8::1]/v1", "ftp://x/v1", "not a url"]) {
+      const calls: { url: string; init: RequestInit }[] = [];
+      await expect(provider(url, "sk-mine", calls).chat({ messages: [{ role: "user", content: "hi" }] }), url).rejects.toThrow(/API key/);
+      expect(calls, url).toHaveLength(0);
+    }
+  });
+
+  it("allows https anywhere, http to this machine, and http anywhere without a key", async () => {
+    for (const [url, key] of [
+      ["https://models.example.com/v1", "sk-mine"],
+      ["http://localhost:11434/v1", "sk-mine"],
+      ["http://127.0.0.1:1234/v1", "sk-mine"],
+      ["http://[::1]:8000/v1", "sk-mine"],
+      ["http://192.168.1.20:11434/v1", undefined],
+    ] as const) {
+      const calls: { url: string; init: RequestInit }[] = [];
+      await provider(url, key, calls).chat({ messages: [{ role: "user", content: "hi" }] });
+      expect(calls, url).toHaveLength(1);
+      // With a key, redirects are refused, so the key goes only where the user said.
+      expect(calls[0]!.init.redirect, url).toBe(key ? "error" : undefined);
+    }
+    expect(keyTransportProblem("http://localhost:11434/v1", "k")).toBeUndefined();
+    expect(keyTransportProblem("http://evil.localhost.example.com/v1", "k")).toMatch(/not https/);
   });
 });

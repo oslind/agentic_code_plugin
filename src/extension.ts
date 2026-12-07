@@ -13,7 +13,7 @@ import { fileTree } from "./context/budget";
 import { parallelWaves } from "./coordinator/plan";
 import { planRequest } from "./coordinator/planner";
 import { callStructured } from "./llm/structured";
-import { OpenAICompatibleProvider } from "./providers/openaiCompatible";
+import { keyTransportProblem, OpenAICompatibleProvider } from "./providers/openaiCompatible";
 import { RetryingProvider } from "./providers/retrying";
 import { TaskStore } from "./state/taskStore";
 import { WorkspaceSandbox } from "./tools/sandbox";
@@ -376,7 +376,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (key.trim()) await context.secrets.store(API_KEY_SECRET, key.trim());
       else await context.secrets.delete(API_KEY_SECRET);
       setSecretApiKey(key);
-      vscode.window.showInformationMessage(key.trim() ? "API key saved in secret storage." : "API key removed.");
+      const problem = keyTransportProblem(readModelConfig().baseUrl, key.trim() || undefined);
+      if (problem) vscode.window.showWarningMessage(`API key saved in secret storage. ${problem}`);
+      else vscode.window.showInformationMessage(key.trim() ? "API key saved in secret storage." : "API key removed.");
     }),
     vscode.commands.registerCommand("agentic.testModelConnection", async () => {
       const config = readModelConfig();
