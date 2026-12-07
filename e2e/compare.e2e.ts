@@ -30,6 +30,7 @@ import { Worker } from "../src/worker/worker";
 import { runScenario } from "./harness";
 import { isOllama, liveConfigFromEnv, liveProvider, RecordingProvider, saveRecording, unloadOllama } from "./providers";
 import { finalAnswerOf, usageOf } from "./bench/scoreboard";
+import { ModelProvider } from "../src/providers/types";
 
 const env = process.env;
 const live = env.AGENTIC_COMPARE === "1" ? liveConfigFromEnv(env) : undefined;
@@ -85,6 +86,23 @@ interface Outcome {
   transcript?: string;
 }
 
+/**
+ * The worker's write result says "a draft ... the user reviews it ... say it is ready for review", the
+ * plugin's own review wording. A plain single conversation never sees it, and in single-1 (2026-12-07) it
+ * made qwen stop after part 1. Oskar chose (2026-12-07) to rerun single with a neutral result instead:
+ * the single run's writes are applied at its end anyway. Only the model's view changes, not plugin code.
+ */
+const DRAFT_WORDING = /This is a draft, not in the project yet: the user reviews it and decides whether to accept it\. Do not say the file was created or updated; say it is ready for review\./g;
+const NEUTRAL_WORDING = "The file is written for this task. Carry on with the rest of the request.";
+
+export function neutralDrafts(model: ModelProvider): ModelProvider {
+  return {
+    model: model.model,
+    contextWindow: model.contextWindow,
+    chat: (request) => model.chat({ ...request, messages: request.messages.map((m) => ({ ...m, content: m.content.replace(DRAFT_WORDING, NEUTRAL_WORDING) })) }),
+  };
+}
+
 async function runSingleOn(files: Record<string, string>, prompt: string, project: string): Promise<Outcome> {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agentic-compare-single-"));
   const ws = path.join(tmp, "project");
@@ -93,7 +111,7 @@ async function runSingleOn(files: Record<string, string>, prompt: string, projec
     await fs.writeFile(path.join(ws, rel), text);
   }
   const root = await fs.realpath(ws);
-  const provider = new RecordingProvider(liveProvider(live!, log));
+  const provider = new RecordingProvider(env.AGENTIC_COMPARE_DRAFT_WORDING === "plugin" ? liveProvider(live!, log) : neutralDrafts(liveProvider(live!, log)));
   const abort = new AbortController();
   const started = Date.now();
   const timer = setTimeout(() => abort.abort(new Error("timed out")), timeoutMs);
@@ -198,7 +216,7 @@ describe.skipIf(!live)(`comparison attempt with ${live?.model ?? "no model"}`, (
     if (out.transcript) await fs.writeFile(path.join(attemptDir, "transcript.md"), out.transcript);
     const minutes = Math.round(out.durationMs / 6000) / 10;
     const commit = (await sh("git", ["rev-parse", "--short", "HEAD"], __dirname)).output.trim() || undefined;
-    const record = { ...meta, pluginCommit: commit, model: live.model, context: live.contextWindow, started: started.toISOString(), finished: new Date().toISOString(), minutes, ended: out.ended, ...usage };
+    const record = { ...meta, pluginCommit: commit, ...(mode === "single" ? { draftWording: env.AGENTIC_COMPARE_DRAFT_WORDING === "plugin" ? "plugin" : "neutral" } : {}), model: live.model, context: live.contextWindow, started: started.toISOString(), finished: new Date().toISOString(), minutes, ended: out.ended, ...usage };
     await fs.writeFile(path.join(attemptDir, "run.json"), JSON.stringify(record, null, 2) + "\n");
     log(`${mode}: ${out.ended} after ${minutes} min, ${usage.modelCalls} model calls, peak prompt ${usage.peakPromptTokens} tokens`);
 

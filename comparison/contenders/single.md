@@ -40,3 +40,12 @@ Settings and their defaults: `AGENTIC_COMPARE_TIMEOUT_MIN=240`, `AGENTIC_COMPARE
 The runner loads the attempt's copy, runs the conversation, writes what it wrote back into the copy
 (also when it timed out), and leaves `run.json`, `final-message.md`, `events.log` and
 `model-calls.jsonl` in the attempt folder.
+
+## Neutral write results (from 2026-12-07)
+
+The worker's write result is the plugin's review wording ("This is a draft ... say it is ready for
+review"). A plain single conversation never sees that, and in single-1 it made qwen stop after the
+analysis. Oskar chose to rerun single with a neutral result instead ("The file is written for this
+task. Carry on with the rest of the request."); the runner rewrites only what the model sees, and
+`run.json` records `draftWording`. `AGENTIC_COMPARE_DRAFT_WORDING=plugin` restores the old wording.
+single-1 (plugin wording) is kept as recorded; single-2 is the rerun.
