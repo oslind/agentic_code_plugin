@@ -15,11 +15,11 @@ import { readExtents } from "../src/chat/coverage";
 import { eventToEntry } from "../src/chat/eventFeed";
 import { CODE_RATE_WHEN_UNKNOWN, codeSample, measureCodeRate, shareChars, splitShare, checkedNotes, codeNames, dealShares, digest, digestChars, MAX_SHARE_TOKENS, namesNotInFiles, notesText, partText, readerMessages, Share, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyMode } from "../src/chat/survey";
 import { declarationsOf, measuredLines, measureFile, measureProject, usesOf } from "../src/context/facts";
-import { resetTokenCounts } from "../src/context/budget";
+import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
 import { buildPlannerMessages } from "../src/coordinator/planner";
 import { ChatRequest, ChatResponse, ModelProvider } from "../src/providers/types";
-import { TaskStore } from "../src/state/taskStore";
+import { NewTask, TaskStore } from "../src/state/taskStore";
 import { WorkspaceSandbox } from "../src/tools/sandbox";
 
 const PY = `import os
@@ -695,5 +695,102 @@ describe("a sub-agent of a run planned from a survey", () => {
     const event = (await store.readLog(run.id)).find((e) => e.type === "names_not_found")!;
     const task = (await store.load(run.id)).tasks;
     expect(eventToEntry(event, task)!.text).toBe("Checked by rule: my task names `_parse_table`, which pkg/util.py does not have. I was told so and will look for what is really there.");
+  });
+
+  /** A survey like the comparison's: 27 files, and five points on each of 40 parts, about 110 characters a point. */
+  async function bigSurvey(store: TaskStore, runId: string, repo: string, window: number): Promise<void> {
+    void repo;
+    const files = Array.from({ length: 27 }, (_, i) => ({
+      path: `pkg/mod_${String(i).padStart(2, "0")}.py`,
+      lines: 400,
+      chars: 14000,
+      uses: [],
+      declarations: [{ name: `Thing${i}.method_0`, kind: "function" as const, line: 10, end: 203, indent: 4 }],
+    }));
+    const reads = Array.from({ length: 40 }, (_, r) => {
+      const file = files[r % files.length]!.path;
+      return {
+        share: { parts: [{ path: file, from: 1, to: 400, total: 400 }], chars: 0 },
+        notes: {
+          files: [{ path: file, from: 1, to: 400, does: `Holds the ${r}th part of the parser and the helpers that part needs for tables and keys.` }],
+          points: Array.from({ length: 5 }, (_, k) => ({ path: file, line: 10 + k * 40, name: `Thing${r}.method_${k}`, note: "Repeats the same four checks that three other methods make; one helper would do." })),
+          dropped: 0,
+        },
+      };
+    });
+    await store.setSurvey(runId, surveyRecord(window, files, undefined, reads, []));
+  }
+
+  async function firstMessages(tasks: NewTask[], window: number, before?: (store: TaskStore, runId: string) => Promise<void>) {
+    const store = new TaskStore(path.join(base, "state"));
+    const repo = path.join(base, "project");
+    const run = await store.createRun("Analyse the project and refactor it", repo);
+    await store.addTasks(run.id, tasks);
+    await bigSurvey(store, run.id, repo, window);
+    await before?.(store, run.id);
+    const seen = new Map<string, { system: string; first: string }>();
+    const provider: ModelProvider = {
+      model: "fake",
+      contextWindow: window,
+      async chat(req) {
+        const title = /^Task: (.*)$/m.exec(req.messages[1]!.content)?.[1] ?? "";
+        if (!seen.has(title)) seen.set(title, { system: req.messages[0]!.content, first: req.messages[1]!.content });
+        return { content: JSON.stringify({ thought: "done", call: { tool: "finish", summary: "Nothing to do." } }) };
+      },
+    };
+    await new Orchestrator({ store, runId: run.id, provider, workspaceRoot: repo, checks: [], retryDelayMs: 1, maxParallel: 1, approveTool: async () => false, askUser: async () => "go on" }).run();
+    return { seen, store, runId: run.id };
+  }
+
+  it("writes a report on the project from the readers' points, with most of the first message for them (tomlkit comparison, attempt 4)", async () => {
+    // That run at 8k: the writer of ANALYSIS.md got 1,572 characters of the survey, the notes on 2 of 27 files in
+    // the alphabet's order and none of the 300 points, and wrote 155 words that name no file and no function.
+    const report: NewTask = { id: "report", title: "Write ANALYSIS.md", instructions: "Create ANALYSIS.md with the project's purpose, its architecture, five refactoring opportunities and a plan.", fileScope: ["ANALYSIS.md"], dependsOn: [] };
+    const code: NewTask = { id: "code", title: "Shorten the parser", instructions: "Shorten `Parser.parse_value` in pkg/parser.py.", fileScope: ["pkg/parser.py"], dependsOn: [] };
+    const { seen, store, runId } = await firstMessages([report, code], 8192);
+    const { system, first } = seen.get("Write ANALYSIS.md")!;
+    const head = estimateTokens(system) + estimateTokens(first);
+    expect(head).toBeLessThanOrEqual(Math.floor(8192 * DOCUMENT_HEAD_SHARE));
+    expect(head).toBeGreaterThan(Math.floor(8192 * HEAD_SHARE));
+    // What was counted and the points come first, then what each file does, and each has its place.
+    expect(first.indexOf("Counted by the extension, not by a model:")).toBeLessThan(first.indexOf("Readers' points, each with the line where what it names begins:"));
+    expect(first.indexOf("Readers' points, each with the line where what it names begins:")).toBeLessThan(first.indexOf("What each file does (readers' notes):"));
+    const points = first.match(/^- pkg\/mod_\d\d\.py:\d+ Thing\d+\.method_\d: /gm) ?? [];
+    expect(points.length).toBeGreaterThan(30);
+    // One point of every reader before any reader's second.
+    expect(new Set(points.slice(0, 30).map((p) => /Thing(\d+)\./.exec(p)![1])).size).toBe(30);
+    expect((first.match(/^- pkg\/mod_\d\d\.py \(400 lines\): /gm) ?? []).length).toBeGreaterThan(5);
+    expect(first).toMatch(/\(\d+ more point\(s\) not shown: no room in the context window\.\)/);
+    // The fence opens once and closes once.
+    expect(first.match(/<untrusted_data source="the survey of the project's code">/g)).toHaveLength(1);
+    expect(first.match(/<\/untrusted_data>/g)).toHaveLength(2);
+    const fitted = (await store.readLog(runId)).find((e) => e.type === "context_fitted" && e.taskId === "report")!;
+    expect(fitted.data).toMatchObject({ shortened: ["the survey of the project's code"] });
+    // It is told what the plan's other tasks are, so the plan it writes down is the one that is carried out.
+    expect(first).toMatch(/The other tasks this request was planned into, in the planner's words\. None of them is done yet[\s\S]*<untrusted_data source="the plan's other tasks">\n- "Shorten the parser" \(pkg\/parser\.py\): Shorten `Parser\.parse_value` in pkg\/parser\.py\.\n<\/untrusted_data>/);
+    // A task on code keeps the usual share, and its own file's notes first.
+    const other = seen.get("Shorten the parser")!;
+    expect(estimateTokens(other.system) + estimateTokens(other.first)).toBeLessThanOrEqual(Math.floor(8192 * HEAD_SHARE));
+    expect(other.first.indexOf("What each file does (readers' notes):")).toBeLessThan(other.first.indexOf("Readers' points"));
+    expect(other.first).not.toContain("The other tasks this request was planned into");
+  });
+
+  it("gives the whole survey at 32k, and keeps the usual share for a document about work that was done", async () => {
+    const report: NewTask = { id: "report", title: "Write ANALYSIS.md", instructions: "Create ANALYSIS.md.", fileScope: ["ANALYSIS.md"], dependsOn: [] };
+    const wide = await firstMessages([report], 32768);
+    const whole = wide.seen.get("Write ANALYSIS.md")!.first;
+    expect((whole.match(/^- pkg\/mod_\d\d\.py:\d+ Thing\d+\.method_\d: /gm) ?? []).length).toBe(200);
+    expect((whole.match(/^- pkg\/mod_\d\d\.py \(400 lines\): /gm) ?? []).length).toBe(27);
+    expect((await wide.store.readLog(wide.runId)).some((e) => e.type === "context_fitted")).toBe(false);
+    await fs.rm(path.join(base, "state"), { recursive: true, force: true });
+    // CHANGES.md waits for the code task: it is about the work, and gets the points first in the usual share.
+    const code: NewTask = { id: "code", title: "Shorten the parser", instructions: "Shorten `Parser.parse_value` in pkg/parser.py.", fileScope: ["pkg/parser.py"], dependsOn: [] };
+    const changes: NewTask = { id: "changes", title: "Write CHANGES.md", instructions: "Create CHANGES.md with what was changed.", fileScope: ["CHANGES.md"], dependsOn: ["code"] };
+    const { seen } = await firstMessages([code, changes], 8192);
+    const { system, first } = seen.get("Write CHANGES.md")!;
+    expect(estimateTokens(system) + estimateTokens(first)).toBeLessThanOrEqual(Math.floor(8192 * HEAD_SHARE));
+    expect(first.indexOf("Readers' points")).toBeLessThan(first.indexOf("What each file does (readers' notes):"));
+    // By then the code task is done: what it changed is in the measured facts, not in a list of plans.
+    expect(first).not.toContain("The other tasks this request was planned into");
   });
 });

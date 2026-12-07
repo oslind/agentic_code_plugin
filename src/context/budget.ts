@@ -86,6 +86,13 @@ export function estimateTokens(text: string): number {
 
 /** Share of the context window the fixed start of a sub-agent's conversation (its rules and its task message) may take. */
 export const HEAD_SHARE = 0.4;
+/**
+ * HEAD_SHARE for a sub-agent that writes a document from the survey of the code and nothing else (no code of its
+ * own to read, no earlier task's work to describe). What it is given is its material, and its own steps are few:
+ * the write, and the finish. Comparison attempt 4: the report on the whole project was written from 1,572
+ * characters of the survey.
+ */
+export const DOCUMENT_HEAD_SHARE = 0.6;
 /** Share of the context window one tool result (a file read, a search, a command's output) may take. */
 export const RESULT_SHARE = 0.16;
 /** Share of the context window the reads the extension makes for a sub-agent before its first step may take (worker/prepare.ts). */
@@ -112,6 +119,12 @@ export interface ContextSection {
    * that must be cut is cut inside the frame, so the fence always closes.
    */
   wrap?: (text: string) => string;
+  /**
+   * The section written again for a smaller room, in tokens: a text put together from parts (the survey of the
+   * code) keeps the parts that matter in the room it gets, instead of losing whatever stood last. Used when the
+   * section does not fit whole; what it returns is still cut if it is too large.
+   */
+  refit?: (tokens: number) => string | undefined;
 }
 
 export interface FittedContext {
@@ -147,9 +160,17 @@ export function fitToBudget(sections: ContextSection[], budgetTokens: number): F
       continue;
     }
     const room = budgetTokens - used - (s.wrap ? estimateTokens(s.wrap("")) : 0);
+    const again = room > 0 ? s.refit?.(room) : undefined;
+    if (again && estimateTokens(framed(s, again)) <= budgetTokens - used) {
+      kept.set(s, framed(s, again));
+      used += estimateTokens(framed(s, again));
+      truncated.push(s.name);
+      continue;
+    }
+    const text = again ?? s.text;
     // A section whose text holds its own fences (skills, fenced findings) is closed again after the cut.
-    const ownFences = !s.wrap && s.text.includes(`<${DATA_TAG}`);
-    const cutText = truncateToTokens(s.text, ownFences ? room - 40 : room);
+    const ownFences = !s.wrap && text.includes(`<${DATA_TAG}`);
+    const cutText = truncateToTokens(text, ownFences ? room - 40 : room);
     const cut = cutText && ownFences ? closeOpenFences(cutText) : cutText;
     if (cut) {
       kept.set(s, framed(s, cut));

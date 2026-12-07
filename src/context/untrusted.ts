@@ -164,7 +164,10 @@ export function safeFileName(name: string): string {
  * would then read as data, or data as the prompt's own text.
  */
 export function closeOpenFences(text: string): string {
-  const opens = (text.match(new RegExp(`<${DATA_TAG}[\\s>]`, "g")) ?? []).length;
+  // The rule and the reminder name the tag in a sentence ("inside <untrusted_data> tags"): that opens nothing.
+  // Comparison attempt 4: a cut note counted the rule's own words as a fence and got two closing tags.
+  const named = (text.match(new RegExp(`<${DATA_TAG}> tags\\b`, "g")) ?? []).length;
+  const opens = (text.match(new RegExp(`<${DATA_TAG}[\\s>]`, "g")) ?? []).length - named;
   const closes = (text.match(new RegExp(`</${DATA_TAG}>`, "g")) ?? []).length;
   return opens > closes ? `${text}${`\n</${DATA_TAG}>`.repeat(opens - closes)}\n${DATA_REMINDER}` : text;
 }

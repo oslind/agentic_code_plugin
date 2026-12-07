@@ -1,5 +1,5 @@
 import { digest, digestChars, namesNotInFiles } from "../chat/survey";
-import { HEAD_SHARE } from "../context/budget";
+import { DOCUMENT_HEAD_SHARE, HEAD_SHARE, tokenRate } from "../context/budget";
 import { userRulesOf } from "../context/userRules";
 import { SkillCatalog } from "../skills/catalog";
 import { promises as fs } from "fs";
@@ -286,22 +286,54 @@ export class Orchestrator {
    * coordinator learned before planning, and what the tasks it depends on
    * reported when they finished.
    */
-  private async briefingFor(task: Task): Promise<ContextNote[]> {
+  private async briefingFor(task: Task): Promise<{ notes: ContextNote[]; headShare?: number }> {
     const run = await this.o.store.load(this.o.runId);
     const parts: ContextNote[] = [];
     // Briefings and reports were written by models that read project files: data, never instructions.
     if (run.briefing) parts.push({ name: "what the coordinator knows about the project", priority: 40, text: untrustedSection("What the coordinator knows about this project:", "earlier research and sub-agent reports", run.briefing) });
+    // A task that writes a document gets the work so far as the extension measured it (below). While there is none,
+    // and it waits for no other task, it can only be about the project as it is: it is written from the survey.
+    const documents = writesDocumentsOnly(task.fileScope);
+    const facts = documents ? measureRun(run, await this.o.store.readLog(this.o.runId).catch(() => []), task.id) : undefined;
+    const fromSurvey = !!run.survey && documents && task.dependsOn.length === 0 && !hasFacts(facts!);
     // The survey of the code the run was planned from: what bears on this task's files first, sized to the window.
     // Comparison on tomlkit: the report on the whole project was written from four research reports cut to 600
-    // characters each, by a sub-agent that had read none of the code.
+    // characters each, by a sub-agent that had read none of the code. Attempt 4: the survey was there, and the
+    // writer of the report got the notes on 2 of 27 files in the alphabet's order and none of the 300 points. A
+    // document has no code file of its own, so it gets the readers' points and the counted facts first; one that
+    // is written from the survey alone gets as much of it as the first message holds.
     if (run.survey) {
+      const survey = run.survey;
+      const focus = documents ? { pointsFirst: true } : { files: task.fileScope };
+      const section = (chars: number) =>
+        untrustedSection(
+          "A survey of the project's code, made before this work was planned: facts the extension counted, and readers' notes on the lines they read. Use it to find your way; read the lines themselves before you change them or state something about them:",
+          "the survey of the project's code",
+          digest(survey, chars, focus),
+        );
+      const frame = section(0).length - digest(survey, 0, focus).length;
       parts.push({
         name: "the survey of the project's code",
         priority: 65,
+        text: section(digestChars(this.o.provider.contextWindow, fromSurvey ? DOCUMENT_HEAD_SHARE * 0.9 : HEAD_SHARE * 0.35)),
+        // Too large for the room it gets: put together again for that room, so each of its parts keeps its share.
+        refit: (tokens) => {
+          const chars = Math.floor(tokens * tokenRate()) - frame;
+          return chars >= 400 ? section(chars) : undefined;
+        },
+      });
+    }
+    // A document written before any work is often about the plan itself (a report that ends with what will be
+    // changed). Attempt 4: the report's plan was made up by its writer, and the tasks that ran were other ones.
+    const planned = documents && !hasFacts(facts!) ? run.tasks.filter((t) => t.id !== task.id && !["done", "failed", "cancelled"].includes(t.status) && t.fileScope.some((f) => !writesDocumentsOnly([f]))).slice(0, 10) : [];
+    if (planned.length) {
+      parts.push({
+        name: "the other tasks of the plan",
+        priority: 70,
         text: untrustedSection(
-          "A survey of the project's code, made before this work was planned: facts the extension counted, and readers' notes on the lines they read. Use it to find your way; read the lines themselves before you change them or state something about them:",
-          "the survey of the project's code",
-          digest(run.survey, digestChars(this.o.provider.contextWindow, HEAD_SHARE * 0.35), { files: task.fileScope }),
+          "The other tasks this request was planned into, in the planner's words. None of them is done yet: they are planned work. Where your document says what is going to be changed, these are the changes that are planned; never write of one as done.",
+          "the plan's other tasks",
+          planned.map((t) => `- "${t.title}"${t.fileScope.length ? ` (${t.fileScope.slice(0, 3).join(", ")})` : ""}: ${t.instructions.replace(/\s+/g, " ").slice(0, 240)}`).join("\n"),
         ),
       });
     }
@@ -329,8 +361,7 @@ export class Orchestrator {
     if (reports.length) parts.push({ name: "the reports of the tasks it builds on", priority: 60, text: untrustedSection("The tasks you build on are done. Their reports:", "reports from the tasks you build on", reports.join("\n")) });
     // A task that writes a document gets the work so far as the extension measured it, not only as the reports tell
     // it (coordinator/runFacts.ts): what each draft changes, how each command last ended, which tasks failed.
-    if (writesDocumentsOnly(task.fileScope)) {
-      const facts = measureRun(run, await this.o.store.readLog(this.o.runId).catch(() => []), task.id);
+    if (facts) {
       if (hasFacts(facts)) {
         parts.push({
           name: "what the request has changed so far, measured",
@@ -357,7 +388,7 @@ export class Orchestrator {
         ),
       });
     }
-    return parts;
+    return { notes: parts, ...(fromSurvey ? { headShare: DOCUMENT_HEAD_SHARE } : {}) };
   }
 
   /**
@@ -500,7 +531,8 @@ export class Orchestrator {
       const accept = planned.acceptance ?? [];
       const mine = checksForTask(accept, fresh, planned.tasks.filter((t) => t.id === task.id || !["done", "failed", "cancelled"].includes(t.status)), planned.tasks.length);
       const accepted = acceptanceNote(mine);
-      const note: ContextNote[] | undefined = checkpoint ? undefined : [...(await this.briefingFor(fresh)), ...this.previousAttemptNote(fresh), ...(accepted ? [{ name: "the checks its result must pass", priority: 90, text: accepted }] : [])];
+      const briefing = checkpoint ? undefined : await this.briefingFor(fresh);
+      const note: ContextNote[] | undefined = briefing && [...briefing.notes, ...this.previousAttemptNote(fresh), ...(accepted ? [{ name: "the checks its result must pass", priority: 90, text: accepted }] : [])];
       await this.setStatus(task, "running");
       const before = fresh.dependsOn.map((id) => planned.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && t.status === "failed");
       if (before.length && !checkpoint) {
@@ -563,6 +595,7 @@ export class Orchestrator {
         terminal: this.o.terminal,
         task,
         context: note,
+        headShare: briefing?.headShare,
         targets: place?.targets,
         checks: this.o.checks,
         // From the user's own words only: the plan and the task text are model-written.

@@ -48,6 +48,8 @@ export interface ContextNote {
   text: string;
   /** Higher is kept first. The task's skills count as 30, the list of other skills as 35. */
   priority: number;
+  /** The note written again to fit a smaller room, in tokens (see ContextSection.refit). */
+  refit?: (tokens: number) => string | undefined;
 }
 
 export interface WorkerOptions {
@@ -61,6 +63,11 @@ export interface WorkerOptions {
   task: Task;
   /** Extra notes for the first message, such as what a failed earlier attempt did. As parts, each can give way on its own. */
   context?: string | ContextNote[];
+  /**
+   * Share of the context window the rules and the first message may take, when not HEAD_SHARE. A task that writes
+   * a document from the survey of the code reads little itself: what it is given is what it writes from.
+   */
+  headShare?: number;
   /**
    * The places in its files the task is about, measured by the extension (coordinator/targets.ts). In a file too
    * long to show whole, their lines are what is read for it before the first step, instead of the file's start.
@@ -401,12 +408,12 @@ export class Worker {
     const { task, context } = this.opts;
     const notes: ContextNote[] = typeof context === "string" ? [{ name: "notes", text: context, priority: 50 }] : (context ?? []);
     const window = this.opts.provider.contextWindow;
-    const room = window > 0 ? Math.floor(window * HEAD_SHARE) - rulesTokens - 8 : Number.MAX_SAFE_INTEGER;
+    const room = window > 0 ? Math.floor(window * (this.opts.headShare ?? HEAD_SHARE)) - rulesTokens - 8 : Number.MAX_SAFE_INTEGER;
     const build = (giveSkills: boolean) => {
       const skills = this.skillParts(giveSkills ? (task.skills ?? []) : undefined);
       const sections: ContextSection[] = [
         { name: "task", text: `Task: ${task.title}\n\n${task.instructions}`, priority: 100, required: true },
-        ...notes.filter((n) => n.text.trim()).map((n) => ({ name: n.name, text: n.text, priority: n.priority })),
+        ...notes.filter((n) => n.text.trim()).map((n) => ({ name: n.name, text: n.text, priority: n.priority, refit: n.refit })),
         ...(skills.givenText ? [{ name: "skills", text: skills.givenText, priority: 30 }] : []),
         ...(skills.index ? [{ name: "the list of skills", text: skills.index, priority: 35 }] : []),
         ...(this.opts.askCoordinator ? [{ name: "kickoff", text: KICKOFF, priority: 100, required: true }] : []),
