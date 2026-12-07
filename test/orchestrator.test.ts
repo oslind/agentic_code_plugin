@@ -5,6 +5,7 @@ import { tmpdir } from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { acceptChange, changeKind, rejectChange, resolveConflict, revertChange } from "../src/changes/review";
+import { eventToEntry } from "../src/chat/eventFeed";
 import { CheckConfig } from "../src/checks/runner";
 import { mentionsFile, Orchestrator, OrchestratorOptions } from "../src/coordinator/orchestrator";
 import { ProviderError } from "../src/providers/openaiCompatible";
@@ -326,6 +327,46 @@ describe("Orchestrator without git", () => {
     expect(a.error).toMatch(/Checks failed: test/);
     expect(a.unfinished).toEqual([{ path: "a.txt", content: "x" }]);
     expect(await changesOf(runId)).toEqual([]);
+  });
+
+  it("lets the tasks after a failed one do their own work, unless they need what it was to add (tomlkit comparison, the final rerun)", async () => {
+    // The plan of that run was one chain on three files. Its first task ran out of turns and five never started.
+    await mkdir(path.join(repo, "pkg"));
+    await writeFile(path.join(repo, "pkg/container.py"), "class Container:\n    def append(self, key, item):\n        return self\n");
+    await writeFile(path.join(repo, "pkg/parser.py"), "class Parser:\n    def parse(self):\n        return 1\n");
+    const t = (id: string, title: string, instructions: string, fileScope: string[], dependsOn: string[]): NewTask => ({ id, title, instructions, fileScope, dependsOn });
+    const runId = await setup([
+      t("split", "Split append", "Extract the validation of `Container.append` in pkg/container.py into a new method `_validate_key`.", ["pkg/container.py"], []),
+      t("add", "Split the adding", "Extract the adding at the end of `Container.append` in pkg/container.py into a method.", ["pkg/container.py"], ["split"]),
+      t("parser", "Improve parser errors", "Improve the error message in `Parser.parse` in pkg/parser.py.", ["pkg/parser.py"], ["add"]),
+      t("use", "Use the new method", "Call `_validate_key` from `Container.append` in pkg/container.py.", ["pkg/container.py"], ["split"]),
+      t("changes", "Write CHANGES", "Write CHANGES.md with what was changed.", ["CHANGES.md"], ["parser"]),
+    ]);
+    const seen: ChatRequest[] = [];
+    const provider = scripted({ "Split append": [], "Split the adding": [write("pkg/container.py", "class Container:\n    def append(self, key, item):\n        return self._add(key, item)\n\n    def _add(self, key, item):\n        return self\n"), finish], "Improve parser errors": [write("pkg/parser.py", "class Parser:\n    def parse(self):\n        return 2\n"), finish], "Write CHANGES": [write("CHANGES.md", "# Changes\n"), finish] }, seen);
+    const outcome = await make(runId, provider, { maxParallel: 1 }).o.run();
+    expect(outcome.failed).toEqual(["split"]);
+    expect(outcome.done.sort()).toEqual(["add", "changes", "parser"]);
+    // The one task that names what the failed task was to add still waits.
+    expect(outcome.blocked).toEqual(["use"]);
+    const first = (title: string) => seen.find((r) => new RegExp(`^Task: ${title}$`, "m").test(r.messages[1]!.content))!.messages[1]!.content;
+    expect(first("Split the adding")).toMatch(/A task planned before yours did not finish, and what it drafted was set aside: the files are as they were before it\. Your own task still stands\.[\s\S]*<untrusted_data source="the tasks before yours that did not finish">\n- "Split append" \(pkg\/container\.py\): No scripted reply left for Split append\n<\/untrusted_data>/);
+    // A task whose own dependency finished is told nothing of the kind.
+    expect(first("Improve parser errors")).not.toMatch(/planned before yours did not finish/);
+    const log = await store.readLog(runId);
+    expect(log.filter((e) => e.type === "starts_after_failure").map((e) => e.taskId)).toEqual(["add"]);
+    expect(eventToEntry(log.find((e) => e.type === "starts_after_failure")!, (await store.load(runId)).tasks)).toMatchObject({ tag: "after a failure", text: "The task planned before mine did not finish. My task names nothing it was to add and no file is missing, so I start on the files as they are and do my own part." });
+  });
+
+  it("still holds back the tasks after a failed one that was to create a file, and after one that was stopped", async () => {
+    await writeFile(path.join(repo, "b.txt"), "b\n");
+    // `new` was to create new.txt, which is not there: what waits for it waits, whatever it names.
+    const created = await setup([task("new", ["new.txt"]), task("b", ["b.txt"], ["new"])]);
+    expect((await make(created, scripted({ new: [] })).o.run()).blocked).toEqual(["b"]);
+    // A task the user stopped lets nothing past, although its file is there.
+    const stopped = await setup([task("a", ["README.md"]), task("b", ["b.txt"], ["a"])]);
+    await store.setStatus(stopped, "a", "cancelled", "Cancelled");
+    expect((await make(stopped, scripted({})).o.run()).blocked).toEqual(["b"]);
   });
 
   it("refuses writes outside the task's scope", async () => {

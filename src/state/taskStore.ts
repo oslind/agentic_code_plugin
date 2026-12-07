@@ -474,10 +474,43 @@ export function latestAccepted(changes: PendingChange[] | undefined, filePath: s
   return undefined;
 }
 
-/** Pending tasks whose dependencies are all done. */
-export function readyTasks(run: Run): Task[] {
-  const done = new Set(run.tasks.filter((t) => t.status === "done").map((t) => t.id));
-  return run.tasks.filter((t) => t.status === "pending" && t.dependsOn.every((d) => done.has(d)));
+/**
+ * Pending tasks that can start: every task they wait for is done, or failed for good and `passable` says the
+ * waiting task still has its own work (see `needsWhatFailed`). A task that was stopped lets nothing past.
+ */
+export function readyTasks(run: Run, passable?: (failed: Task, waiting: Task) => boolean): Task[] {
+  const byId = new Map(run.tasks.map((t) => [t.id, t]));
+  return run.tasks.filter(
+    (t) =>
+      t.status === "pending" &&
+      t.dependsOn.every((d) => {
+        const dep = byId.get(d);
+        return dep?.status === "done" || (dep?.status === "failed" && passable?.(dep, t) === true);
+      }),
+  );
+}
+
+/** What a task that failed was to add and did not: files of its scope that are not there, and code names of its text that its files do not have. */
+export interface NotAdded {
+  files: string[];
+  names: string[];
+}
+
+/**
+ * True when a task that waits for a failed one cannot do its own work without it: the failed task was to create a
+ * file that is still not there, or the waiting task's title or instructions give a name the failed task was to add.
+ *
+ * Comparison run of 2026-12-07, the final rerun: the planner put six tasks on three files in one chain. The first
+ * (a method of container.py) ran out of turns, and the other five (another part of that method, the parser, the
+ * items, the tests, CHANGES.md) never started. A small model orders its tasks far more often than they need each
+ * other. A task whose files are all there, and that names nothing the failed task was to add, has its own work
+ * whatever became of the one before it; what it is told is in the orchestrator (briefingFor).
+ */
+export function needsWhatFailed(waiting: Pick<Task, "title" | "instructions">, notAdded: NotAdded | undefined): boolean {
+  if (!notAdded) return false;
+  if (notAdded.files.length) return true;
+  const text = `${waiting.title}\n${waiting.instructions}`;
+  return notAdded.names.some((n) => new RegExp(`(^|[^\\w$])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`).test(text));
 }
 
 /** Throws if ids repeat, a dependency is missing, or dependencies form a cycle. */

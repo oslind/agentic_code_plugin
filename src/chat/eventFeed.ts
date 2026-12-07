@@ -334,6 +334,14 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       if (!names.length || !files.length) return undefined;
       return agent({ text: `Checked by rule: my task names ${names.map((n) => `\`${n}\``).join(", ")}, which ${files.join(", ")} ${files.length === 1 ? "does" : "do"} not have. I was told so and will look for what is really there.`, tag: "names" });
     }
+    case "starts_after_failure": {
+      // By rule (state/taskStore.needsWhatFailed): the tasks planned before this one failed, no file they were to
+      // create is missing, and this task names nothing they were to add. Only the count is shown: the titles are
+      // the plan's, a model's text.
+      const failed = Array.isArray(data.failed) ? data.failed.length : 0;
+      if (!failed) return undefined;
+      return agent({ text: `${failed === 1 ? "The task" : `${failed} tasks`} planned before mine did not finish. My task names nothing ${failed === 1 ? "it was" : "they were"} to add and no file is missing, so I start on the files as they are and do my own part.`, tag: "after a failure" });
+    }
     case "target_size": {
       // Measured by rule from the task's own files (orchestrator.placeFor). Names and paths are the project's, shown as code.
       const targets = Array.isArray(data.targets) ? data.targets.filter((t): t is Record<string, unknown> => !!t && typeof t === "object" && typeof (t as Record<string, unknown>).path === "string") : [];

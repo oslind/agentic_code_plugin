@@ -16,12 +16,13 @@ import { escapeRegExp } from "../context/outline";
 import { detectChecks } from "../checks/detect";
 import { ProviderError } from "../providers/openaiCompatible";
 import { ModelProvider } from "../providers/types";
-import { readyTasks, TaskStore } from "../state/taskStore";
-import { PendingChange, Task } from "../state/types";
+import { needsWhatFailed, NotAdded, readyTasks, TaskStore } from "../state/taskStore";
+import { PendingChange, Run, Task } from "../state/types";
 import { roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
 import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
+import { normalizeWorkspacePath } from "../tools/paths";
 import { hasFacts, measureRun, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly } from "./runFacts";
 import { commandEventData, ContextNote, CoordinatorReply, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
 import { DraftsNow, draftsOf } from "../changes/draftsNow";
@@ -200,7 +201,10 @@ export class Orchestrator {
     for (;;) {
       if (this.o.signal?.aborted) break;
       const run = await this.o.store.load(this.o.runId);
-      for (const task of readyTasks(run)) {
+      // A task that failed for good holds back the tasks planned after it only where they need what it was to add
+      // (needsWhatFailed): a file that is still not there, or a name they give.
+      const notAdded = await this.notAddedByFailed(run);
+      for (const task of readyTasks(run, (failed, waiting) => !needsWhatFailed(waiting, notAdded.get(failed.id)))) {
         if (active.size >= this.o.maxParallel) break;
         if (active.has(task.id)) continue;
         active.set(task.id, this.runTask(task).finally(() => active.delete(task.id)));
@@ -223,6 +227,34 @@ export class Orchestrator {
       failed: after.tasks.filter((t) => t.status === "failed" || t.status === "cancelled").map((t) => t.id),
       blocked: after.tasks.filter((t) => t.status === "pending").map((t) => t.id),
     };
+  }
+
+  /** The code names each failed task's text gives that its files do not have, found once per task. */
+  private namesNotAdded = new Map<string, string[]>();
+
+  /**
+   * For each task that failed for good, what it was to add and did not: the files of its scope that are not in the
+   * project and that no kept draft holds (patterns left out), and the code names its title and instructions give
+   * that none of its files has, as they are now.
+   */
+  private async notAddedByFailed(run: Run): Promise<Map<string, NotAdded>> {
+    const out = new Map<string, NotAdded>();
+    const failed = run.tasks.filter((t) => t.status === "failed");
+    if (!failed.length) return out;
+    const drafted = new Set((run.changes ?? []).filter((c) => c.status === "pending" || c.status === "accepted").map((c) => c.path));
+    // Looked up inside the workspace only (resolveExisting refuses a path that leaves it).
+    const sandbox = await WorkspaceSandbox.create(this.root);
+    for (const t of failed) {
+      const files: string[] = [];
+      for (const raw of t.fileScope) {
+        const file = /[*?[\]{}]/.test(raw) ? undefined : normalizeWorkspacePath(raw);
+        if (!file || drafted.has(file)) continue;
+        if (!(await sandbox.resolveExisting(file).then(() => true, () => false))) files.push(file);
+      }
+      if (!this.namesNotAdded.has(t.id)) this.namesNotAdded.set(t.id, namesNotInFiles(`${t.title}\n${t.instructions}`, await scopeTexts(t, sandbox).catch(() => new Map<string, string>())));
+      out.set(t.id, { files, names: this.namesNotAdded.get(t.id)! });
+    }
+    return out;
   }
 
   private async current(taskId: string): Promise<Task | undefined> {
@@ -250,6 +282,20 @@ export class Orchestrator {
           "A survey of the project's code, made before this work was planned: facts the extension counted, and readers' notes on the lines they read. Use it to find your way; read the lines themselves before you change them or state something about them:",
           "the survey of the project's code",
           digest(run.survey, digestChars(this.o.provider.contextWindow, HEAD_SHARE * 0.35), { files: task.fileScope }),
+        ),
+      });
+    }
+    // A task it was planned after failed for good, and this one starts all the same (readyTasks, needsWhatFailed).
+    const failed = task.dependsOn.map((id) => run.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && t.status === "failed");
+    if (failed.length) {
+      const one = failed.length === 1;
+      parts.push({
+        name: "the tasks before it that did not finish",
+        priority: 88,
+        text: untrustedSection(
+          `${one ? "A task" : `${failed.length} tasks`} planned before yours did not finish, and what ${one ? "it" : "they"} drafted was set aside: the files are as they were before ${one ? "it" : "them"}. Your own task still stands. Do it on the files as they are now, and read them first. If your task needs something ${one ? "that task" : "those tasks"} had to add (a function, a class, a setting), do not write it yourself and do not work around it: finish at once and say in your summary what is missing.`,
+          "the tasks before yours that did not finish",
+          failed.map((t) => `- "${t.title}"${t.fileScope.length ? ` (${t.fileScope.slice(0, 3).join(", ")})` : ""}: ${(t.error ?? "failed").replace(/\s+/g, " ").slice(0, 200)}`).join("\n"),
         ),
       });
     }
@@ -436,6 +482,10 @@ export class Orchestrator {
       const accepted = acceptanceNote(mine);
       const note: ContextNote[] | undefined = checkpoint ? undefined : [...(await this.briefingFor(fresh)), ...this.previousAttemptNote(fresh), ...(accepted ? [{ name: "the checks its result must pass", priority: 90, text: accepted }] : [])];
       await this.setStatus(task, "running");
+      const before = fresh.dependsOn.map((id) => planned.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && t.status === "failed");
+      if (before.length && !checkpoint) {
+        await this.log("starts_after_failure", `Starts although ${before.map((t) => `"${t.title}"`).join(", ")} did not finish: no file that task was to create is missing and this task names nothing it was to add, so it does its own work on the files as they are`, task.id, { failed: before.map((t) => t.id) });
+      }
       // The project as on disk, plus what earlier tasks of this run proposed.
       const run = await this.o.store.load(this.o.runId);
       files = new OverlayFiles(await WorkspaceSandbox.create(this.root), pendingBase(run.changes));
