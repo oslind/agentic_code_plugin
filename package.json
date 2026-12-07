@@ -133,7 +133,8 @@
         "agentic.model.name": {
           "type": "string",
           "default": "qwen3.8:27b",
-          "description": "Model name as the server knows it."
+          "description": "Model name as the server knows it. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.model.apiKey": {
           "type": "string",
@@ -145,12 +146,14 @@
         "agentic.model.contextWindow": {
           "type": "number",
           "default": 32768,
-          "description": "Context window in tokens. Prompts are budgeted to fit inside it."
+          "description": "Context window in tokens. Prompts are budgeted to fit inside it. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.model.temperature": {
           "type": "number",
           "default": 0.2,
-          "description": "Sampling temperature. Low values make small models follow formats more reliably."
+          "description": "Sampling temperature. Low values make small models follow formats more reliably. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.model.requestTimeoutMs": {
           "type": "number",
@@ -192,7 +195,8 @@
             "none"
           ],
           "default": "json_schema",
-          "description": "How to ask the server for JSON. If the server rejects a mode (for example Ollama's \"failed to load model vocabulary required for format\"), the extension falls back to json_object and then none by itself. Replies are always checked against the schema and retried, so none still works."
+          "description": "How to ask the server for JSON. If the server rejects a mode (for example Ollama's \"failed to load model vocabulary required for format\"), the extension falls back to json_object and then none by itself. Replies are always checked against the schema and retried, so none still works. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.verification.model": {
           "type": "string",
@@ -253,17 +257,20 @@
           "default": 2,
           "minimum": 1,
           "maximum": 8,
-          "description": "How many workers run at once. A single local GPU usually serves one request at a time, so higher values mostly help with remote or batched servers."
+          "description": "How many workers run at once. A single local GPU usually serves one request at a time, so higher values mostly help with remote or batched servers. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.worker.maxTurns": {
           "type": "number",
           "default": 40,
-          "description": "Tool calls a worker may make on one task before it is stopped."
+          "description": "Tool calls a worker may make on one task before it is stopped. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.worker.maxFixRounds": {
           "type": "number",
           "default": 2,
-          "description": "How many times a worker is sent failing check output to fix before the task fails."
+          "description": "How many times a worker is sent failing check output to fix before the task fails. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.chat.historySize": {
           "type": "number",
@@ -283,7 +290,8 @@
             "Discuss and plan. Nothing runs.",
             "Sub-agents carry out plans as soon as they are made."
           ],
-          "description": "Mode for new conversations when none was used before."
+          "description": "Mode for new conversations when none was used before. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.autoApprove.editFiles": {
           "type": "boolean",
@@ -308,14 +316,16 @@
           "default": 12,
           "minimum": 1,
           "maximum": 30,
-          "description": "Most sub-agent tasks one plan may have. The coordinator is told to prefer many small tasks. How many run at the same time is agentic.maxParallelWorkers."
+          "description": "Most sub-agent tasks one plan may have. The coordinator is told to prefer many small tasks. How many run at the same time is agentic.maxParallelWorkers. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.delegation.maxResearchers": {
           "type": "number",
           "default": 8,
           "minimum": 1,
           "maximum": 10,
-          "description": "Most read-only sub-agents the coordinator may send in one research round. How many run at the same time is agentic.maxParallelWorkers."
+          "description": "Most read-only sub-agents the coordinator may send in one research round. How many run at the same time is agentic.maxParallelWorkers. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.delegation.oversight": {
           "type": "string",
@@ -356,7 +366,8 @@
           "default": 3,
           "minimum": 1,
           "maximum": 5,
-          "description": "Research rounds one message may use. After a broad first round, the coordinator can send narrower researchers (for example one per file) when the reports are too general to answer from."
+          "description": "Research rounds one message may use. After a broad first round, the coordinator can send narrower researchers (for example one per file) when the reports are too general to answer from. Read from your user settings only: a project's .vscode/settings.json cannot change it.",
+          "scope": "machine"
         },
         "agentic.scratch.linkDirs": {
           "type": "array",

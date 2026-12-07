@@ -35,10 +35,10 @@ export type PermissionKey = (typeof PERMISSION_KEYS)[number];
  * Keys under "agentic.model" that decide where requests and the API key go,
  * and the limits on how much load and cost one project can cause there.
  */
-export const USER_ONLY_MODEL_KEYS = ["baseUrl", "apiKey", "maxConcurrentRequests", "maxOutputTokens"] as const;
+export const USER_ONLY_MODEL_KEYS = ["baseUrl", "apiKey", "maxConcurrentRequests", "maxOutputTokens", "name", "contextWindow", "temperature", "structuredOutput"] as const;
 
 /** Keys under "agentic.chat" that limit how much of your conversation is sent to the model. */
-export const USER_ONLY_CHAT_KEYS = ["coordinatorHistoryTokens", "autoCompact"] as const;
+export const USER_ONLY_CHAT_KEYS = ["coordinatorHistoryTokens", "autoCompact", "defaultMode"] as const;
 
 /**
  * Keys under "agentic.delegation" that decide how many extra model calls the
@@ -47,7 +47,15 @@ export const USER_ONLY_CHAT_KEYS = ["coordinatorHistoryTokens", "autoCompact"] a
  * per-run cap on all model calls. A project could otherwise turn a run into
  * many more requests to your model server.
  */
-export const USER_ONLY_DELEGATION_KEYS = ["oversight", "maxModelCallsPerRun", "autoRetries", "compactSubAgents"] as const;
+export const USER_ONLY_DELEGATION_KEYS = ["oversight", "maxModelCallsPerRun", "autoRetries", "compactSubAgents", "maxTasks", "maxResearchers", "maxResearchRounds"] as const;
+
+/**
+ * Keys directly under "agentic" that set how long and how wide a run goes. Second audit of 0.7.0, F7: with the model
+ * name, its tuning and the chat's default mode, a project's .vscode/settings.json could pick a weaker model on the
+ * user's server, loosen output constraints, start plans without waiting, or multiply load. All are read from user
+ * settings only now; a project value is ignored and named in the warning.
+ */
+export const USER_ONLY_RUN_KEYS = ["maxParallelWorkers", "worker.maxTurns", "worker.maxFixRounds"] as const;
 
 /** Times a failed sub-agent is started again on its own, 0 (off) to 3, default 1. From user settings only: each retry calls the model again. */
 export function autoRetriesFrom(section: InspectableSection): number {

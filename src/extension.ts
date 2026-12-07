@@ -8,7 +8,7 @@ import { setExtraSecretPatterns } from "./tools/policy";
 import { removeStaleScratch, setScratchBase, setScratchLimits } from "./changes/scratch";
 import { setCommandIsolation } from "./checks/runner";
 import { API_KEY_SECRET, createProvider, ignoredProjectSettings, readProtectedFiles, readScratchLimits, readCommandIsolation, PERMISSION_KEYS, readCoordinatorHistoryTokens, readAutoCompact, readCompactSubAgents, readModelConfig, readVerificationModel, readOversightLimits, readPermissions, readRetiredOversightSettings, readRunConfig, readSkillSettings, setSecretApiKey } from "./config";
-import { legacyApiKeyFrom, OVERSIGHT_LEVELS } from "./userSettings";
+import { isNumber, legacyApiKeyFrom, OVERSIGHT_LEVELS, userValue } from "./userSettings";
 import { fileTree } from "./context/budget";
 import { parallelWaves } from "./coordinator/plan";
 import { planRequest } from "./coordinator/planner";
@@ -281,7 +281,7 @@ export function activate(context: vscode.ExtensionContext): void {
     cancelRun: (runId) => runs.cancel(runId),
     defaultMode: () =>
       context.globalState.get<ChatMode>("agentic.chatMode") ??
-      vscode.workspace.getConfiguration("agentic.chat").get<ChatMode>("defaultMode", "plan"),
+      userValue(vscode.workspace.getConfiguration("agentic.chat"), "defaultMode", "plan" as ChatMode, (v): v is ChatMode => v === "plan" || v === "act"),
     setDefaultMode: (mode) => void context.globalState.update("agentic.chatMode", mode),
     log: (level, message) => output[level](message),
     openFolder: async (root) => (await confinedFolder({ workspaceRoot: root }).catch(() => undefined))?.uri.fsPath,
@@ -304,9 +304,9 @@ export function activate(context: vscode.ExtensionContext): void {
     delegationLimits: () => {
       const c = vscode.workspace.getConfiguration("agentic.delegation");
       return {
-        maxTasks: c.get<number>("maxTasks", 12),
-        maxResearchers: c.get<number>("maxResearchers", 8),
-        maxResearchRounds: c.get<number>("maxResearchRounds", 3),
+        maxTasks: userValue(c, "maxTasks", 12, isNumber),
+        maxResearchers: userValue(c, "maxResearchers", 8, isNumber),
+        maxResearchRounds: userValue(c, "maxResearchRounds", 3, isNumber),
         // The oversight level adds model calls on its own, so only user settings count (a project cannot raise it).
         ...readOversightLimits(),
       };
@@ -430,7 +430,7 @@ export function activate(context: vscode.ExtensionContext): void {
               {
                 request,
                 fileTree: paths.length ? fileTree(paths) : undefined,
-                maxTasks: vscode.workspace.getConfiguration("agentic.delegation").get<number>("maxTasks", 12),
+                maxTasks: userValue(vscode.workspace.getConfiguration("agentic.delegation"), "maxTasks", 12, isNumber),
                 skills: await skills.catalog(folder.uri.fsPath).catch(() => undefined),
               },
               { signal: abort.signal, onAttempt: (n, err) => n > 0 && output.warn(`Plan retry ${n}: ${err}`) },

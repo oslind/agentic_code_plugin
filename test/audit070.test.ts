@@ -9,6 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ScratchCopy } from "../src/changes/scratch";
+import { checkEnv } from "../src/checks/runner";
 import { commandLeavesProject } from "../src/tools/commandGuard";
 import { checkedProposals, Proposal } from "../src/coordinator/acceptance";
 import { keyTransportProblem, OpenAICompatibleProvider } from "../src/providers/openaiCompatible";
@@ -189,5 +190,16 @@ describe("second audit F4: the command filter refuses the forms it missed", () =
     for (const cmd of ["npm test", "npx vitest run src/a.test.ts", "grep -rn '^import' src", "cd src && ls", "node src/cli.js --mode night", "awk '{print $1}' data.txt", "pytest -q tests/test_a.py", "echo 1..5"]) {
       expect(commandLeavesProject(cmd, "linux"), cmd).toBeUndefined();
     }
+  });
+});
+
+describe("second audit F5: more secret variables are kept from commands", () => {
+  it("drops them and keeps ordinary ones", () => {
+    const names = ["RAILS_MASTER_KEY", "ENCRYPTION_KEY", "SIGNING_KEY", "STRIPE_KEY", "DEPLOY_KEY", "MYSQL_PWD", "SNOWSQL_PWD", "SLACK_WEBHOOK_URL", "KEY", "SSH_KEY_PATH", "REDIS_PASS"];
+    const keep = ["PATH", "HOME", "PWD", "OLDPWD", "LANG", "JAVA_HOME", "NODE_ENV", "KEYBOARD_LAYOUT", "TEMP", "SystemRoot", "PASSAGE_DIR"];
+    const env = Object.fromEntries([...names, ...keep].map((n) => [n, "x"]));
+    const out = checkEnv(env);
+    for (const n of names) expect(out[n], n).toBeUndefined();
+    for (const n of keep) expect(out[n], n).toBe("x");
   });
 });

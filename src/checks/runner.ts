@@ -68,7 +68,9 @@ export interface CheckResult {
 }
 
 /** Names of environment variables that usually hold credentials. */
-const SECRET_ENV = /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIAL|SESSION_?KEY|COOKIE|(^|_)AUTH(_|$)|(^|_)(PAT|DSN)(_|$)|CONNECTION_?STRING|^OP_SESSION_)/i;
+// Second audit of 0.7.0, F5: also any name ending in KEY (RAILS_MASTER_KEY, STRIPE_KEY, DEPLOY_KEY), _PWD
+// (MYSQL_PWD; PWD itself, the current folder, stays), PASS and WEBHOOK.
+const SECRET_ENV = /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIAL|SESSION_?KEY|COOKIE|(^|_)AUTH(_|$)|(^|_)(PAT|DSN)(_|$)|CONNECTION_?STRING|^OP_SESSION_|(^|_)KEYS?$|(^|_)KEY_|_PWD$|(^|_)PASS(_|$)|WEBHOOK)/i;
 
 /**
  * Connection strings by name, and any value with a password in its URL
