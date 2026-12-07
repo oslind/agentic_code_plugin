@@ -2,6 +2,26 @@
 
 Every released version of Agentic Code, newest first. Each GitHub release carries the VSIX and its SHA-256 checksum.
 
+## 0.7.1 (2026-12-07)
+
+Security fixes from three external audits of 0.7.0, and the first release made by the release pipeline. No new features. Measured with unit tests only: the changes below have not had a real-model (qwen3:8b) e2e run.
+
+### Security fixes (PR #62)
+
+- **Writes only after a passed review.** Drafts are written to your project automatically only when the coordinator's review of the task passed; a draft combined with a task that did not pass is held, and runs outside the chat write nothing while reviews are on.
+- **Real paths only.** A write through a link or another letter case of a path is refused. Paths with control or line-separator characters are refused and counted as secret (picomatch's `**` skipped such path parts).
+- **Fenced tool results.** Every file text, file list, search hit and command output a sub-agent sees is fenced as project data; sub-agent and command text in the coordinator's history goes in as fenced "run notes", never as its own words.
+- **Tighter command approvals.** "Allow for the rest of this run" now covers one asker and one set of drafts; new drafts ask again. A card that holds a code block or a script outside the allowed list never gets a one-click Allow, and a cut preview says so. Fix trials ask one by one when Run commands is off.
+- **Checks you chose.** Only checks from your user settings or ones you approved run without asking; project-supplied checks are labelled and unticked. Settings that pick the model or raise load (model, tuning, default mode, delegation and worker limits, chat history size) are user-only.
+- **API key transport.** A key is sent only over https or to a loopback http address, and never follows a redirect.
+- **Secrets and sensitive files.** More credential files count as secret (database, Vault, Docker, Azure Functions, any `*KEY`/`*_PWD` variable is kept out of checks); tsconfig, Prettier config, AGENTS.md, CLAUDE.md and the extension's probe files are sensitive. A missing file and an unreadable one are no longer treated alike. The extension's own storage files are private to you (0700/0600).
+- **No eval of project text.** The behaviour probe reads literal arguments only and passes them as data.
+
+### Release and supply chain
+
+- Releases are now cut by GitHub Actions (PR #70): a tagged GitHub release with the VSIX and its SHA-256 checksum. See docs/releasing.md.
+- CI runs `npm audit`, pins every action to a commit SHA and has Dependabot; vitest is 4.x.
+
 ## 0.7.0 (2026-12-05)
 
 Everything since 0.6.1 (2026-11-07), from PR #54 and the PRs merged into it (#55, #58, #59, #60). Measured on qwen3:8b at 8k context, Ollama, RTX 2070 8 GB.
