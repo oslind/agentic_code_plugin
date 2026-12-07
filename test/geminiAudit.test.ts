@@ -202,7 +202,7 @@ describe("MED-5: command text checks, scratch fallback copies, one-click approva
 
   it("the webview offers one-click Run only when the whole command is shown, and never for a diff", () => {
     const js = readFileSync(path.join(__dirname, "..", "media", "chat.js"), "utf8");
-    expect(js).toMatch(/const shownWhole = e\.kind === "approval" && !e\.preview && \(cmd \? cmd\[1\]\.length <= 60/);
+    expect(js).toContain('const shownWhole = e.kind === "approval" && !e.preview && !/```/.test(e.text || "") && (cmd ? cmd[1].length <= 60');
     expect(js).toMatch(/shownWhole\s*\? el\("button"/);
   });
 

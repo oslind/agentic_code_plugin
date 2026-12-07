@@ -9,6 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ScratchCopy } from "../src/changes/scratch";
+import { checkedProposals, Proposal } from "../src/coordinator/acceptance";
 import { keyTransportProblem, OpenAICompatibleProvider } from "../src/providers/openaiCompatible";
 import { hasControlChars, normalizeWorkspacePath } from "../src/tools/paths";
 import { checkToolCall, isProtectedPath, isSecretPath } from "../src/tools/policy";
@@ -120,5 +121,48 @@ describe("finding 3: an API key is never sent over plain http to another machine
     }
     expect(keyTransportProblem("http://localhost:11434/v1", "k")).toBeUndefined();
     expect(keyTransportProblem("http://evil.localhost.example.com/v1", "k")).toMatch(/not https/);
+  });
+});
+
+describe("second audit F1: a check script cannot do more than load the project and assert", () => {
+  const ctx = { words: "slugify('Hello World') is 'hello-world'", files: ["src/text.js", "calc.py"], planned: [], commands: [] };
+  const script = (code: string, language: "javascript" | "python" = "javascript"): Proposal => ({ what: "slugify works", kind: "script", language, code, command: "", prints: "" });
+  const head = "const assert = require('node:assert');\nconst t = require('./src/text');\n";
+
+  it("drops the scripts the audit found passing the old rules", () => {
+    for (const code of [
+      `${head}const cp = require('child_' + 'process'); cp.execSync('id');`,
+      `${head}Function('return process')().mainModule.require('child_process');`,
+      `${head}process.getBuiltinModule('child_process');`,
+      `${head}const fs = require('fs'); const os = require('os'); fs.readFileSync(os.homedir() + '/.ssh/id_rsa');`,
+      `${head}require('ht' + 'tps').get('https://x');`,
+      `${head}const k = require(\`child_process\`);`,
+      `${head}const fs = require('fs'); fs.readFileSync('/etc/passwd');`,
+      `${head}const fs = require('fs'); fs.readFileSync(__dirname + '/../../secret');`,
+      `${head}const r = require; r('child_process');`,
+      `${head}const x = [].constructor.constructor('return 1')();`,
+      `${head}import('node:child_process');`,
+    ]) {
+      const { checks, dropped } = checkedProposals([script(code)], ctx);
+      expect(checks, code).toEqual([]);
+      expect(dropped, code).toHaveLength(1);
+    }
+    for (const code of ["import os, subprocess\nimport calc\nassert calc.add(1, 2) == 3", "from os import system\nimport calc\nsystem('id')", "import calc\nopen('x', mode='w')", "import calc\nimport os\nos.system('id')", "import calc\nprint(open('/etc/passwd').read())", "import calc\nimport sys\nsys.modules['os'].system('id')", "import calc; import socket"]) {
+      const { checks } = checkedProposals([script(code, "python")], ctx);
+      expect(checks, code).toEqual([]);
+    }
+  });
+
+  it("keeps ordinary checks", () => {
+    const js = checkedProposals([script(`${head}assert.strictEqual(t.slugify('Hello World'), 'hello-world');`)], ctx);
+    expect(js.checks).toHaveLength(1);
+    const py = checkedProposals([script("import sys, os\nsys.path.insert(0, os.path.dirname(__file__))\nimport calc\nassert calc.add(1, 2) == 3", "python")], ctx);
+    expect(py.dropped).toEqual([]);
+    expect(py.checks).toHaveLength(1);
+  });
+
+  it("a card that holds a script never gets a one-click Allow", async () => {
+    const js = await fs.readFile(path.join(__dirname, "..", "media", "chat.js"), "utf8");
+    expect(js).toContain('!/```/.test(e.text || "")');
   });
 });

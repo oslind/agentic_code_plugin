@@ -143,10 +143,59 @@ const SCRIPT_RULES: Record<"javascript" | "python", [RegExp, string][]> = {
     [/^\s*(?:import|from)\s+(?:subprocess|socket|urllib|requests|http|ftplib|smtplib|shutil|ctypes|multiprocessing|pty|webbrowser|importlib)\b/m, "starts programs, uses the network or changes files"],
     [/\bos\.(?:system|remove|unlink|rmdir|removedirs|rename|replace|popen|exec\w*|spawn\w*|kill|chdir|mkdir|makedirs|chmod|chown|symlink|link|truncate)\b/, "starts programs or changes files"],
     [/\bopen\s*\([^)]*,\s*['"][^'"]*[wax+]/, "writes files"],
+    // Second audit of 0.7.0, F1: open(..., mode='w') and pathlib's writers were missed.
+    [/\bopen\s*\([^)]*\bmode\s*=\s*['"][^'"]*[wax+]|\.(?:write_text|write_bytes|unlink|rmdir|touch|mkdir|rename|chmod|symlink_to|hardlink_to)\s*\(/, "writes files"],
     [/\beval\s*\(|\bexec\s*\(|__import__|\bcompile\s*\(/, "runs code it builds itself"],
     [/\.\.\/|sys\.path\.(?:insert|append)\s*\([^)]*['"](?:\/|\.\.|~)/, "loads a file from outside the project folder"],
   ],
 };
+
+/**
+ * What a check script may use, on top of SCRIPT_RULES (second audit of 0.7.0, F1: the rules missed
+ * `require('child_' + 'process')`, `Function('return process')()`, `process.getBuiltinModule`, reading
+ * `os.homedir()` files, `import os, subprocess` and `from os import system`). An allowlist: modules named by a
+ * plain string, from a short list or the project's own relative files; no way to reach the process, the global
+ * object or a constructor; no path that starts outside the project. Still not a security boundary (a project file a
+ * check loads runs as the user): the user is shown the whole script before it runs.
+ */
+const JS_MODULES = new Set(["assert", "assert/strict", "fs", "path", "util"].flatMap((m) => [m, `node:${m}`]));
+const JS_FORBIDDEN = /\b(?:process|globalThis|global|Function|constructor|prototype|__proto__|Reflect|Proxy|module|exports|os|homedir|Buffer|WebAssembly|getBuiltinModule|setTimeout|setInterval|setImmediate|queueMicrotask)\b/;
+const PY_MODULES = new Set(["math", "json", "re", "decimal", "fractions", "statistics", "datetime", "collections", "itertools", "functools", "string", "typing", "dataclasses", "enum", "unittest", "contextlib", "io", "sys", "os", "os.path", "pathlib"]);
+const PY_FORBIDDEN = /\b(?:getattr|setattr|delattr|globals|locals|vars|__builtins__|__import__|__class__|__subclasses__|__globals__|__dict__|__code__|breakpoint|input|environ|getenv|expanduser|home)\b|\bsys\.(?!path\b|argv\b|exit\b|stdout\b|stderr\b)\w+|\bos\.(?!path\b|getcwd\b|sep\b)\w+/;
+/** A string that names a place outside the project: absolute, the home folder, a drive, or a step up. */
+const OUTSIDE_STRING = /(['"`])(?:\/|~|[A-Za-z]:[\\/]|\\\\)|\.\.[\\/]|[\\/]\.\.(?![\w.])/;
+
+export function scriptOutsideAllowlist(language: "javascript" | "python", code: string, known: ReadonlySet<string>): string | undefined {
+  if (OUTSIDE_STRING.test(code)) return "names a place outside the project folder";
+  if (language === "javascript") {
+    const forbidden = JS_FORBIDDEN.exec(code);
+    if (forbidden) return `uses ${forbidden[0]}, which a check does not need`;
+    // Every load names its module with one plain string: no joined or built names, no template with ${}.
+    const loads = [...code.matchAll(/\brequire\s*\(|\bimport\s*\(|\bimport\b[^;\n]*?\bfrom\s*|^\s*import\s*(?=['"`])/gm)];
+    for (const m of loads) {
+      const rest = code.slice(m.index! + m[0].length);
+      const spec = /^\s*(['"])([^'"`$\\\n]+)\1/.exec(rest);
+      const closed = !/\(\s*$/.test(m[0]) || (spec && /^\s*\)/.test(rest.slice(spec[0].length)));
+      if (!spec || !closed) return "loads a module by a name it builds, not a plain string";
+      const name = spec[2]!;
+      if (name.startsWith("./")) continue;
+      if (!JS_MODULES.has(name)) return `loads ${name}; a check may load only assert, fs, path, util and the project's own files`;
+    }
+    if (/\brequire\b(?!\s*\()/.test(code)) return "uses require other than to load a module by name";
+    return undefined;
+  }
+  const forbidden = PY_FORBIDDEN.exec(code);
+  if (forbidden) return `uses ${forbidden[0]}, which a check does not need`;
+  for (const m of code.matchAll(/^\s*(?:from\s+([\w.]+)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))/gm)) {
+    for (const name of (m[1] ?? m[2] ?? "").split(",").map((x) => x.trim()).filter(Boolean)) {
+      if (!PY_MODULES.has(name) && !pythonResolved(name, known)) return `imports ${name}; a check may import only the project's own modules and a few plain ones such as math and json`;
+    }
+  }
+  if (/^\s*from\s+os\s+import\b(?!\s+path\s*$)/m.test(code)) return "imports from os other than os.path";
+  // An import after ";" on a line is not seen by the list above.
+  if (/;\s*(?:import|from)\b/.test(code)) return "imports a module in a way a check does not need";
+  return undefined;
+}
 
 /** The relative files a JavaScript check loads ("./src/format", "./src/math.js"). */
 export function loadedFiles(code: string): string[] {
@@ -348,6 +397,11 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
       const slip = miscopiedNumber(code, ctx.words, what);
       if (slip) {
         drop(`its script holds ${slip.got} where your words say ${slip.meant}`);
+        continue;
+      }
+      const outside = scriptOutsideAllowlist(language, code, known);
+      if (outside) {
+        drop(`its script ${outside}`);
         continue;
       }
       const unknown = language === "javascript" ? unknownAssertCall(code) : undefined;
