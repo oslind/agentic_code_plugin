@@ -265,14 +265,18 @@ export async function oversizedTasks(tasks: SizedTask[], project: Pick<ProjectFi
 }
 
 /** What the planner is told about tasks that are too large, as the problem of its plan. Counted facts and one way out. */
-export function sizeFeedback(found: TooLarge[], contextWindow: number): string {
+export function sizeFeedback(found: TooLarge[], contextWindow: number, others = 0): string {
   const room = targetRoom(contextWindow);
   const w = contextWindow > 0 ? contextWindow : WINDOW_WHEN_UNKNOWN;
   return [
     `Checked by rule against the project's files: a sub-agent works in a context window of ${count(w)} tokens and can have about ${roomLines(room)} lines of code in front of it while it changes them. ${found.length === 1 ? "This task gives" : "These tasks give"} it more:`,
     ...found.slice(0, MAX_LISTED).map((f) => `- ${f.taskId}: ${f.fact}.${f.inside}`),
     found.length > MAX_LISTED ? `- (${found.length - MAX_LISTED} more task(s) are too large as well.)` : "",
-    `Plan again. Give each of these tasks one place that fits: one function or method, written as above (its name in backticks with its class in front, its file, its lines). For a function that is too large as a whole, the task names one part of it by its lines. Several places are several tasks, and tasks on the same file depend on each other. Where the request asks for more than fits, plan the part of it that fits. Keep the other tasks as they are.`,
+    `Plan ${found.length === 1 ? "this task" : "these tasks"} again, and only ${found.length === 1 ? "this one" : "these"}. Give each one place that fits: one function or method, written as above (its name in backticks with its class in front, its file, its lines). For a function that is too large as a whole, the task names one part of it by its lines. Several places are several tasks, and tasks on the same file depend on each other. Where the request asks for more than fits, plan the part of it that fits.`,
+    // Comparison run of 2026-12-07, the final rerun: "Keep the other tasks as they are" was answered with a plan that
+    // had lost the four tasks for the report. The other tasks are kept by rule (putBackKeptTasks), and the reply is
+    // shorter without them.
+    others > 0 ? `The plan's other ${others === 1 ? "task stays as it is and is" : `${others} tasks stay as they are and are`} put back by the extension: do not write ${others === 1 ? "it" : "them"} again. A new task may wait for ${others === 1 ? "it" : "one of them"} by its id.` : "",
   ]
     .filter(Boolean)
     .join("\n");

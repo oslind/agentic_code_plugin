@@ -5,7 +5,7 @@ import { untrustedSection } from "../context/untrusted";
 import { callStructured, PLAN_MAX_TOKENS } from "../llm/structured";
 import { ModelProvider } from "../providers/types";
 import { SkillCatalog, skillIndex, skillText, SKILL_RULE, MAX_TASK_SKILLS } from "../skills/catalog";
-import { DEFAULT_MAX_TASKS, dropUnknownDependencies, mergeExtraTasks, MAX_TASKS, Plan, planSchema, Repair, repairPlan, snapScopes } from "./plan";
+import { DEFAULT_MAX_TASKS, dropUnknownDependencies, mergeExtraTasks, MAX_TASKS, Plan, planSchema, putBackKeptTasks, Repair, repairPlan, snapScopes } from "./plan";
 import { pathsOfTree } from "../context/budget";
 import { ProjectFiles } from "../tools/sandbox";
 import { oversizedTasks, roomLines, sizeFeedback, targetRoom, TooLarge } from "./targets";
@@ -231,6 +231,9 @@ export async function planRequest(
   // What was read to measure the first plan is not read again for the next.
   const seen = new Map<string, string | null>();
   let sentBack: TooLarge[] = [];
+  // The plan that was sent back for size. Its other tasks are not the model's to write again: they are put back
+  // into whatever it replies (putBackKeptTasks).
+  let first: Plan | undefined;
   const project = input.project;
   const plan = await callStructured({
     maxTokens: PLAN_MAX_TOKENS,
@@ -241,14 +244,16 @@ export async function planRequest(
       path: ["tasks"],
     }),
     schemaName: "plan",
-    repair: (v) => mergeExtraTasks(dropUnknownDependencies(v), taskLimit(input)),
+    repair: (v) => mergeExtraTasks(dropUnknownDependencies(first ? putBackKeptTasks(first, new Set(sentBack.map((x) => x.taskId)), v, taskLimit(input)) : v), taskLimit(input)),
     maxRetries: 3,
     // Measured, not judged: what the plan asks one sub-agent to change, next to what it can have in front of it.
     recheck:
       project &&
       (async (p) => {
         sentBack = await oversizedTasks(p.tasks, project, provider.contextWindow, seen);
-        return sentBack.length ? sizeFeedback(sentBack, provider.contextWindow) : undefined;
+        if (!sentBack.length) return undefined;
+        first = p;
+        return sizeFeedback(sentBack, provider.contextWindow, p.tasks.length - sentBack.length);
       }),
     signal: options.signal,
     onAttempt: options.onAttempt,

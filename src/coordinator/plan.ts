@@ -125,6 +125,95 @@ export function mergeExtraTasks(value: unknown, limit: number): unknown {
   return { ...plan, tasks: [...kept.map(remap), one] };
 }
 
+/**
+ * A plan that was sent back for some of its tasks, with the reply put into it: the tasks that were not sent back stay
+ * as they were, whatever the reply holds, and the reply's other tasks take the place of the ones that were.
+ *
+ * Comparison run of 2026-12-07 (tomlkit, the final rerun): the first plan had four tasks that write ANALYSIS.md, three
+ * code tasks, the tests and CHANGES.md. Three code tasks named a function larger than a sub-agent can hold, so the
+ * plan was sent back with "Keep the other tasks as they are". The reply was cut off, and the next one held the code
+ * tasks only: the report was never written, in a run whose survey had read the code for it. The second fix-up round
+ * lost its "Write ANALYSIS.md" task the same way. What a check did not object to is not the model's to write again.
+ *
+ * - A task of the reply with the id of a kept task is ignored: the kept one stands.
+ * - A task that was sent back is replaced by the reply's tasks on its files, in the reply's order. With none, it
+ *   stays as it was (its sub-agent is told the measured size), so no part of the plan is lost.
+ * - A reply task on other files (a new helper file) follows the last replaced task.
+ * - Whoever waited for a replaced task waits for all of its parts.
+ * - Over `limit`, the parts of one replaced task are joined from the end until the plan fits, so the plan's other
+ *   tasks are not the ones merged away.
+ * A reply that is not a list of well-formed tasks is returned as it is, for validation to answer.
+ */
+export function putBackKeptTasks(first: Plan, sentBack: ReadonlySet<string>, reply: unknown, limit: number): unknown {
+  const value = reply as { tasks?: unknown };
+  if (!value || typeof value !== "object" || !Array.isArray(value.tasks)) return reply;
+  type Raw = { id?: unknown; title?: unknown; instructions?: unknown; dependsOn?: unknown; fileScope?: unknown; changes?: unknown; skills?: unknown };
+  const raw = value.tasks as Raw[];
+  if (!raw.every((t) => t && typeof t === "object" && typeof t.id === "string" && typeof t.instructions === "string" && Array.isArray(t.fileScope))) return reply;
+  const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  const replaced = first.tasks.filter((t) => sentBack.has(t.id));
+  const keptIds = new Set(first.tasks.filter((t) => !sentBack.has(t.id)).map((t) => t.id));
+  const fresh = raw.filter((t) => !keptIds.has(t.id as string));
+  // The parts that take each replaced task's place: a reply task with its id, then the reply's other tasks on its files.
+  const partsOf = new Map<string, Raw[]>(replaced.map((t) => [t.id, []]));
+  const others: Raw[] = [];
+  for (const r of fresh) {
+    const host = partsOf.get(r.id as string) ?? partsOf.get(replaced.find((t) => scopesOverlap(strings(r.fileScope), t.fileScope))?.id ?? "");
+    (host ?? others).push(r);
+  }
+  // Two replaced tasks on the same file: the parts are under one of them, and they stand for both.
+  const coveredBy = new Map<string, string>();
+  for (const t of replaced) {
+    if (partsOf.get(t.id)!.length) continue;
+    const host = replaced.find((e) => e.id !== t.id && partsOf.get(e.id)!.length > 0 && scopesOverlap(e.fileScope, t.fileScope));
+    if (host) coveredBy.set(t.id, host.id);
+  }
+  // Over the limit: the parts of one replaced task are joined, last two first, the task with the most parts first.
+  const total = () => keptIds.size + replaced.reduce((n, t) => n + (partsOf.get(t.id)!.length || (coveredBy.has(t.id) ? 0 : 1)), 0) + others.length;
+  while (limit >= 1 && total() > limit) {
+    const most = [...partsOf.values()].filter((p) => p.length > 1).sort((x, y) => y.length - x.length)[0];
+    if (!most) break;
+    const b = most.pop()!;
+    const a = most[most.length - 1]!;
+    const gone = b.id as string;
+    most[most.length - 1] = {
+      ...a,
+      instructions: `${String(a.instructions).trim()} Then: ${String(b.instructions).trim()}`.slice(0, 1200),
+      fileScope: [...new Set([...strings(a.fileScope), ...strings(b.fileScope)])].slice(0, 10),
+      dependsOn: [...new Set([...strings(a.dependsOn), ...strings(b.dependsOn)])].filter((d) => d !== a.id && d !== gone),
+      ...(a.changes !== undefined || b.changes !== undefined ? { changes: a.changes === true || b.changes === true } : {}),
+      ...(Array.isArray(a.skills) || Array.isArray(b.skills) ? { skills: [...new Set([...strings(a.skills), ...strings(b.skills)])].slice(0, 6) } : {}),
+    };
+    // Whoever waited for the part that is gone waits for the one it was joined to.
+    for (const list of [...partsOf.values(), others]) list.forEach((t, i) => (list[i] = { ...t, dependsOn: [...new Set(strings(t.dependsOn).map((d) => (d === gone ? (a.id as string) : d)))].filter((d) => d !== t.id) }));
+  }
+  const lastReplaced = replaced[replaced.length - 1]?.id;
+  const out: Raw[] = [];
+  for (const t of first.tasks) {
+    if (keptIds.has(t.id)) out.push(t);
+    else if (partsOf.get(t.id)!.length) out.push(...partsOf.get(t.id)!);
+    else if (!coveredBy.has(t.id)) out.push(t);
+    if (t.id === lastReplaced) out.push(...others);
+  }
+  const ids = new Set(out.map((t) => t.id as string));
+  // The id of a replaced task that is gone stands for its parts: whoever waited for it waits for all of them.
+  const standsFor = new Map<string, string[]>();
+  for (const t of replaced) {
+    if (ids.has(t.id)) continue;
+    const parts = partsOf.get(t.id)!.length ? partsOf.get(t.id)! : (partsOf.get(coveredBy.get(t.id) ?? "") ?? []);
+    if (parts.length) standsFor.set(t.id, parts.map((p) => p.id as string));
+  }
+  const tasks = out.map((t) => ({
+    ...t,
+    // A part does not wait for the task it is a part of.
+    dependsOn: [...new Set(strings(t.dependsOn).flatMap((d) => (standsFor.has(d) ? (standsFor.get(d)!.includes(t.id as string) ? [] : standsFor.get(d)!) : [d])))].filter((d) => d !== t.id),
+  }));
+  const graph = tasks as unknown as Pick<PlannedTask, "id" | "dependsOn">[];
+  // Known ids only for the cycle check; an unknown one is left for dropUnknownDependencies.
+  const known = graph.map((t) => ({ ...t, dependsOn: t.dependsOn.filter((d) => ids.has(d)) }));
+  return { ...value, tasks: findCycle(known) ? breakCycles(known) : tasks };
+}
+
 export function findCycle(tasks: Pick<PlannedTask, "id" | "dependsOn">[]): string[] | undefined {
   const deps = new Map(tasks.map((t) => [t.id, t.dependsOn]));
   const state = new Map<string, "visiting" | "done">();

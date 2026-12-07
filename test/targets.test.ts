@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eventToEntry } from "../src/chat/eventFeed";
 import { estimateTokens, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
+import { Plan, putBackKeptTasks } from "../src/coordinator/plan";
 import { planRequest, planSizedMessage } from "../src/coordinator/planner";
 import { oversizedTasks, roomLines, sizeFeedback, sizeNote, targetLine, targetRoom, targetsOf, tooLarge } from "../src/coordinator/targets";
 import { callStructured } from "../src/llm/structured";
@@ -169,7 +170,10 @@ describe("a task that is too large", () => {
     const found = tooLarge({ id: "split", title: "Split the class", instructions: "Split the Container class." }, files({ "pkg/container.py": CONTAINER }), targetRoom(8192))!;
     const text = sizeFeedback([found], 8192);
     expect(text).toMatch(/^Checked by rule against the project's files: a sub-agent works in a context window of 8,192 tokens and can have about 100 lines of code in front of it while it changes them\. This task gives it more:\n- split: `Container` in pkg\/container\.py is lines 4-323 \(320 lines\)\. Its functions: /);
-    expect(text).toMatch(/\nPlan again\. Give each of these tasks one place that fits: one function or method, written as above/);
+    expect(text).toMatch(/\nPlan this task again, and only this one\. Give each one place that fits: one function or method, written as above/);
+    expect(text).not.toMatch(/put back by the extension/);
+    expect(sizeFeedback([found], 8192, 1)).toMatch(/\nThe plan's other task stays as it is and is put back by the extension: do not write it again\. A new task may wait for it by its id\.$/);
+    expect(sizeFeedback([found, found], 8192, 5)).toMatch(/\nPlan these tasks again, and only these\. [\s\S]*\nThe plan's other 5 tasks stay as they are and are put back by the extension: do not write them again\. A new task may wait for one of them by its id\.$/);
     expect(estimateTokens(text)).toBeLessThan(400);
     expect(sizeNote(found, 8192, true)).toBe(
       "Checked by rule: `Container` in pkg/container.py is lines 4-323 (320 lines). That is more than you can have in front of you at once in this context window (about 100 lines). Do not try to rewrite all of it. Its first lines are shown below your task. Read the part you need with read_file (startLine, endLine), make one small and complete change that the task asks for, and check it. Then finish, and say in your summary which lines you changed and what of the task is still to do.",
@@ -242,6 +246,73 @@ describe("the planner and the size of its tasks", () => {
     expect(c.sizes).toBeUndefined();
   });
 
+  // The final rerun of the comparison (2026-12-07): the first plan, shortened to what matters, and what came back.
+  const task = (id: string, fileScope: string[], dependsOn: string[] = [], instructions = `Do the work of ${id} as the request says.`, changes = true) => ({ id, title: `Task ${id}`, instructions, dependsOn, fileScope, changes });
+  const REPORT_AND_CODE = JSON.stringify({
+    tasks: [
+      task("write-analysis-overview", ["ANALYSIS.md"]),
+      task("write-plan-section", ["ANALYSIS.md"], ["write-analysis-overview"]),
+      task("split-container-append", ["pkg/container.py"], ["write-plan-section"], "Split `Container.append` in pkg/container.py into smaller methods."),
+      task("run-tests", ["tests/"], ["split-container-append"], "Run the tests and record the output.", false),
+      task("write-changes-md", ["CHANGES.md"], ["run-tests"]),
+    ],
+  });
+  const CODE_ONLY = JSON.stringify({
+    tasks: [
+      task("split-append-validate", ["pkg/container.py"], ["write-plan-section"], "Extract the validation at lines 20-60 of `Container.append` in pkg/container.py into a method."),
+      task("split-append-add", ["pkg/container.py"], ["split-append-validate"], "Extract the adding at lines 61-100 of `Container.append` in pkg/container.py into a method."),
+      task("run-tests", ["tests/"], ["split-append-add"], "Run tests.", false),
+      task("write-changes-md", ["CHANGES.md"], ["run-tests"], "Create CHANGES.md, shortly."),
+    ],
+  });
+
+  it("keeps the tasks it did not send back, whatever the reply holds: the report is still planned", async () => {
+    const provider = scripted([REPORT_AND_CODE, CODE_ONLY]);
+    const result = await planRequest(provider, { request: "Write ANALYSIS.md, then carry out its plan and write CHANGES.md.", project: project({ "pkg/container.py": CONTAINER }) });
+    expect(provider.requests).toHaveLength(2);
+    expect(provider.requests[1]!.messages.at(-1)!.content).toMatch(/Plan this task again, and only this one\.[\s\S]*The plan's other 4 tasks stay as they are and are put back by the extension: do not write them again\./);
+    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-overview", "write-plan-section", "split-append-validate", "split-append-add", "run-tests", "write-changes-md"]);
+    const byId = new Map(result.plan.tasks.map((t) => [t.id, t]));
+    // The kept tasks are the first plan's, word for word, not the reply's shorter copies.
+    expect(byId.get("write-changes-md")!.instructions).toBe("Do the work of write-changes-md as the request says.");
+    expect(byId.get("run-tests")!.instructions).toBe("Run the tests and record the output.");
+    // The new parts may wait for a kept task, and whoever waited for the replaced task waits for all of its parts.
+    expect(byId.get("split-append-validate")!.dependsOn).toEqual(["write-plan-section"]);
+    expect(byId.get("run-tests")!.dependsOn.sort()).toEqual(["split-append-add", "split-append-validate"]);
+    expect(result.sizes!.sentBack.map((x) => x.taskId)).toEqual(["split-container-append"]);
+    expect(result.sizes!.left).toEqual([]);
+  });
+
+  it("keeps them when the reply is cut off first and comes back shorter", async () => {
+    const requests: ChatRequest[] = [];
+    const replies = [{ content: REPORT_AND_CODE }, { content: CODE_ONLY.slice(0, 400), truncated: true }, { content: JSON.stringify({ tasks: [JSON.parse(CODE_ONLY).tasks[0]] }) }];
+    const provider: ModelProvider = { model: "fake", contextWindow: 8192, async chat(req) { requests.push(req); return replies.shift()!; } };
+    const result = await planRequest(provider, { request: "Write ANALYSIS.md, then carry out its plan and write CHANGES.md.", project: project({ "pkg/container.py": CONTAINER }) });
+    expect(requests).toHaveLength(3);
+    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-overview", "write-plan-section", "split-append-validate", "run-tests", "write-changes-md"]);
+    expect(result.plan.tasks.find((t) => t.id === "run-tests")!.dependsOn).toEqual(["split-append-validate"]);
+  });
+
+  it("keeps the first plan whole when nothing valid follows it", async () => {
+    const provider = scripted([REPORT_AND_CODE, "not json", "{}", "nothing"]);
+    const result = await planRequest(provider, { request: "Write ANALYSIS.md, then carry out its plan and write CHANGES.md.", project: project({ "pkg/container.py": CONTAINER }) });
+    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-overview", "write-plan-section", "split-container-append", "run-tests", "write-changes-md"]);
+    expect(result.sizes!.left.map((x) => x.taskId)).toEqual(["split-container-append"]);
+  });
+
+  it("joins the parts of the replaced task, not the plan's other tasks, when the plan may hold fewer tasks", async () => {
+    // A fix-up round of the same run: three tasks allowed, the one on the parser came back as nine and the other two were gone.
+    const first = JSON.stringify({ tasks: [task("write-analysis-md", ["ANALYSIS.md"]), task("refactor-errors", ["pkg/container.py"], ["write-analysis-md"], "Refactor pkg/container.py for better error handling."), task("update-changes-md", ["CHANGES.md"], ["refactor-errors"])] });
+    const parts = JSON.stringify({ tasks: [1, 2, 3, 4].map((n) => task(`refactor-errors-${n}`, ["pkg/container.py"], n === 1 ? ["write-analysis-md"] : [`refactor-errors-${n - 1}`], `Improve the errors at lines ${n * 20}-${n * 20 + 15} of \`Container.append\` in pkg/container.py.`)) });
+    const provider = scripted([first, parts]);
+    const result = await planRequest(provider, { request: "Finish what is left.", maxTasks: 3, project: project({ "pkg/container.py": CONTAINER }) });
+    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-md", "refactor-errors-1", "update-changes-md"]);
+    const joined = result.plan.tasks[1]!;
+    expect(joined.instructions).toMatch(/^Improve the errors at lines 20-35 of `Container\.append` in pkg\/container\.py\. Then: Improve the errors at lines 40-55 [\s\S]* Then: Improve the errors at lines 80-95 /);
+    expect(joined.dependsOn).toEqual(["write-analysis-md"]);
+    expect(result.plan.tasks[2]!.dependsOn).toEqual(["refactor-errors-1"]);
+  });
+
   it("checks a valid reply once, never on the last attempt, and a check that cannot be made finds nothing", async () => {
     const schema = z.object({ n: z.number() });
     const seen: number[] = [];
@@ -256,6 +327,56 @@ describe("the planner and the size of its tasks", () => {
     const broken = scripted(['{"n":1}']);
     expect(await callStructured({ provider: broken, messages: [{ role: "user", content: "Give n." }], schema, schemaName: "n", recheck: async () => Promise.reject(new Error("cannot read")) })).toEqual({ n: 1 });
     expect(broken.requests).toHaveLength(1);
+  });
+});
+
+describe("a plan with the reply put into it", () => {
+  const t = (id: string, fileScope: string[], dependsOn: string[] = []) => ({ id, title: `Task ${id}`, instructions: `Instructions of ${id}, long enough.`, dependsOn, fileScope, changes: true });
+  const first: Plan = { tasks: [t("report", ["ANALYSIS.md"]), t("a", ["src/a.py"], ["report"]), t("b", ["src/a.py"], ["a"]), t("c", ["src/c.py"], ["b"]), t("changes", ["CHANGES.md"], ["a", "b", "c"])] };
+  const ids = (v: unknown) => (v as Plan).tasks.map((x) => x.id);
+  const deps = (v: unknown, id: string) => (v as Plan).tasks.find((x) => x.id === id)!.dependsOn;
+
+  it("ignores the reply's copy of a kept task and keeps a replaced task that got no part", () => {
+    const reply = { tasks: [{ ...t("report", ["ANALYSIS.md"]), instructions: "A shorter copy of the report task." }, t("c-1", ["src/c.py"], ["b"])] };
+    const out = putBackKeptTasks(first, new Set(["a", "c"]), reply, 12);
+    // `a` got no part and stays as it was; `c` is replaced by its one part.
+    expect(ids(out)).toEqual(["report", "a", "b", "c-1", "changes"]);
+    expect((out as Plan).tasks[0]!.instructions).toBe("Instructions of report, long enough.");
+    expect(deps(out, "changes")).toEqual(["a", "b", "c-1"]);
+  });
+
+  it("lets the parts of one of two replaced tasks on the same file stand for both", () => {
+    const reply = { tasks: [t("a-1", ["src/a.py"], ["report"]), t("a-2", ["src/a.py"], ["a-1"])] };
+    const out = putBackKeptTasks(first, new Set(["a", "b"]), reply, 12);
+    expect(ids(out)).toEqual(["report", "a-1", "a-2", "c", "changes"]);
+    expect(deps(out, "c")).toEqual(["a-1", "a-2"]);
+    expect(deps(out, "changes")).toEqual(["a-1", "a-2", "c"]);
+  });
+
+  it("puts a part under the replaced task whose id it has, and a task on other files after the last replaced one", () => {
+    const reply = { tasks: [t("helper", ["src/helper.py"]), t("b", ["src/a.py"], ["a", "helper"]), t("a", ["src/a.py"], ["report"])] };
+    const out = putBackKeptTasks(first, new Set(["a", "b"]), reply, 12);
+    expect(ids(out)).toEqual(["report", "a", "b", "helper", "c", "changes"]);
+    // A cycle the reply did not have is not made: `b` still waits for `a` and the helper.
+    expect(deps(out, "b")).toEqual(["a", "helper"]);
+  });
+
+  it("does not let a part wait for the task it is a part of, and breaks a cycle by listing order", () => {
+    const reply = { tasks: [t("a-1", ["src/a.py"], ["a"]), t("a-2", ["src/a.py"], ["a-1", "changes"])] };
+    const out = putBackKeptTasks(first, new Set(["a"]), reply, 12);
+    expect(ids(out)).toEqual(["report", "a-1", "a-2", "b", "c", "changes"]);
+    expect(deps(out, "a-1")).toEqual([]);
+    // a-2 waited for `changes`, which waits for `a` (now a-1 and a-2): only what is listed before a task is waited for.
+    expect(deps(out, "a-2")).toEqual(["a-1"]);
+    expect(deps(out, "b")).toEqual(["a-1", "a-2"]);
+  });
+
+  it("returns a reply that is not a list of well-formed tasks as it is", () => {
+    expect(putBackKeptTasks(first, new Set(["a"]), "nothing", 12)).toBe("nothing");
+    const odd = { tasks: [{ id: 3 }] };
+    expect(putBackKeptTasks(first, new Set(["a"]), odd, 12)).toBe(odd);
+    // An empty reply loses nothing: the first plan stands.
+    expect(ids(putBackKeptTasks(first, new Set(["a"]), { tasks: [] }, 12))).toEqual(["report", "a", "b", "c", "changes"]);
   });
 });
 
