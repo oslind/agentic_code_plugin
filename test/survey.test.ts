@@ -236,6 +236,20 @@ describe("the size of a part, by how the model counts this project's code", () =
     expect(seen[0]!.messages[1]!.content).toBe(codeSample(facts, texts));
   });
 
+  it("keeps the sample well inside the window, and measures nothing in a window too small for one", async () => {
+    const at = (contextWindow: number, seen: ChatRequest[]): ModelProvider => ({ ...counting((chars) => Math.round(chars / 2.45), seen), contextWindow });
+    const seen: ChatRequest[] = [];
+    expect(await measureCodeRate(at(4096, seen), facts, texts)).toBeCloseTo(2.45, 1);
+    const sample = seen[0]!.messages[1]!.content;
+    expect(sample).toBe(codeSample(facts, texts, 3072));
+    expect(sample.length).toBeLessThanOrEqual(3072);
+    expect(sample.length).toBeGreaterThan(1500);
+    // 2,048 tokens: three quarters of that in characters is too little to measure by, so no call is made.
+    const none: ChatRequest[] = [];
+    expect(await measureCodeRate(at(2048, none), facts, texts)).toBeUndefined();
+    expect(none).toEqual([]);
+  });
+
   it("measures nothing when the server gives no count, an impossible one, or fails, and makes no call for a project too small to measure", async () => {
     expect(await measureCodeRate(counting(() => undefined), facts, texts)).toBeUndefined();
     expect(await measureCodeRate(counting(() => 0), facts, texts)).toBeUndefined();

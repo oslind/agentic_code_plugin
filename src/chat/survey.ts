@@ -79,8 +79,9 @@ const SAMPLE_FILES = 4;
 const SAMPLE_CHARS_PER_FILE = 1500;
 const MIN_SAMPLE = 1500;
 
-/** Slices from the middle of the largest code files and the largest test files, as a reader is shown them. */
-export function codeSample(facts: FileFacts[], texts: ReadonlyMap<string, string>): string {
+/** Slices from the middle of the largest code files and the largest test files, as a reader is shown them, `maxChars` in all at most. */
+export function codeSample(facts: FileFacts[], texts: ReadonlyMap<string, string>, maxChars = SAMPLE_FILES * SAMPLE_CHARS_PER_FILE): string {
+  const perFile = Math.min(SAMPLE_CHARS_PER_FILE, Math.floor(maxChars / SAMPLE_FILES));
   const largest = (tests: boolean) => facts.filter((f) => texts.has(f.path) && isTestPath(f.path) === tests).sort((a, b) => b.lines - a.lines || a.path.localeCompare(b.path));
   const code = largest(false);
   const tests = largest(true);
@@ -90,8 +91,9 @@ export function codeSample(facts: FileFacts[], texts: ReadonlyMap<string, string
       const lines = linesOf(texts.get(f.path)!);
       const out: string[] = [];
       let used = 0;
-      for (let n = Math.floor(lines.length / 3) + 1; n <= lines.length && used < SAMPLE_CHARS_PER_FILE; n++) {
+      for (let n = Math.floor(lines.length / 3) + 1; n <= lines.length; n++) {
         const line = numbered(n, lines[n - 1]!);
+        if (used + line.length + 1 > perFile) break;
         out.push(line);
         used += line.length + 1;
       }
@@ -109,9 +111,14 @@ export function codeSample(facts: FileFacts[], texts: ReadonlyMap<string, string
  * prompts before them had shown. tomlkit's code with its line numbers ran at 2.45, so readers' prompts reached
  * 8,133 of 8,192 tokens, 13 replies were cut off for want of room and 3 of 34 readers gave nothing. A part is
  * sized by what was measured on the code itself. Undefined when the server reports no usable count.
+ *
+ * The sample itself must fit the window, or the server cuts it and its count says nothing: it is at most three
+ * quarters of the window in characters, which is half the window in tokens for the densest code. A window too
+ * small for a sample worth measuring gets no call.
  */
 export async function measureCodeRate(provider: ModelProvider, facts: FileFacts[], texts: ReadonlyMap<string, string>, signal?: AbortSignal): Promise<number | undefined> {
-  const sample = codeSample(facts, texts);
+  const window = provider.contextWindow > 0 ? provider.contextWindow : WINDOW_WHEN_UNKNOWN;
+  const sample = codeSample(facts, texts, Math.floor(window * 0.75));
   if (sample.length < MIN_SAMPLE) return undefined;
   const system = "This is a count of tokens only. Reply with the one word OK.";
   try {
