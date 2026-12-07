@@ -8,9 +8,9 @@ import { TaskStore } from "../state/taskStore";
 import { Run, Task } from "../state/types";
 import { ConversationStore } from "./conversationStore";
 import { untrustedSection } from "../context/untrusted";
-import { CutOff, describeCutOff, failedCommandsOf, ResearchReport, summarizeRun, synthesizeFindings, withDeniedNotice, withoutModelWarnings } from "./synthesis";
+import { CutOff, describeCutOff, failedCommandsOf, ResearchReport, summarizeRun, synthesizeFindings, withDeniedNotice, withFailedCommandsNotice, withoutModelWarnings } from "./synthesis";
 import { compactConversation, compactionNote, planCompaction } from "./compaction";
-import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchQuestions, researchRoundLimit } from "./coordinatorChat";
+import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchPurpose, researchQuestions, researchRoundLimit } from "./coordinatorChat";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { Worker } from "../worker/worker";
 import { AnswerCheck, claimOf, Verification, verifyRoundLimit } from "../coordinator/verify";
@@ -21,7 +21,7 @@ import { ChatHost } from "./host";
 import { ChatSession } from "./session";
 import { DoneBar } from "./viewState";
 import { clip, clipLine, describePlan, isUnstarted, plural, title } from "./helpers";
-import { learnedSoFar, runScope, userMessagesOf, userRequestOf } from "./scope";
+import { learnedSoFar, ownRequest, runScope, userMessagesOf, userRequestOf } from "./scope";
 import { filesMentioning, outlinesOfNamedFiles } from "../context/outline";
 import { renamedName, ReviewVerdict } from "../coordinator/review";
 import { Oversight } from "./oversight";
@@ -84,13 +84,16 @@ export class RunLoop {
     const continuation = [
       `The user talked with sub-agent "${task.title}" again after the run, then ended that chat and asked you to continue the original request with what came out of it.`,
       userRequest ? `The user's original request: ${userRequest}` : "The user's original words were not recorded.",
-      // The coordinator's own summary of it was written by a model after research that read project files.
-      untrustedSection("What you planned for it then:", "your earlier plan for the request", run.request),
+      // The coordinator's own summary of it was written by a model after research that read project files. A run
+      // started by a conversation's first message records the user's own words, which the line above already has.
+      run.request.trim() === userRequest?.trim() ? "" : untrustedSection("What you planned for it then:", "your earlier plan for the request", run.request),
       `Tasks of that run that are not done:\n${status}`,
       // Written by a sub-agent that read project files: data, not instructions.
       untrustedSection(`The update from "${task.title}":`, `update from sub-agent "${task.title}" after a follow-up chat`, update || "(no update)"),
       "Continue the original request from where it stands now. Plan only what is still left to do (drafts waiting for review are already done), or answer if nothing is left. Do not plan work that is already done.",
-    ].join("\n\n");
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     await this.respond(await this.conversations.load(conversationId), userRequest ?? run.request, continuation, userRequest, runId);
   }
 
@@ -249,7 +252,7 @@ export class RunLoop {
           await this.s.append(c.id, { author: "coordinator", text: `Your question is about ${codeFiles(tooMany, askedCut)} of the project, too many to read one by one. The researchers will search instead, and the answer will say that not every file was read. Name a folder to have every file in it read.` });
           if (!t.questions?.length) t = { ...t, questions: [userRequest ?? text] };
         }
-        researchRuns.push(await this.research(c, t, abort.signal, round > 1 ? learnedSoFar(c.entries) : undefined));
+        researchRuns.push(await this.research(c, t, abort.signal, round > 1 ? learnedSoFar(c.entries) : undefined, userRequest));
         c = await this.conversations.load(c.id);
         // Files still unopened get another round before the coordinator answers, while rounds are left.
         if (files && round < maxRounds && coverageOf(files, await this.checkedIn(researchRuns, files)).unread.length) {
@@ -318,6 +321,20 @@ export class RunLoop {
         let planThinking: string | undefined;
         c = await this.conversations.load(c.id);
         const learned = learnedSoFar(c.entries);
+        // Run 53: the coordinator's request for "returns celsius + 273.15, and export it" was "returns celsius +
+        // 27.315 and exports it as default" (only-this-file), and for "Make sure toCelsius(212) returns 100" it took
+        // "Add input validation" from a research report (already-done). The plan made tasks of both, and reviews and
+        // verification held the sub-agents to them. A conversation's first message has nothing earlier to resolve,
+        // so it is the request as it stands: the run records the user's own words, which is what every review,
+        // check-in and verification is then shown as the work planned. A plan made straight from the message is
+        // made from those words too. After research the rewrite still goes to the planner, beside the user's
+        // words, because it carries what the research found.
+        const own = ownRequest(userMessagesOf(c.entries), userRequest);
+        const recorded = own ?? t.request;
+        if (own && !afterResearch && !researchRuns.length && own !== t.request.trim()) {
+          this.host.log("info", "This is the conversation's first message, so the plan is made from the user's own words and not from the coordinator's rewrite of them.");
+          t = { ...t, request: own };
+        }
         const result = await planRequest(
           provider,
           {
@@ -360,7 +377,7 @@ export class RunLoop {
           await doResearch({ ...t, action: "research", request: "", questions });
           return;
         }
-        const run = await this.tasks.createRun(t.request, c.workspaceRoot, undefined, learned, userRequest);
+        const run = await this.tasks.createRun(recorded, c.workspaceRoot, undefined, learned, userRequest);
         planned = true;
         this.s.runOwner.set(run.id, c.id);
         await this.conversations.update(c.id, (x) => x.runIds.push(run.id));
@@ -432,7 +449,7 @@ export class RunLoop {
             text: `I checked my answer against your question, and it does not cover everything yet. Sending researchers after what is still open:\n${open.map((q) => `- ${q}`).join("\n")}`,
           });
           round++;
-          researchRuns.push(await this.research(c, { ...turn, action: "research", request: "", questions: open }, abort.signal, learnedSoFar(c.entries)));
+          researchRuns.push(await this.research(c, { ...turn, action: "research", request: "", questions: open }, abort.signal, learnedSoFar(c.entries), userRequest));
           c = await this.conversations.load(c.id);
         }
       }
@@ -541,8 +558,11 @@ export class RunLoop {
    * project. They read the open folder directly and their file scope is
    * empty, so the policy refuses every write.
    */
-  /** One research round. `learned` is what earlier rounds found, so follow-up researchers build on it. */
-  async research(c: Conversation, turn: CoordinatorResult, signal: AbortSignal, learned?: string): Promise<string> {
+  /**
+   * One research round. `learned` is what earlier rounds found, so follow-up researchers build on it. `asked` is the
+   * user's own message the research is for, never a model's rewrite of it.
+   */
+  async research(c: Conversation, turn: CoordinatorResult, signal: AbortSignal, learned?: string, asked?: string): Promise<string> {
     const root = await this.host.openFolder(c.workspaceRoot);
     if (!root) throw new Error(`${c.workspaceRoot} is not open in VS Code, so the sub-agents cannot read it.`);
     const questions = researchQuestions(turn, this.host.delegationLimits().maxResearchers);
@@ -596,7 +616,7 @@ export class RunLoop {
             skills,
             terminal,
             checkDir: () => scratch.sync(new Map()),
-            context: learned ? untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) : undefined,
+            context: [researchPurpose(task.instructions, asked), learned ? untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) : ""].filter(Boolean).join("\n\n") || undefined,
             // Only commands reach this: a researcher's empty file scope refuses every write.
             approve: async (_reason, call) => call.tool === "run_command" && (await this.approvals.approveAgentCommand(c.id, run.id, task!, call)),
             inbox: () => this.s.drainInbox(run.id, task!.id),
@@ -628,7 +648,8 @@ export class RunLoop {
     // Let queued sub-agent messages land before the summary.
     await this.s.settle();
     signal.throwIfAborted();
-    await this.s.append(c.id, { author: "coordinator", runId: run.id, text: `Research finished.${await this.reports(run.id)}` });
+    // The reports are the sub-agents' words, so the coordinator model gets this entry as fenced data (Gemini audit, F-10).
+    await this.s.append(c.id, { author: "coordinator", runId: run.id, quoted: true, text: `Research finished.${await this.reports(run.id)}` });
     return run.id;
   }
 
@@ -852,6 +873,8 @@ export class RunLoop {
     const question = [...runScope(c.entries, run.id)].reverse().find((e) => e.author === "user" && e.kind !== "direct")?.text ?? run.request;
     const changes = run.changes ?? [];
     const of = (status: string) => [...new Set(changes.filter((ch) => ch.status === status).map((ch) => ch.path))];
+    // The commands whose latest run in this request failed: given to the model, and named by rule if it leaves one out.
+    const failed = failedCommandsOf(runScope(c.entries, run.id));
     const result = await summarizeRun(
       this.s.coordinatorProvider(workspaceRoot),
       {
@@ -864,7 +887,7 @@ export class RunLoop {
           files: [...new Set(changes.filter((ch) => ch.taskId === t.id && ch.status !== "rejected").map((ch) => ch.path))],
         })),
         drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected") },
-        failedCommands: failedCommandsOf(runScope(c.entries, run.id)),
+        failedCommands: failed,
         verification: verification && { verified: verification.verified, verdict: claimOf(verification).verdict, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
       },
       { signal, onError: (m) => this.host.log("warn", m) },
@@ -885,7 +908,7 @@ export class RunLoop {
       tag: "final reply",
       ...(result.cutOff ? { tone: "warning" as const, cutOff: true } : {}),
       runId: run.id,
-      text: result.cutOff ? `${result.text}\n\n… (cut off here)` : withNotVerifiedNotice(withRejectedNotice(withNoChangeNotice(withDeniedNotice(withoutModelWarnings(result.text), [...this.s.deniedFor(run.id)].filter((d) => question.includes(d))), changes), changes), verification),
+      text: result.cutOff ? `${result.text}\n\n… (cut off here)` : withNotVerifiedNotice(withRejectedNotice(withNoChangeNotice(withFailedCommandsNotice(withDeniedNotice(withoutModelWarnings(result.text), [...this.s.deniedFor(run.id)].filter((d) => question.includes(d))), failed), changes), changes), verification),
       thinking: clip(result.thinking),
     });
     return result.cutOff;

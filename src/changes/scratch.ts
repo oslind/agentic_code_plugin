@@ -258,7 +258,8 @@ export class ScratchCopy {
     const skip = (rel: string) => top.has(rel.split("/")[0]!) || excluded(rel);
     await this.copyTree(this.projectRoot, dir, "", "", rootReal, skip, new Set([rootReal]));
     for (const d of safeLinkDirs(this.linkDirs)) {
-      const source = path.join(this.projectRoot, d);
+      // From the project's real path: secret names are matched on paths relative to it (Gemini audit, F-07).
+      const source = path.join(rootReal, d);
       const stat = await fs.lstat(source).catch(() => undefined);
       // Only a real folder, never a link to somewhere else.
       if (stat?.isDirectory()) await this.linkTree(source, path.join(dir, d));
@@ -347,6 +348,22 @@ export class ScratchCopy {
    * replaced first: a linked folder by a real one whose entries are linked
    * one by one, a linked file by the new file.
    */
+  /**
+   * Takes files out of the copy, after sync(): a copy "without the drafts" of a run whose new files were already
+   * accepted and written to the project must not hold them (coordinator/probe.ts). A path that leaves the copy, or a
+   * link, is not touched.
+   */
+  async withoutFiles(rels: readonly string[]): Promise<void> {
+    const dir = await this.dir();
+    for (const rel of rels) {
+      const parts = rel.split("/").filter((p) => p && p !== ".");
+      if (!parts.length || parts.includes("..")) continue;
+      const target = path.join(dir, ...parts);
+      const stat = await fs.lstat(target).catch(() => undefined);
+      if (stat?.isFile()) await fs.rm(target, { force: true });
+    }
+  }
+
   private async writeInCopy(dir: string, rel: string, content: string): Promise<void> {
     const parts = rel.split("/");
     let current = dir;
@@ -378,8 +395,15 @@ export class ScratchCopy {
     }
   }
 
-  private rel(absolute: string): string {
-    return path.relative(this.projectRoot, absolute).split(path.sep).join("/");
+  /**
+   * The path inside the project, for matching secret names. Third audit of 0.7.0 (Gemini), F-07: the project folder
+   * can be opened through a link (/tmp on macOS, a linked home folder), and a real path compared with that name
+   * came out as "../..", which matches no secret name. Such a path is taken from the project's real path instead.
+   */
+  private async rel(absolute: string): Promise<string> {
+    const given = path.relative(this.projectRoot, absolute).split(path.sep).join("/");
+    if (!escapes(given)) return given;
+    return path.relative(await fs.realpath(this.projectRoot), absolute).split(path.sep).join("/");
   }
 
   /**
@@ -389,14 +413,16 @@ export class ScratchCopy {
    * folder that holds secret files.
    */
   private async keep(source: string): Promise<boolean> {
-    if (isSecretPath(this.rel(source))) return false;
+    const rel = await this.rel(source);
+    // Not under the project by either name: nothing can be said about it, so it stays out.
+    if (escapes(rel) || isSecretPath(rel)) return false;
     const stat = await fs.lstat(source).catch(() => undefined);
     if (!stat?.isSymbolicLink()) return true;
     const real = await fs.realpath(source).catch(() => undefined);
     if (!real) return false;
     const root = await fs.realpath(this.projectRoot);
-    const rel = path.relative(root, real).split(path.sep).join("/");
-    if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel) || isSecretPath(rel)) return false;
+    const realRel = path.relative(root, real).split(path.sep).join("/");
+    if (realRel === "" || escapes(realRel) || isSecretPath(realRel)) return false;
     const target = await fs.stat(real);
     return !target.isDirectory() || !(await holdsSecrets(real, root));
   }
@@ -427,21 +453,32 @@ export function safeLinkDirs(value: unknown): string[] {
   return [...new Set(value.filter((d): d is string => typeof d === "string" && LINKABLE_DIRS.includes(d)))];
 }
 
-/** Whether a folder holds a file that may contain secrets, or a link to one. Gives up (true) on very large folders. */
-async function holdsSecrets(dir: string, root: string, budget = { left: 5000 }, seen = new Set<string>()): Promise<boolean> {
-  const self = await fs.realpath(dir).catch(() => dir);
+/** Whether a path relative to the project leads out of it. */
+function escapes(rel: string): boolean {
+  return rel === ".." || rel.startsWith("../") || path.isAbsolute(rel);
+}
+
+/**
+ * Whether a folder holds a file that may contain secrets, or a link to one. Gives up (true) on very large folders,
+ * and says true for anything it cannot judge: a folder that is not under `root` (the project's real path) by its
+ * real path, and a link that leads nowhere yet (a command in the copy could create its target, outside the project
+ * or in .git). Third audit of 0.7.0 (Gemini), F-07: both used to count as "no secrets", so the folder was linked whole.
+ */
+export async function holdsSecrets(dir: string, root: string, budget = { left: 5000 }, seen = new Set<string>()): Promise<boolean> {
+  const self = await fs.realpath(dir).catch(() => undefined);
+  if (!self) return true;
   if (seen.has(self)) return false;
   seen.add(self);
   for (const e of await fs.readdir(dir, { withFileTypes: true }).catch(() => [])) {
     if (--budget.left < 0) return true;
     const abs = path.join(dir, e.name);
-    const rel = path.relative(root, abs).split(path.sep).join("/");
-    if (isSecretPath(rel)) return true;
+    const rel = path.relative(root, path.join(self, e.name)).split(path.sep).join("/");
+    if (escapes(rel) || isSecretPath(rel)) return true;
     if (e.isSymbolicLink()) {
       const real = await fs.realpath(abs).catch(() => undefined);
-      if (!real) continue;
+      if (!real) return true;
       const realRel = path.relative(root, real).split(path.sep).join("/");
-      if (realRel.startsWith("..") || path.isAbsolute(realRel) || isSecretPath(realRel)) return true;
+      if (escapes(realRel) || isSecretPath(realRel)) return true;
       // A linked folder is looked into too: what it holds is reachable through the link.
       const isDir = await fs.stat(real).then((x) => x.isDirectory(), () => false);
       if (isDir && (await holdsSecrets(real, root, budget, seen))) return true;

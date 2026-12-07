@@ -1,5 +1,6 @@
 import { isHeldTestChange } from "../changes/testGuard";
-import { matchesAny, normalizeWorkspacePath } from "./paths";
+import { hasControlChars, matchesAny, normalizeWorkspacePath } from "./paths";
+import { safeFileName } from "../context/untrusted";
 import { ToolCall } from "./protocol";
 import { commandLeavesProject } from "./commandGuard";
 import { addsPackage, isKept } from "../context/userRules";
@@ -96,6 +97,13 @@ export const SECRET = [
   "**/.terraformrc",
   "**/.terraform.d/credentials.tfrc.json",
   "**/*.tfvars",
+  "**/*.tfvars.json",
+  // Second audit of 0.7.0, F11: database, Vault, old Docker and Azure Functions credential files
+  "**/.pgpass",
+  "**/.my.cnf",
+  "**/.vault-token",
+  "**/.dockercfg",
+  "**/local.settings.json",
   "**/*.tfstate",
   "**/*.tfstate.*",
 ];
@@ -121,6 +129,10 @@ const PROTECTED_EXTRA = [
   // The scripts of a run's acceptance checks (coordinator/acceptance.ts) are written into copies of the project
   // under this name. A sub-agent that could draft one could pass a check by rewriting it.
   "**/.agentic-check-*",
+  // The behaviour probe's script (coordinator/probe.ts), written into copies under this name and run there. Third
+  // audit of 0.7.0 (Gemini), F-02: a sub-agent could draft a file of that name, and an approval of
+  // `node .agentic-probe.cjs` named no script.
+  "**/.agentic-probe*",
   "**/.vscode/settings.json",
   "**/.vscode/tasks.json",
   "**/*.code-workspace",
@@ -155,18 +167,33 @@ const SENSITIVE = [
   "**/.mocharc.*",
   "**/ava.config.*",
   "**/eslint.config.*",
-  "**/.eslintrc.js",
-  "**/.eslintrc.cjs",
-  "**/.eslintrc.mjs",
+  // Every form of these, not only the .js ones: the JSON, YAML and extensionless forms name a "parser" or "plugins"
+  // that can be a local file, which lint, a formatter or an editor extension then loads and runs (second audit of
+  // 0.7.0, F11; third audit, Gemini, F-05).
+  "**/.eslintrc*",
   "**/prettier.config.*",
-  "**/.prettierrc.js",
-  "**/.prettierrc.cjs",
-  "**/.prettierrc.mjs",
+  "**/.prettierrc*",
+  "**/.stylelintrc*",
+  "**/stylelint.config.*",
+  "**/.swcrc",
+  // ts-node, ts-jest and bundlers read options from these, some of which name files to load first
+  "**/tsconfig.json",
+  "**/tsconfig.*.json",
+  "**/jsconfig.json",
+  "**/.lintstagedrc*",
+  "**/lint-staged.config.*",
+  "**/commitlint.config.*",
+  "**/.commitlintrc*",
+  "**/lefthook*.yml",
+  "**/lefthook*.yaml",
+  "**/.lefthook*.yml",
+  "**/.lefthook*.yaml",
+  "**/.mise.toml",
+  "**/mise.toml",
   "**/webpack.config.*",
   "**/rollup.config.*",
   "**/babel.config.*",
-  "**/.babelrc.js",
-  "**/.babelrc.cjs",
+  "**/.babelrc*",
   "**/postcss.config.*",
   "**/tailwind.config.*",
   "**/svelte.config.*",
@@ -214,6 +241,10 @@ const SENSITIVE = [
   "**/noxfile.py",
   "**/pytest.ini",
   "**/conftest.py",
+  // Python runs these by itself when it starts with their folder on its path
+  "**/sitecustomize.py",
+  "**/usercustomize.py",
+  "**/*.pth",
   "**/requirements*.txt",
   "**/Pipfile",
   "**/Pipfile.lock",
@@ -246,6 +277,10 @@ const SENSITIVE = [
   "**/*.csproj",
   "**/composer.json",
   "**/composer.lock",
+  "**/phpunit.xml*",
+  "**/.rubocop.yml",
+  "**/.gdbinit",
+  "**/.lldbinit",
   "**/Dockerfile",
   "**/Dockerfile.*",
   "**/docker-compose*.yml",
@@ -270,6 +305,17 @@ const SENSITIVE = [
   "**/.githooks/**",
   "**/.vscode/**",
   "**/.gitmodules",
+  // Standing instructions for this and other coding assistants. A sub-agent that could write one unasked could
+  // leave orders for the next run or the next tool (third audit of 0.7.0, Gemini, F-05). Project skills under
+  // .agentic are protected outright, and are trusted per content hash.
+  "**/AGENTS.md",
+  "**/CLAUDE.md",
+  "**/GEMINI.md",
+  "**/.clinerules",
+  "**/.clinerules/**",
+  "**/.cursorrules",
+  "**/.cursor/**",
+  "**/.windsurfrules",
 ];
 
 /**
@@ -289,12 +335,30 @@ function matchesNoCase(p: string, globs: string[]): boolean {
   return matchesAny(m, globs, { nocase: true }) || matchesAny(p, globs, { nocase: true });
 }
 
-/** Whether a workspace-relative path may hold secrets. Such files are never read, searched, copied to the scratch copy or written. */
+/**
+ * Whether a workspace-relative path may hold secrets. Such files are never read, searched, copied to the scratch copy or written.
+ * A path with a control character counts as secret whatever its name (fail closed): glob matching cannot be trusted
+ * with one (external audit of 0.7.0, finding 1), so a file in a folder whose name holds a line break is never read,
+ * listed or copied, even when it is not a secret.
+ */
 export function isSecretPath(path: string): boolean {
+  if (hasControlChars(path)) return true;
   const p = normalizeWorkspacePath(path);
   if (!p) return false;
   if (extraSecrets.length && matchesNoCase(p, extraSecrets)) return true;
   return matchesNoCase(p, SECRET) && !matchesAny(p, SECRET_EXCEPTIONS, { nocase: true });
+}
+
+/** Model-written text for an approval: one line, control and invisible characters escaped (second audit of 0.7.0, F8). */
+function oneLine(text: string): string {
+  return safeFileName(text.replace(/\s+/g, " ").trim());
+}
+
+/** Why a path was refused, with the path escaped so a line break in it cannot start a line of its own. */
+function badPath(raw: string, outside = "is outside the workspace"): string {
+  return hasControlChars(raw)
+    ? `'${safeFileName(raw)}' contains a line break or another control character. Such paths are never read or written.`
+    : `'${raw}' ${outside}`;
 }
 
 export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecision {
@@ -312,14 +376,14 @@ export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecisio
       // A new command always needs the user's go-ahead; workers cannot run commands on their own.
       return !ctx.followUp && ctx.allowedChecks.includes(call.name) && ctx.knownCommands?.get(call.name) === call.command
         ? { verdict: "allow" }
-        : { verdict: "ask", reason: `Run the command \`${call.command}\` as check "${call.name}": ${call.reason}` };
+        : { verdict: "ask", reason: `Run the command \`${call.command}\` as check "${safeFileName(call.name)}". The sub-agent's own reason: ${oneLine(call.reason)}` };
     }
     case "run_command": {
       const outside = commandLeavesProject(call.command);
       if (outside) return { verdict: "deny", reason: `The command \`${call.command}\` is not allowed. ${outside} Commands run in the project folder.` };
       if (ctx.noNewPackages && addsPackage(call.command)) return { verdict: "deny", reason: NO_PACKAGES(call.command) };
       // Every command is shown first; only the user's "Run commands" switch, or the user's own approval, lets it run.
-      return { verdict: "ask", reason: `Run \`${call.command}\`${call.reason ? `: ${call.reason}` : ""}` };
+      return { verdict: "ask", reason: `Run \`${call.command}\`${call.reason ? `. The sub-agent's own reason: ${oneLine(call.reason)}` : ""}` };
     }
     case "run_check":
       if (!ctx.allowedChecks.includes(call.name)) {
@@ -335,7 +399,7 @@ export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecisio
     case "search": {
       const glob = call.glob;
       if (glob !== undefined && !normalizeWorkspacePath(glob)) {
-        return { verdict: "deny", reason: `'${glob}' must be a relative glob inside the workspace` };
+        return { verdict: "deny", reason: badPath(glob, "must be a relative glob inside the workspace") };
       }
       return { verdict: "allow" };
     }
@@ -345,14 +409,14 @@ export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecisio
       if (!paths.length) return { verdict: "deny", reason: "read_files needs at least one file path" };
       for (const raw of paths) {
         const p = normalizeWorkspacePath(raw);
-        if (!p) return { verdict: "deny", reason: `'${raw}' is outside the workspace` };
+        if (!p) return { verdict: "deny", reason: badPath(raw) };
         if (isSecretPath(p)) return { verdict: "deny", reason: `'${p}' may contain secrets and cannot be read; leave it out` };
       }
       return { verdict: "allow" };
     }
     case "read_file": {
       const p = normalizeWorkspacePath(call.path);
-      if (!p) return { verdict: "deny", reason: `'${call.path}' is outside the workspace` };
+      if (!p) return { verdict: "deny", reason: badPath(call.path) };
       if (isSecretPath(p)) {
         return { verdict: "deny", reason: `'${p}' may contain secrets and cannot be read` };
       }
@@ -362,7 +426,7 @@ export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecisio
     case "replace_in_file":
     case "insert_lines": {
       const p = normalizeWorkspacePath(call.path);
-      if (!p) return { verdict: "deny", reason: `'${call.path}' is outside the workspace` };
+      if (!p) return { verdict: "deny", reason: badPath(call.path) };
       if (isProtectedPath(p)) return { verdict: "deny", reason: `'${p}' is protected` };
       if (ctx.keep?.length && isKept(p, ctx.keep)) {
         return { verdict: "deny", reason: `The user said not to change '${p}'. That rule comes from the user and no task can lift it.${KEPT_FILE}` };

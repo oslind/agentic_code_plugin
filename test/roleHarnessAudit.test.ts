@@ -144,7 +144,10 @@ describe("P2: project text reaches the model fenced and neutralized", () => {
       { tool: "search" as const, query: "im_" },
     ]) {
       const out = await executeTool(call, ctx);
-      expect(out.output, call.tool).not.toMatch(/<\|im_start\|>|<\|im_end\|>|\[INST\]|<\/untrusted_data>/);
+      expect(out.output, call.tool).not.toMatch(/<\|im_start\|>|<\|im_end\|>|\[INST\]/);
+      // Fenced as data by source; the file's own fence tag is broken, so only the extension's fence closes.
+      expect(out.output, call.tool).toMatch(/<untrusted_data source="(file src\/add\.js|search results)">/);
+      expect(out.output.match(/<\/untrusted_data>/g), call.tool).toHaveLength(1);
     }
   });
 

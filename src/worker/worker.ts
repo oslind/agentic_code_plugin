@@ -2,14 +2,14 @@ import { UserRules } from "../context/userRules";
 import { CommandSink } from "../checks/commandTerminal";
 import { ApproveCommand, CheckConfig, CheckResult, runCheck } from "../checks/runner";
 import { toPlainText } from "../checks/terminalText";
-import { neutralize, restoreNeutralized } from "../context/untrusted";
+import { DATA_REMINDER, neutralize, restoreNeutralized, toolDataBlock } from "../context/untrusted";
 import { answerForSubAgent, coordinatorNote, MAX_COORDINATOR_QUESTIONS } from "../coordinator/consult";
 import { MAX_REVIEW_ROUNDS, reviewFeedback, ReviewSkip, ReviewVerdict } from "../coordinator/review";
 import { callStructured } from "../llm/structured";
 import { ChatMessage, ModelProvider } from "../providers/types";
 import { PendingChange, Task } from "../state/types";
 import { failureLines } from "../checks/failures";
-import { checkToolCall } from "../tools/policy";
+import { checkToolCall, isSensitivePath } from "../tools/policy";
 import { ToolCall, workerTurnSchema } from "../tools/protocol";
 import { ProjectFiles } from "../tools/sandbox";
 import { lineDiff } from "../changes/lineDiff";
@@ -87,7 +87,7 @@ export interface WorkerOptions {
    * could run, or it was sent back as often as allowed. An exit condition in its own conversation: before this, a
    * failure went through verification, a diagnosis and a new sub-agent that had seen none of the work.
    */
-  doneWhen?: () => Promise<string | undefined>;
+  doneWhen?: (outOfSteps?: boolean) => Promise<string | undefined>;
   /** Its drafts so far, with the files as they were before the task: shown with a send-back so it can restore lines exactly. */
   draftsNow?: () => Promise<Pick<PendingChange, "path" | "original" | "proposed">[]> | Pick<PendingChange, "path" | "original" | "proposed">[];
   /** Asks the user a question in the chat and resolves with the answer. Without it, ask_user is refused. */
@@ -299,6 +299,14 @@ export class Worker {
   private questions = 0;
   /** Times the coordinator sent the result back in this task. */
   private reviews = 0;
+  /** True once a check written from the request sent a finish back in this task. */
+  private heldByChecks = false;
+  /** The report of its latest finish, whatever came of it. */
+  private lastFinish?: string;
+  /** True once the steps ran out while such a check still failed. */
+  private outOfSteps = false;
+  /** True when its last run ended because the steps ran out and its drafts were kept: it cannot be sent back. */
+  endedOutOfSteps = false;
   /** Skills this sub-agent may use, and those already in its conversation. */
   private readonly skills: Skill[];
   private readonly loadedSkills = new Set<string>();
@@ -417,6 +425,7 @@ export class Worker {
         if (tries.length) notes.push(UNMET_NOTE.untested(tries.map((c) => `\`${c}\``).join(" or ")));
       }
       if (this.role === "tester") notes.push(this.testedSinceWrite ? UNMET_NOTE.testsRan(this.lastTestCode!) : UNMET_NOTE.testsNotRun(this.changed.size > 0));
+      if (this.outOfSteps) notes.push(UNMET_NOTE.outOfSteps);
     }
     return notes.length ? `${summary}\n\n${notes.join("\n")}` : summary;
   }
@@ -585,7 +594,9 @@ export class Worker {
         continue;
       }
       // A file change is shown before it is made; nothing is written until it is approved.
-      const preview = decision.verdict === "ask" ? await previewChange(turn.call, this.opts.sandbox) : undefined;
+      // Second audit of 0.7.0, F9: a draft of a file that decides what commands run (package.json, a Makefile) is
+      // shown whole up to a much larger limit, since the next command uses all of it.
+      const preview = decision.verdict === "ask" ? await previewChange(turn.call, this.opts.sandbox, "path" in turn.call && isSensitivePath(turn.call.path) ? SENSITIVE_PREVIEW_CHARS : undefined) : undefined;
       if (decision.verdict === "ask" && !(await this.opts.approve(decision.reason, turn.call, preview))) {
         this.opts.log("denied", `User declined: ${decision.reason}`, { call: turn.call });
         this.messages.push({ role: "user", content: `The user declined this change: ${neutralize(decision.reason)}. Find another way or finish.` });
@@ -639,9 +650,11 @@ export class Worker {
         // What can be run is run before anyone reads: the request's own checks decide first, and a review then
         // reads a result that passes them.
         if (this.opts.doneWhen && !this.opts.readOnly && !this.opts.followUp) {
+          this.lastFinish = turn.call.summary;
           const unmet = await this.opts.doneWhen();
           signal?.throwIfAborted();
           if (unmet) {
+            this.heldByChecks = true;
             this.messages.push({ role: "user", content: unmet });
             continue;
           }
@@ -708,7 +721,7 @@ export class Worker {
           ? "\nNote: you are a read-only researcher. This command ran in a scratch copy that is thrown away, so it changed nothing in the user's project. Do not say in your report that anything was changed or fixed; report what you found, and what should change."
           : "";
         // Command output is project text like a read: neutralized the same way (second audit of PR #55, F4).
-        this.messages.push({ role: "user", content: neutralize(commandResult(turn.call.command, res)) + this.sameFailureNote(turn.call.command, res) + readOnlyNote });
+        this.messages.push({ role: "user", content: commandResult(turn.call.command, res) + this.sameFailureNote(turn.call.command, res) + readOnlyNote });
         continue;
       }
       if (turn.call.tool === "request_check") {
@@ -759,8 +772,32 @@ export class Worker {
       }
       this.messages.push({ role: "user", content: `${outcome.ok ? "Result" : "Error"}:\n${outcome.output}` });
     }
+    // Run 53, no-new-packages: a check written from the request could not pass (its pattern matched no UUID). The
+    // sub-agent was sent back for it, ran out of steps, and was started again from nothing, to meet the same check
+    // until the scenario's hour was gone. A sub-agent with drafts that a check sent back does not fail here: its
+    // drafts are kept as they are, the review reads them, and verification says what still fails. That holds when
+    // the check passes by now too: a fresh attempt would throw away drafts that pass it.
+    if (this.heldByChecks && this.lastFinish !== undefined && this.changed.size > 0 && this.opts.doneWhen && !this.opts.readOnly && !this.opts.followUp) {
+      this.endedOutOfSteps = true;
+      // Run once more on the drafts as they are now: the last steps may have made the check pass.
+      this.outOfSteps = !!(await this.opts.doneWhen(true));
+      signal?.throwIfAborted();
+      const summary = this.withUnmetNotes(this.lastFinish);
+      if (this.opts.reviewResult) await this.opts.reviewResult(summary, "out_of_turns");
+      signal?.throwIfAborted();
+      return { summary, changedFiles: [...this.changed], turns: this.turns };
+    }
     throw new WorkerError(`Task ${task.id} did not finish within ${maxTurns} turns`);
   }
+}
+
+/** Most characters of a sensitive file's draft an approval shows. */
+export const SENSITIVE_PREVIEW_CHARS = 60_000;
+
+/** A preview cut to `max`, saying so first and last: the approval covers the whole change. */
+function cutPreview(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `[Only the first ${max} of ${text.length} characters are shown below. Allowing covers the whole change, also the part not shown.]\n${text.slice(0, max)}\n[… cut, ${text.length - max} more characters]`;
 }
 
 /** What a file change will do, for the approval card. Small enough to read; long changes are cut. */
@@ -768,7 +805,7 @@ export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max =
   if (call.tool === "insert_lines") {
     const before = await sandbox.readFile(call.path).catch(() => undefined);
     const text = `Insert before line ${call.line}:\n${realBreaks(restoreNeutralized(call.text, before)).text.split("\n").map((l) => `+ ${l}`).join("\n")}`;
-    return text.length > max ? `${text.slice(0, max)}\n[… cut, ${text.length - max} more characters]` : text;
+    return cutPreview(text, max);
   }
   if (call.tool !== "write_file" && call.tool !== "replace_in_file") return undefined;
   const before = await sandbox.readFile(call.path).catch(() => undefined);
@@ -784,14 +821,17 @@ export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max =
   } else {
     text = lineDiff(before, realBreaks(call.content).text);
   }
-  return text.length > max ? `${text.slice(0, max)}\n[… cut, ${text.length - max} more characters]` : text;
+  return cutPreview(text, max);
 }
 
 /** What the model is told after run_command. */
 export function commandResult(command: string, res: CheckResult): string {
   const status = res.notFound ? "did not run: the command does not exist here" : res.timedOut ? "timed out" : res.code === 0 ? "exit code 0" : res.code === undefined || res.code === null ? "did not run" : `exit code ${res.code}`;
-  // Output can hold file text (cat, a test's diff): chat-template tokens and data fences are broken, like read_file's.
-  return `Result of \`${command}\` (${status}):\n${neutralize(res.output.trim()) || "(no output)"}`;
+  // Output can hold file text (cat, a test's diff): fenced as data, with chat-template tokens and data fences
+  // broken, like read_file's (external audit of 0.7.0, finding 2).
+  const head = neutralize(`Result of \`${command}\` (${status}):`);
+  const output = res.output.trim();
+  return output ? `${head}\n${toolDataBlock("command output", output)}\n${DATA_REMINDER}` : `${head}\n(no output)`;
 }
 
 /** The most command output shown in the chat; the terminal has all of it. */

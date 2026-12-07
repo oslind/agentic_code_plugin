@@ -1,3 +1,4 @@
+import { PRIVATE_DIR, PRIVATE_FILE } from "../state/privateFiles";
 import { promises as fs } from "fs";
 import * as path from "path";
 import { randomUUID } from "crypto";
@@ -93,9 +94,9 @@ export class ConversationStore {
 
   private async write(c: Conversation): Promise<void> {
     const file = this.file(c.id);
-    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: PRIVATE_DIR });
     const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(c), "utf8");
+    await fs.writeFile(tmp, JSON.stringify(c), { encoding: "utf8", mode: PRIVATE_FILE });
     await fs.rename(tmp, file);
   }
 }

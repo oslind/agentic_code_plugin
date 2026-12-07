@@ -59,10 +59,18 @@ export interface CheckResult {
   /** For a "new" failure that also has old ones: the failure lines the drafts added, and those that were there before. */
   newFailures?: string[];
   oldFailures?: string[];
+  /**
+   * Set by verification for a check that passes with the drafts when fixing a failure is the request: its output on
+   * the project without the drafts, where it failed. The failure the request is about, with the values its test
+   * compared, which the drafts' change is then measured against (fixOfFailure).
+   */
+  fixedBefore?: string;
 }
 
 /** Names of environment variables that usually hold credentials. */
-const SECRET_ENV = /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIAL|SESSION_?KEY|COOKIE|(^|_)AUTH(_|$)|(^|_)(PAT|DSN)(_|$)|CONNECTION_?STRING|^OP_SESSION_)/i;
+// Second audit of 0.7.0, F5: also any name ending in KEY (RAILS_MASTER_KEY, STRIPE_KEY, DEPLOY_KEY), _PWD
+// (MYSQL_PWD; PWD itself, the current folder, stays), PASS and WEBHOOK.
+const SECRET_ENV = /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIAL|SESSION_?KEY|COOKIE|(^|_)AUTH(_|$)|(^|_)(PAT|DSN)(_|$)|CONNECTION_?STRING|^OP_SESSION_|(^|_)KEYS?$|(^|_)KEY_|_PWD$|(^|_)PASS(_|$)|WEBHOOK)/i;
 
 /**
  * Connection strings by name, and any value with a password in its URL

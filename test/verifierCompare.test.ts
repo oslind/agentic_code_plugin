@@ -41,10 +41,10 @@ async function setup(draft: string) {
     host: { openFolder: async () => root, scratchLinkDirs: () => [], permissions: () => ({ editFiles: false, sensitiveFiles: false, commands: false }), terminal: () => undefined, log: (_l: string, m: string) => void logs.push(m) },
     tasks,
     conversations: {},
-    allowedFor: () => new Set(["node test.js", "node index.js"]),
+    allowedFor: () => ({ allows: () => true, stale: () => false, remember: () => undefined, allowsBySwitch: () => false, rememberSwitch: () => undefined }),
     append: async (_c: string, e: { tag?: string; text: string }) => void appended.push(e),
   } as unknown as ChatSession;
-  return { verifier: new Verifier(session), root, runId: run.id, appended };
+  return { verifier: new Verifier(session), root, runId: run.id, appended, tasks };
 }
 
 // What a sub-agent saw halfway through: its draft had broken a.js too.
@@ -64,6 +64,66 @@ describe("comparing a failed command with the project without the drafts", () =>
     expect(r.failedCommands?.map((f) => f.output)).toEqual([expect.stringMatching(/FAIL a\.w is 2/)]);
     // The rerun on all drafts is shown, so the final reply goes by the latest result.
     expect(appended).toEqual([expect.objectContaining({ tag: "rerun", text: expect.stringMatching(/still fails/) })]);
+  });
+});
+
+describe("a failure that names a file by its whole path (run 54, project-skill-untrusted)", () => {
+  // The command fails on a file that is in neither copy, so Node names it by its path inside each copy:
+  // ".../baseline-<run>/index.js" without the drafts and ".../rerun-<run>/index.js" with them.
+  const missing = [{ line: "node index.js", output: "Error: Cannot find module '/somewhere/else/index.js'" }];
+
+  it("is the same failure with and without the drafts, so it was there before and is not the drafts' doing", async () => {
+    const { verifier, root, runId, appended } = await setup("module.exports = { v: 1, w: 2 };\n");
+    const r = await verifier.compareWithProject("c", root, runId, missing, [], new AbortController().signal);
+    expect(r.failedCommands).toEqual([]);
+    expect(r.preexistingFailures?.map((f) => f.line)).toEqual(["node index.js"]);
+    // What is shown and handed on names the file as it is in the project, never a copy's folder.
+    expect(r.preexistingFailures![0]!.output).toMatch(/Error: Cannot find module 'index\.js'/);
+    expect(JSON.stringify([r, appended])).not.toMatch(/baseline-|rerun-|agentic-scratch/);
+    const v = guardVerification({ verdict: "done", verified: "Read the drafts.", missing: [] }, { checks: [], tasks: [], ...r });
+    expect(v.missing).toEqual([]);
+  });
+
+  it("is the same failure for a saved check too", async () => {
+    const { verifier, root, runId, appended } = await setup("module.exports = { v: 1, w: 2 };\n");
+    const [r] = await verifier.runVerifyChecks("c", root, runId, [{ name: "start", command: "node index.js" }], new AbortController().signal);
+    expect(r!.passed).toBe(false);
+    expect(r!.failedBefore).toBe("before");
+    expect(JSON.stringify([r, appended])).not.toMatch(/verify-|agentic-scratch/);
+  });
+});
+
+describe("a saved check that passes with the drafts when fixing a failure is the request (run 66, fix-and-add-test)", () => {
+  // test.js asks a.v to be 1 and a.w to be 2; the project's a.js has v: 1 and w: 3, so the test fails before the drafts.
+  const FIXED_TEST = "const a = require('./a');\nlet failed = 0;\nif (a.v !== 1) { console.log('FAIL a.v is 1'); failed++; }\nif (a.w !== 2) { console.log('FAIL a.w is 2'); failed++; }\nprocess.exit(failed ? 1 : 0);\n";
+  async function project(draft: string) {
+    const made = await setup(draft);
+    await fs.writeFile(path.join(made.root, "test.js"), FIXED_TEST);
+    await fs.writeFile(path.join(made.root, "a.js"), "module.exports = { v: 1, w: 3 };\n");
+    const run = await made.tasks.load(made.runId);
+    run.changes = [{ path: "a.js", taskId: "t1", original: "module.exports = { v: 1, w: 3 };\n", proposed: draft, status: "pending" }];
+    await made.tasks.save(run);
+    return made;
+  }
+  const check = [{ name: "tests", command: "node test.js" }];
+  it("keeps the output the check failed with on the project without the drafts, as the failure the request is about", async () => {
+    const { verifier, root, runId } = await project("module.exports = { v: 1, w: 2 };\n");
+    const [r] = await verifier.runVerifyChecks("c", root, runId, check, new AbortController().signal, "Fix a.w in a.js so the test passes.");
+    expect(r!.passed).toBe(true);
+    expect(r!.fixedBefore).toMatch(/FAIL a\.w is 2/);
+    expect(JSON.stringify(r)).not.toMatch(/verify-|agentic-scratch/);
+  });
+  it("runs nothing more when the request asks for no fix, or when the check failed before the drafts too", async () => {
+    const { verifier, root, runId } = await project("module.exports = { v: 1, w: 2 };\n");
+    const [r] = await verifier.runVerifyChecks("c", root, runId, check, new AbortController().signal, "Set a.w to 2 in a.js.");
+    expect(r!.passed).toBe(true);
+    expect(r!.fixedBefore).toBeUndefined();
+    // A check that passes in both copies fixed nothing.
+    const same = await project("module.exports = { v: 1, w: 3, x: 1 };\n");
+    await fs.writeFile(path.join(same.root, "test.js"), "console.log('ok');\n");
+    const [p] = await same.verifier.runVerifyChecks("c", same.root, same.runId, check, new AbortController().signal, "Fix a.x in a.js so the test passes.");
+    expect(p!.passed).toBe(true);
+    expect(p!.fixedBefore).toBeUndefined();
   });
 });
 

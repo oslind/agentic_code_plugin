@@ -15,6 +15,11 @@ export interface ChatEntry {
   /** What the entry shows besides its text. A plan or outcome entry refers to a run. */
   kind?: "message" | "plan" | "outcome" | "error" | "spawn" | "report" | "research" | "answer" | "checks" | "approval" | "question" | "direct" | "review" | "consult" | "checkin" | "command" | "compact";
   runId?: string;
+  /**
+   * Set on a coordinator entry whose text holds what the coordinator did not write: sub-agent reports, a
+   * diagnosis' quoted lines. The coordinator model gets such an entry fenced, as data (see isRunNote).
+   */
+  quoted?: boolean;
   /** For agent entries: the task the sub-agent works on. */
   taskId?: string;
   agentName?: string;
@@ -28,11 +33,13 @@ export interface ChatEntry {
   /** The model's full thinking for this step, when it produced any. Shown collapsed. */
   thinking?: string;
   /** For a checks card: the proposed or chosen verification commands. */
-  checks?: { name: string; command: string; source?: string }[];
+  checks?: { name: string; command: string; source?: string; fromProject?: boolean }[];
   /** For an approval card: whether a second "allow and remember" button is offered. */
   rememberable?: boolean;
   /** For an approval card: the label of that button. */
   rememberLabel?: string;
+  /** For a command approval: how many drafted files the command can run. Above 0 the row always opens before Allow. */
+  draftCount?: number;
   /** For an approval card: the file change waiting for approval, as removed (-) and added (+) lines. */
   preview?: string;
   /** For a run summary: what can be applied or retried. */

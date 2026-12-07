@@ -49,6 +49,13 @@ export type ReviewOutcome = "accepted" | "sent_back" | "not_accepted" | "off" | 
 /** Outcomes where the final result did not pass a review. Its drafts are never written without the user, whatever the auto-approve switches say. */
 export const UNREVIEWED_OUTCOMES: ReadonlySet<ReviewOutcome> = new Set(["not_accepted", "failed", "unclear", "over_budget"]);
 
+/**
+ * The only outcomes after which an auto-approve switch may write a task's drafts: the review passed them, or the
+ * user turned review off. Third audit of 0.7.0 (Gemini), F-03: no outcome at all (a review that never ran) used to
+ * count as a pass.
+ */
+export const PASSED_OUTCOMES: ReadonlySet<ReviewOutcome> = new Set(["accepted", "off"]);
+
 export function isUnreviewed(outcome: ReviewOutcome | undefined): boolean {
   return outcome !== undefined && UNREVIEWED_OUTCOMES.has(outcome);
 }
@@ -309,6 +316,10 @@ export function nothingToRename(instructions: string, drafts: string, scopeFiles
  * src/convert.js"), a fix-up with nothing left to do followed, and the run hit its time limit. Other files
  * belong to other tasks. `files` maps each of the task's files to its text before and with the drafts
  * (undefined when it could not be read, which never counts as done).
+ * Only when the drafts changed nothing but the name: run 65, rename-with-old-failure, the rename task also rounded
+ * the formula (to pass a check that asked for 21.1), the review said "remove the rounding adjustment", and this rule
+ * accepted the drafts over it because the old name was gone. A file that differs from its original in more than the
+ * name is not a rename done, and the review stands.
  */
 export function renameDoneInScope(instructions: string, feedback: string, files: Map<string, { before: string; after: string } | undefined>, said?: string): boolean {
   // Run 15, rename-then-run-tests: the task said "Rename the toCelsius function in src/convert.js to ...", where
@@ -319,7 +330,10 @@ export function renameDoneInScope(instructions: string, feedback: string, files:
   if (!/\brenam/i.test(feedback) && !feedback.includes(pair.from) && !feedback.includes(pair.to)) return false;
   const texts = [...files.values()];
   if (texts.some((t) => t === undefined)) return false;
-  return texts.some((t) => linesUsing(t!.before, pair.from).length > 0) && texts.every((t) => linesUsing(t!.after, pair.from).length === 0);
+  const tidy = (t: string) => t.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trimEnd()).join("\n").trim();
+  const toWord = new RegExp(`(?<![\\w$])${pair.to.replace(/\$/g, "\\$")}(?![\\w$])`, "g");
+  const onlyRenamed = (t: { before: string; after: string }) => tidy(t.after.replace(toWord, pair.from)) === tidy(t.before);
+  return texts.some((t) => linesUsing(t!.before, pair.from).length > 0) && texts.every((t) => linesUsing(t!.after, pair.from).length === 0 && onlyRenamed(t!));
 }
 
 /**

@@ -10,7 +10,8 @@ import { Worker } from "../worker/worker";
 import { ChatHost } from "./host";
 import { ChatSession } from "./session";
 import { FollowUpState } from "./viewState";
-import { asSentence } from "./helpers";
+import { agentReason } from "./helpers";
+import { safeFileName } from "../context/untrusted";
 import { earlierWork } from "./scope";
 import { Approvals } from "./approvals";
 
@@ -214,9 +215,9 @@ export class FollowUps {
       preview,
       text:
         call.tool === "run_command"
-          ? `I'd like to run \`${call.command}\`.${call.reason ? ` ${asSentence(call.reason)}` : ""} In a reopened conversation every command needs your approval, even with Run commands on. Allowing it covers this one run by me only. It runs in a copy of the project, but like any command it runs as you, so only allow it if you trust it.`
+          ? `I'd like to run \`${call.command}\`.${agentReason(call.reason)}In a reopened conversation every command needs your approval, even with Run commands on. Allowing it covers this one run by me only. It runs in a copy of the project, but like any command it runs as you, so only allow it if you trust it.`
           : call.tool === "request_check"
-          ? `I'd like to run \`${call.command}\` as check "${call.name}". ${call.reason} In a reopened conversation every command needs your approval, even with Run commands on. Allowing it covers this one run by me only. It runs as you, so only allow it if you trust it.`
+          ? `I'd like to run \`${call.command}\` as check "${safeFileName(call.name)}".${agentReason(call.reason)}In a reopened conversation every command needs your approval, even with Run commands on. Allowing it covers this one run by me only. It runs as you, so only allow it if you trust it.`
           : call.tool === "run_check"
             ? `${reason}. In a reopened conversation every command needs your approval, even a saved check with Run commands on. Allowing it covers this one run by me only. It runs as you, so only allow it if you trust it.`
             : `${reason}. In a reopened conversation every change needs your approval, even with Edit files on, and it stays a draft for review afterwards.`,

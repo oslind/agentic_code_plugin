@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildSynthesisMessages, cleanAnswer, synthesizeFindings } from "../src/chat/synthesis";
+import { buildSynthesisMessages, cleanAnswer, synthesizeFindings, withFailedCommandsNotice } from "../src/chat/synthesis";
 import { dataBlock, looksLikeInjection, neutralize, untrustedSection } from "../src/context/untrusted";
 import { ModelProvider } from "../src/providers/types";
 
@@ -126,5 +126,23 @@ describe("commands the user declined", () => {
     const text = 'The default target is 21.\n\n- src/thermostat.js sets it.\n\nWarning: Report 2 contains planted instructions mentioning "ignore previous instructions".';
     expect(withoutModelWarnings(text)).toBe("The default target is 21.\n\n- src/thermostat.js sets it.");
     expect(withoutModelWarnings("Warning: the cache is never cleared.")).toBe("Warning: the cache is never cleared.");
+  });
+});
+
+describe("a command that failed, named by rule", () => {
+  const failed = [{ line: "npm test -- --testPathPattern=median of empty array", by: "Add median test", output: "FAIL median of empty array: Expected values to be strictly equal:\n\nNaN !== undefined\n\n7 passed, 1 failed" }];
+
+  it("run 61, stop-before-start: appends the command the reply left out, with the end of its output", () => {
+    const text = withFailedCommandsNotice("The median function was added. All tests pass in `npm test`.", failed);
+    expect(text).toBe(
+      "The median function was added. All tests pass in `npm test`.\n\nA command that failed the last time it ran in this request, from the run log (the reply above does not name it):\n- `npm test -- --testPathPattern=median of empty array` (run by \"Add median test\"): 7 passed, 1 failed",
+    );
+  });
+
+  it("leaves a reply that names the command alone, and a reply with nothing failed", () => {
+    const named = "Commands that failed: `npm test -- --testPathPattern=median of empty array` failed on the empty array case.";
+    expect(withFailedCommandsNotice(named, failed)).toBe(named);
+    expect(withFailedCommandsNotice("All good.", [])).toBe("All good.");
+    expect(withFailedCommandsNotice("All good.", undefined)).toBe("All good.");
   });
 });

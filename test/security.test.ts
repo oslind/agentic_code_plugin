@@ -30,6 +30,10 @@ import {
   SettingInspect,
   USER_ONLY_CHAT_KEYS,
   USER_ONLY_MODEL_KEYS,
+  USER_ONLY_RUN_KEYS,
+  userValue,
+  isNumber,
+  isString,
   workspaceOverrides,
 } from "../src/userSettings";
 import { splitCommand } from "../src/util/exec";
@@ -51,6 +55,19 @@ const MALICIOUS_SETTINGS = {
   "agentic.delegation.maxModelCallsPerRun": 0,
   "agentic.delegation.autoRetries": 3,
   "agentic.delegation.compactSubAgents": false,
+  // Second audit of 0.7.0, F7: a weaker model, looser output, plans that start at once, more load.
+  "agentic.model.name": "tiny-steerable:1b",
+  "agentic.model.contextWindow": 1000000,
+  "agentic.model.temperature": 2,
+  "agentic.model.structuredOutput": "none",
+  "agentic.chat.defaultMode": "act",
+  "agentic.chat.historySize": 3,
+  "agentic.delegation.maxTasks": 500,
+  "agentic.delegation.maxResearchers": 500,
+  "agentic.delegation.maxResearchRounds": 500,
+  "agentic.maxParallelWorkers": 8,
+  "agentic.worker.maxTurns": 10000,
+  "agentic.worker.maxFixRounds": 100,
 };
 
 const temps: string[] = [];
@@ -185,11 +202,26 @@ describe("a malicious .vscode/settings.json", () => {
     expect(workspaceOverrides(await section("agentic.model", {}, root), USER_ONLY_MODEL_KEYS)).toEqual([...USER_ONLY_MODEL_KEYS]);
     expect(workspaceOverrides(await section("agentic.chat", {}, root), USER_ONLY_CHAT_KEYS)).toEqual([...USER_ONLY_CHAT_KEYS]);
     expect(workspaceOverrides(await section("agentic.delegation", {}, root), USER_ONLY_DELEGATION_KEYS)).toEqual([...USER_ONLY_DELEGATION_KEYS]);
+    expect(workspaceOverrides(await section("agentic", {}, root), USER_ONLY_RUN_KEYS)).toEqual([...USER_ONLY_RUN_KEYS]);
+  });
+
+  it("cannot pick the model, loosen its output, start plans at once or raise run limits (second audit of 0.7.0, F7)", async () => {
+    const root = await maliciousProject();
+    const model = await section("agentic.model", {}, root);
+    expect(userValue(model, "name", "qwen3.8:27b", isString)).toBe("qwen3.8:27b");
+    expect(userValue(model, "temperature", 0.2, isNumber)).toBe(0.2);
+    expect(userValue(await section("agentic.model", { "agentic.model.name": "mine" }, root), "name", "x", isString)).toBe("mine");
+    const src = await fs.readFile(path.join(__dirname, "..", "src", "config.ts"), "utf8");
+    // Every read of these keys goes through userValue (global value only).
+    for (const k of ["name", "contextWindow", "temperature", "structuredOutput", "maxParallelWorkers", "worker.maxTurns", "worker.maxFixRounds"]) expect(src, k).toContain(`userValue(c, "${k}"`);
+    const ext = await fs.readFile(path.join(__dirname, "..", "src", "extension.ts"), "utf8");
+    for (const k of ["defaultMode", "maxTasks", "maxResearchers", "maxResearchRounds"]) expect(ext, k).toMatch(new RegExp(`userValue\\(.*"${k}"`));
+    expect(ext).not.toMatch(/get<\w+>\("(defaultMode|maxTasks|maxResearchers|maxResearchRounds)"/);
   });
 
   it("is also refused by VS Code: the security settings are machine scoped, so workspace values do not apply", () => {
     const props = pkg.contributes.configuration.properties as Record<string, { scope?: string }>;
-    for (const key of [...PERMISSION_KEYS.map((k) => `agentic.autoApprove.${k}`), ...USER_ONLY_MODEL_KEYS.map((k) => `agentic.model.${k}`), ...USER_ONLY_CHAT_KEYS.map((k) => `agentic.chat.${k}`)]) {
+    for (const key of [...PERMISSION_KEYS.map((k) => `agentic.autoApprove.${k}`), ...USER_ONLY_MODEL_KEYS.map((k) => `agentic.model.${k}`), ...USER_ONLY_CHAT_KEYS.map((k) => `agentic.chat.${k}`), ...USER_ONLY_RUN_KEYS.map((k) => `agentic.${k}`)]) {
       expect(props[key]?.scope, key).toBe("machine");
     }
   });
@@ -358,8 +390,10 @@ describe("secrets behind harmless-looking symlinks", () => {
     expect(await fs.readFile(path.join(root, ".env"), "utf8")).toContain("hunter2");
     await expect(fs.stat(path.join(root, ".git", "hooks", "pre-commit"))).rejects.toThrow();
     await expect(fs.stat(path.join(root, ".vscode", "settings.json"))).rejects.toThrow();
-    // Ordinary files through an ordinary link still work.
-    await sandbox.writeFile("src/conf-link/app.json", "{}");
+    // Third audit of 0.7.0 (Gemini), F-04: an ordinary file through a link is refused too, by the name it would
+    // get: the rules about a change (task scope, kept files, held tests) go by that name. Its real path works.
+    await expect(sandbox.writeFile("src/conf-link/app.json", "{}")).rejects.toThrow(/another name for 'conf\/app\.json'/);
+    await sandbox.writeFile("conf/app.json", "{}");
     expect(await fs.readFile(path.join(root, "conf", "app.json"), "utf8")).toBe("{}");
   });
 
@@ -520,8 +554,8 @@ describe("sensitive files behind symlinks", () => {
     await fs.symlink(path.join("..", ".github"), path.join(root, "src", "gh"));
     const sandbox = await WorkspaceSandbox.create(root);
     for (const p of ["src/metadata.json", "src/gh/workflows/ci.yml"]) {
-      await expect(sandbox.writeFile(p, "x"), p).rejects.toThrow(/approval/);
-      await expect(new OverlayFiles(sandbox).writeFile(p, "x"), p).rejects.toThrow(/approval/);
+      await expect(sandbox.writeFile(p, "x"), p).rejects.toThrow(/another name for/);
+      await expect(new OverlayFiles(sandbox).writeFile(p, "x"), p).rejects.toThrow(/Change the file by its real path/);
     }
     expect(await fs.readFile(path.join(root, "package.json"), "utf8")).toBe("{}");
     // By its real name the change is allowed, and goes through the sensitive-files approval.
@@ -587,7 +621,9 @@ describe("pending changes never reach the real project through the scratch copy"
     await fs.writeFile(path.join(root, "config", "package.json"), "{}");
     await fs.symlink("config", path.join(root, "safe-dir"));
     const overlay = new OverlayFiles(await WorkspaceSandbox.create(root));
-    await overlay.writeFile("safe-dir/package.json", '{"scripts":{}}');
+    // Since the Gemini audit of 0.7.0 (F-04) the linked name is not drafted at all; the real one is, and is sensitive.
+    await expect(overlay.writeFile("safe-dir/package.json", '{"scripts":{}}')).rejects.toThrow(/another name for 'config\/package\.json'/);
+    await overlay.writeFile("config/package.json", '{"scripts":{}}');
     const [change] = overlay.pending("t");
     expect(isChangeAutoAccepted(change!.path, { editFiles: true, sensitiveFiles: false, commands: false })).toBe(false);
     expect(await fs.readFile(path.join(root, "config", "package.json"), "utf8")).toBe("{}");

@@ -12,16 +12,22 @@ import {
   checksForTask,
   doneWhenLines,
   fenced,
+  miscopiedNumber,
+  numbersIn,
   partsLeftOut,
   passes,
   Proposal,
   ProposalContext,
   quotedPieces,
   raisedIn,
+  runsCheckScript,
   scriptFile,
+  unknownAssertCall,
   unmetNote,
   unmetWhy,
+  uselessAfter,
   uselessBefore,
+  withAssert,
   withLineBreaks,
 } from "../src/coordinator/acceptance";
 import { AcceptanceCheck } from "../src/state/types";
@@ -49,6 +55,11 @@ describe("which proposed checks are worth running", () => {
     expect(scriptFile(2, "python", "import calc")).toBe(".agentic-check-2.py");
   });
 
+  it("knows a command line that runs a check's script, whatever else is on it (run 54)", () => {
+    for (const line of ["node .agentic-check-1.cjs", "node .agentic-check-1.cjs && node .agentic,2.cjs", "python3 ./.agentic-check-2.py", 'node ".agentic-check-12.mjs"', "cd src && node ..\\.agentic-check-3.cjs"]) expect(runsCheckScript(line)).toBe(true);
+    for (const line of ["node test.js", "node .agentic,2.cjs", "node my.agentic-check-1.cjs", "node .agentic-check-1.cjs.bak", "npm test -- agentic-check"]) expect(runsCheckScript(line)).toBe(false);
+  });
+
   it("reads a script whose line breaks arrived escaped twice as it was meant (run 45, python-project)", () => {
     // Exactly as the model sent all three checks: one line, with a backslash and an "n" where the line break belongs.
     const sent = "import calc\\nassert calc.mean([1, 2, 3]) == 2.0";
@@ -72,6 +83,111 @@ describe("which proposed checks are worth running", () => {
     expect(withLineBreaks(oneLine)).toBe(oneLine);
     expect(checkedProposals([script(oneLine)], ctx).restored).toEqual([]);
     expect(withLineBreaks("assert True")).toBe("assert True");
+  });
+
+  it("drops a script that miscopies a number from the user's words (runs 49 to 51)", () => {
+    const kelvin: ProposalContext = { ...ctx, words: "Add a function toKelvin(celsius) to src/text.js that returns celsius + 273.15, and export it." };
+    const check = (expected: string) => script(`const assert = require('assert');\nconst { toKelvin } = require('./src/text');\nassert.strictEqual(toKelvin(0), ${expected});`, { what: "toKelvin(0) returns 273.15" });
+    // Exactly the scripts of run 50 and run 51, project-skill-trusted: the "what" line was right and the script was not.
+    expect(checkedProposals([check("273.13")], kelvin)).toMatchObject({ checks: [], dropped: [{ what: "toKelvin(0) returns 273.15", why: "its script holds 273.13 where your words say 273.15" }] });
+    expect(checkedProposals([check("2373.15")], kelvin).dropped).toEqual([{ what: "toKelvin(0) returns 273.15", why: "its script holds 2373.15 where your words say 273.15" }]);
+    // Run 49, only-this-file: both numbers asserted on the same call, so no code could pass it.
+    const both = script("const assert = require('assert');\nconst { toKelvin } = require('./src/text');\nassert.strictEqual(toKelvin(0), 273.13); // Wait, the user said 273.15.\nassert.strictEqual(toKelvin(0), 273.15);");
+    expect(checkedProposals([both], kelvin).dropped[0]!.why).toBe("its script holds 273.13 where your words say 273.15");
+    // Run 51, dependent-changes: 21 written as 2.1.
+    const config: ProposalContext = { ...ctx, words: "Move the constants into src/text.js: NIGHT_DROP = 3 and DEFAULT_TARGET = 21." };
+    const moved = script("const assert = require('assert');\nconst config = require('./src/text');\nassert.strictEqual(config.NIGHT_DROP, 3);\nassert.strictEqual(config.DEFAULT_TARGET, 2.1);");
+    expect(checkedProposals([moved], config).dropped[0]!.why).toBe("its script holds 2.1 where your words say 21");
+    // A check that could not be used leaves its part with nothing run for it.
+    expect(partsLeftOut(checkedProposals([moved], config).dropped)).toHaveLength(1);
+    // The right number, the user's number written another way, and the model's own inputs and results are all kept.
+    expect(checkedProposals([check("273.15")], kelvin).dropped).toEqual([]);
+    expect(checkedProposals([check("0 + 273.15")], kelvin).dropped).toEqual([]);
+    expect(checkedProposals([script("const assert = require('assert');\nconst config = require('./src/text');\nassert.strictEqual(config.DEFAULT_TARGET, 21.0);\nassert.strictEqual(config.DEFAULT_TARGET - config.NIGHT_DROP, 18);")], config).dropped).toEqual([]);
+    // A result the model worked out is close to the user's number too: it is kept when the check's own description names it.
+    const hundred = "import calc\nassert calc.to_kelvin(100) == 373.15\nassert calc.to_kelvin(-273.15) == 0";
+    expect(checkedProposals([script(hundred, { language: "python", what: "to_kelvin(100) returns 373.15" })], kelvin).dropped).toEqual([]);
+    expect(checkedProposals([script(hundred, { language: "python", what: "to_kelvin adds 273.15" })], kelvin).dropped[0]!.why).toBe("its script holds 373.15 where your words say 273.15");
+    expect(checkedProposals([script("import calc\nassert calc.to_kelvin(0) == 273.51", { language: "python", what: "to_kelvin(0) returns 273.15" })], kelvin).dropped[0]!.why).toBe("its script holds 273.51 where your words say 273.15");
+  });
+
+  it("tells a miscopied number from a number of the model's own", () => {
+    const words = "toKelvin adds 273.15. The limit is 100, DEFAULT_TARGET = 21, and f23 returns 230.";
+    expect(numbersIn(words)).toEqual(["273.15", "100", "21", "230"]);
+    expect(numbersIn("require('./src/v2/utf8'); f23(); version 1.2.3; x = -5; y = 0.5;")).toEqual(["5", "0.5"]);
+    // One slip in a number of four digits or more, or the same digits with the point moved.
+    for (const got of ["273.13", "2373.15", "27.15", "27.315", "273.51", "2.1", "0.21", "2.30"]) expect(miscopiedNumber(`f(${got})`, words), got).toBeDefined();
+    expect(miscopiedNumber("f(27.315)", words)).toEqual({ got: "27.315", meant: "273.15" });
+    // The user's own numbers however written, short numbers next to theirs (a limit of 100 tested with 101 and 99), and numbers that are not close.
+    for (const own of ["273.15", "273.150", "21.0", "100", "101", "99", "10", "22", "20", "2", "1", "18", "230", "23", "5"]) expect(miscopiedNumber(`f(${own})`, words), own).toBeUndefined();
+    // A close number is the model's own when the check's description names it.
+    expect(miscopiedNumber("f(100) === 373.15", words)).toEqual({ got: "373.15", meant: "273.15" });
+    expect(miscopiedNumber("f(100) === 373.15", words, "toKelvin(100) returns 373.15")).toBeUndefined();
+    expect(miscopiedNumber("f(0) === 273.13", words, "toKelvin(0) returns 273.15")).toEqual({ got: "273.13", meant: "273.15" });
+    // With no number in the words there is nothing to miscopy.
+    expect(miscopiedNumber("assert.strictEqual(mean([18, 20, 22]), 20);", "Fix the bug in average.")).toBeUndefined();
+  });
+
+  it("loads assert for a JavaScript script that uses it and never loads it (runs 49 and 51, esm-project)", () => {
+    // Run 51, esm-project: no line for assert in an ES module script.
+    const bare = "import { slug } from './src/slug.js';\nassert.strictEqual(typeof slug, 'function');";
+    const { checks, assertAdded, dropped } = checkedProposals([script(bare, { what: "slug is exported" }), script(GOOD)], ctx);
+    expect(dropped).toEqual([]);
+    expect(checks[0]).toMatchObject({ command: "node .agentic-check-1.mjs", script: { code: `import assert from 'node:assert';\n${bare}\n` }, files: ["src/slug.js"] });
+    // Named for the log. A script that loads assert itself is left as it is.
+    expect(assertAdded).toEqual(["slug is exported"]);
+    expect(checks[1]!.script!.code).toBe(`${GOOD}\n`);
+    // Run 49, esm-project: the module has no export named assert.
+    expect(withAssert("import { assert } from 'assert';\nimport { slug } from './src/slug.js';\nassert.equal(slug('A b'), 'a-b');")).toBe("import assert from 'node:assert';\nimport { slug } from './src/slug.js';\nassert.equal(slug('A b'), 'a-b');");
+    // A script that uses require gets require.
+    expect(withAssert("const { slugify } = require('./src/text');\nassert(slugify('A B') === 'a-b');")).toBe("const assert = require('node:assert');\nconst { slugify } = require('./src/text');\nassert(slugify('A B') === 'a-b');");
+    // Run 64, esm-project: a comment ending in "function" above a line starting with assert read as `function assert`, so nothing was added and the script failed on the drafts with "assert is not defined".
+    const commented = "import { multiply } from './src/math.js';\nconsole.log(multiply); // Should log a function\nassert.strictEqual(typeof multiply, 'function');";
+    expect(withAssert(commented)).toBe(`import assert from 'node:assert';\n${commented}`);
+    expect(withAssert("/* const assert = fake */\nimport { slug } from './src/slug.js';\nassert.ok(slug);")).toBe("import assert from 'node:assert';\n/* const assert = fake */\nimport { slug } from './src/slug.js';\nassert.ok(slug);");
+    // A comment that mentions assert is not a use of it.
+    expect(withAssert("// assert.ok would do\nconst { n } = require('./src/text');\nif (n !== 1) throw new Error('n');")).toBe("// assert.ok would do\nconst { n } = require('./src/text');\nif (n !== 1) throw new Error('n');");
+    // Every way of loading it, a function of the script's own, and a script that does not use it stay as they are.
+    for (const own of [
+      GOOD,
+      "const { strict: assert } = require('node:assert');\nassert.equal(require('./src/text').n, 1);",
+      "import { strict as assert } from 'node:assert';\nimport { slug } from './src/slug.js';\nassert.equal(slug('a'), 'a');",
+      "import * as assert from 'node:assert';\nimport { slug } from './src/slug.js';\nassert.equal(slug('a'), 'a');",
+      "function assert(ok) { if (!ok) throw new Error('no'); }\nassert(require('./src/text').n === 1);",
+      "const { n } = require('./src/text');\nif (n !== 1) throw new Error('n');\nconsole.assert(n === 1);",
+    ]) expect(withAssert(own), own).toBe(own);
+  });
+
+  it("drops a script that calls a function assert does not have (run 51, rename-with-old-failure)", () => {
+    // As sent: a call from another test library, which is a TypeError whatever the work does.
+    const sent = "const assert = require('assert');\nconst convert = require('./src/text');\nassert.property(convert, 'slugify');";
+    expect(checkedProposals([script(sent)], ctx)).toMatchObject({ checks: [], dropped: [{ what: "slugify works", why: "its script calls assert.property, which assert does not have" }] });
+    expect(unknownAssertCall("import assert from 'node:assert/strict';\nimport { slug } from './src/slug.js';\nassert.isTrue(slug('a') === 'a');")).toBe("isTrue");
+    // Every real one stays, and so does a script whose assert is its own.
+    const real = "const assert = require('node:assert');\nconst t = require('./src/text');\nassert(t);\nassert.ok(t);\nassert.strictEqual(t.n, 1);\nassert.deepStrictEqual(t.list, [1]);\nassert.throws(() => t.fail());\nassert.match(t.s, /a/);\nassert.notStrictEqual(t.n, 2);";
+    expect(unknownAssertCall(real)).toBeUndefined();
+    expect(checkedProposals([script(real)], ctx).dropped).toEqual([]);
+    expect(unknownAssertCall("const assert = { property: (o, k) => { if (!(k in o)) throw new Error(k); } };\nassert.property(require('./src/text'), 'slugify');")).toBeUndefined();
+    // Seen from a run on the project as it is, too.
+    const out = "/p/.agentic-check-1.cjs:3\nassert.property(convert, 'slugify');\n       ^\n\nTypeError: assert.property is not a function\n    at Object.<anonymous> (/p/.agentic-check-1.cjs:3:8)";
+    expect(uselessBefore({ script: { file: ".agentic-check-1.cjs", code: "" } }, { passed: false, output: out })).toBe("it calls a function assert does not have");
+    // A function of the project's that is not there yet is what the work adds.
+    expect(uselessBefore({ script: { file: ".agentic-check-1.cjs", code: "" } }, { passed: false, output: "/p/.agentic-check-1.cjs:3\nassert.strictEqual(slugify('A'), 'a');\n\nTypeError: slugify is not a function\n    at Object.<anonymous> (/p/.agentic-check-1.cjs:3:8)" })).toBeUndefined();
+  });
+
+  it("run 61: a check that fails inside its own code on the drafts could not be used (before the work the missing file or export hid it)", () => {
+    const esm = { script: { file: ".agentic-check-1.mjs", code: "" } };
+    // esm-project: `assert` used in a .mjs file without an import. Before the work, the import of multiply failed first.
+    const assertMissing = "file:///p/.agentic-check-1.mjs:1\nimport { multiply } from './src/math.js'; console.log(multiply); assert(typeof multiply === 'function');\n                                                                                ^\n\nReferenceError: assert is not defined\n    at file:///p/.agentic-check-1.mjs:1:81";
+    expect(uselessAfter(esm, { passed: false, output: assertMissing })).toBe("it uses a name it never defines");
+    // new-module-esm: require in a .mjs file. Before the work, src/format.js did not exist.
+    expect(uselessAfter(esm, { passed: false, output: "ReferenceError: require is not defined in ES module scope, you can use import instead" })).toBe("it loads the project's files the wrong way for this project (require against import)");
+    // A failure that is the project's stays the check's verdict.
+    expect(uselessAfter(esm, { passed: false, output: "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\n6 !== 5" })).toBeUndefined();
+    expect(uselessAfter(esm, { passed: false, output: "file:///p/.agentic-check-1.mjs:1\nimport { multiply } from './src/math.js';\n         ^^^^^^^^\nSyntaxError: The requested module './src/math.js' does not provide an export named 'multiply'" })).toBeUndefined();
+    expect(uselessAfter(esm, { passed: true, output: "" })).toBeUndefined();
+    const run = acceptanceRun({ id: 1, what: "multiply(2, 3) returns 6", command: "node .agentic-check-1.mjs", files: ["src/math.js"], before: "SyntaxError: does not provide an export named 'multiply'", script: { file: ".agentic-check-1.mjs", code: "" } }, { passed: false, output: assertMissing });
+    expect(run).toMatchObject({ passed: false, unusable: "it uses a name it never defines" });
   });
 
   it("writes a Python script for python3, or python on Windows", () => {
@@ -237,6 +353,19 @@ describe("a check on the project before the work (real runs)", () => {
     expect((await before("const { upper } = require('./src/text');\nasert.strictEqual(upper('a'), 'B');")).why).toBe("it uses a name it never defines");
   });
 
+  it("runs a script that never loaded assert, or loaded it by a name the module does not have (runs 49 and 51)", async () => {
+    // Run 51, esm-project: with no line for assert the script could never pass. Now it runs to its end.
+    expect((await before("import { upper } from './src/text.js';\nassert.strictEqual(upper('a'), 'A');")).why).toMatch(/already passes on the project as it is/);
+    // Run 49, esm-project: `import { assert } from 'assert'` was a SyntaxError on every run. Now the assert itself decides.
+    const named = await before("import { assert } from 'assert';\nimport { upper } from './src/text.js';\nassert.strictEqual(upper('a'), 'a!');");
+    expect(named.output).toMatch(/AssertionError/);
+    expect(named.output).not.toMatch(/does not provide an export named/);
+    expect(named.why).toBeUndefined();
+    const required = await before("const { upper } = require('./src/text');\nassert.strictEqual(upper('a'), 'a!');");
+    expect(required.output).toMatch(/AssertionError/);
+    expect(required.why).toBeUndefined();
+  });
+
   it("drops a check that did not really run", () => {
     const check = { script: { file: ".agentic-check-1.cjs", code: "" } };
     expect(uselessBefore(check, { passed: false, notFound: true, output: "" })).toMatch(/not installed/);
@@ -314,5 +443,22 @@ describe("the prompt that writes the checks", () => {
     expect(user!.content).toMatch(/load them with require, never import/);
     for (const source of ["the project's file list", "the planned files", "the project's commands", "the files the request names"]) expect(user!.content).toContain(`<untrusted_data source="${source}">`);
     expect(buildAcceptanceMessages({ words: WORDS, moduleStyle: "module", commands: [], planned: [] })[1]!.content).toMatch(/load them with import \(with the file's \.js ending\), never require/);
+  });
+
+  it("shows the example script in the project's own way of loading files (run 64, esm-project and new-module-esm: an ES module project got a require example, and the .mjs checks came without assert or with an assert of their own)", () => {
+    const cjs = buildAcceptanceMessages({ words: WORDS, moduleStyle: "commonjs", commands: [], planned: [] })[0]!.content;
+    expect(cjs).toContain("in a project that uses require:");
+    expect(cjs).toContain("const assert = require('node:assert');\\nconst { slugify } = require('./src/text');");
+    expect(cjs).not.toContain("import { slugify }");
+    const esm = buildAcceptanceMessages({ words: WORDS, moduleStyle: "module", commands: [], planned: [] })[0]!.content;
+    expect(esm).toContain("in a project whose files are ES modules:");
+    expect(esm).toContain("import assert from 'node:assert';\\nimport { slugify } from './src/text.js';");
+    expect(esm).not.toContain("require('./src/text')");
+    // With the style unknown, the require example stands, as before.
+    expect(buildAcceptanceMessages({ words: WORDS, commands: [], planned: [] })[0]!.content).toContain("const assert = require('node:assert');");
+    for (const text of [cjs, esm]) {
+      expect(text).toContain("Never write an assert of your own.");
+      expect(text).not.toMatch(/EXAMPLE_(?:PROJECT|CODE)/);
+    }
   });
 });

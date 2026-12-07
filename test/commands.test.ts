@@ -94,7 +94,7 @@ describe("run_command", () => {
     // The prompt tells the model about the tool and when to use it.
     expect(seen[0]!.messages[0]!.content).toMatch(/"tool":"run_command"/);
     expect(seen[0]!.messages[0]!.content).toMatch(/Use run_command like a developer at a terminal/);
-    expect(asked).toEqual([`Run \`${print}\`: check my draft`]);
+    expect(asked).toEqual([`Run \`${print}\`. The sub-agent's own reason: check my draft`]);
     // Shown in the terminal, run inside the scratch copy, never in the project itself.
     expect(terminal.shown[0]).toMatchObject({ command: print, end: { code: 0 } });
     expect(terminal.shown[0]!.cwd.startsWith(await scratchBase())).toBe(true);

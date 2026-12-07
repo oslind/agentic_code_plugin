@@ -28,6 +28,10 @@ import {
   USER_ONLY_CHAT_KEYS,
   USER_ONLY_DELEGATION_KEYS,
   USER_ONLY_MODEL_KEYS,
+  USER_ONLY_RUN_KEYS,
+  userValue,
+  isNumber,
+  isString,
   workspaceOverrides,
   verificationModelFrom,
 } from "./userSettings";
@@ -56,13 +60,13 @@ export function readModelConfig(scope?: vscode.Uri): OpenAICompatibleConfig {
   return {
     source: modelNameSource(scope),
     baseUrl: baseUrlFrom(c),
-    model: c.get<string>("name", "qwen3.8:27b"),
+    model: userValue(c, "name", "qwen3.8:27b", isString),
     apiKey: secretApiKey ?? legacyApiKeyFrom(c),
-    contextWindow: c.get<number>("contextWindow", 32768),
-    temperature: c.get<number>("temperature", 0.2),
+    contextWindow: userValue(c, "contextWindow", 32768, isNumber),
+    temperature: userValue(c, "temperature", 0.2, isNumber),
     requestTimeoutMs: Math.max(0, c.get<number>("requestTimeoutMs", 0)),
     silenceWarningMs: Math.max(0, c.get<number>("silenceWarningMs", 300000)),
-    structuredOutput: c.get<StructuredOutputMode>("structuredOutput", "json_schema"),
+    structuredOutput: userValue(c, "structuredOutput", "json_schema" as StructuredOutputMode, (v): v is StructuredOutputMode => v === "json_schema" || v === "json_object" || v === "none"),
     stream: c.get<boolean>("stream", true),
     maxConcurrentRequests: maxConcurrentRequestsFrom(c),
     maxOutputTokens: maxOutputTokensFrom(c),
@@ -137,9 +141,9 @@ export function readRunConfig(scope?: vscode.Uri): RunConfig {
   return {
     checks,
     trustedCommands: new Set(valid(c.inspect<unknown>("checks")?.globalValue).map((x) => x.command)),
-    maxParallel: Math.max(1, Math.min(8, c.get<number>("maxParallelWorkers", 2))),
-    maxTurns: c.get<number>("worker.maxTurns", 40),
-    maxFixRounds: c.get<number>("worker.maxFixRounds", 2),
+    maxParallel: Math.max(1, Math.min(8, userValue(c, "maxParallelWorkers", 2, isNumber))),
+    maxTurns: userValue(c, "worker.maxTurns", 40, isNumber),
+    maxFixRounds: userValue(c, "worker.maxFixRounds", 2, isNumber),
     // User settings only: a project must not choose what gets linked into the scratch copy.
     linkDirs: safeLinkDirs(c.inspect<unknown>("scratch.linkDirs")?.globalValue ?? []),
   };
@@ -164,8 +168,12 @@ export interface Permissions extends AutoApprove {
  * project can add patterns but never remove the user's.
  */
 export function readProtectedFiles(): string[] {
-  const i = vscode.workspace.getConfiguration("agentic").inspect<unknown>("protectedFiles");
-  const all = [i?.globalValue, i?.workspaceValue, i?.workspaceFolderValue].flatMap((v) => (Array.isArray(v) ? v : []));
+  // Second audit of 0.7.0, F11: read for every folder of a multi-root workspace, so a folder's own patterns count.
+  const scopes: (vscode.Uri | undefined)[] = [undefined, ...(vscode.workspace.workspaceFolders ?? []).map((f) => f.uri)];
+  const all = scopes.flatMap((scope) => {
+    const i = vscode.workspace.getConfiguration("agentic", scope).inspect<unknown>("protectedFiles");
+    return [i?.globalValue, i?.workspaceValue, i?.workspaceFolderValue].flatMap((v) => (Array.isArray(v) ? v : []));
+  });
   return [...new Set(all.filter((g): g is string => typeof g === "string"))];
 }
 
@@ -193,6 +201,7 @@ export function ignoredProjectSettings(scope?: vscode.Uri): string[] {
     ...workspaceOverrides(vscode.workspace.getConfiguration("agentic.autoApprove", scope), PERMISSION_KEYS).map((k) => `agentic.autoApprove.${k}`),
     ...workspaceOverrides(vscode.workspace.getConfiguration("agentic.model", scope), USER_ONLY_MODEL_KEYS).map((k) => `agentic.model.${k}`),
     ...workspaceOverrides(vscode.workspace.getConfiguration("agentic.chat", scope), USER_ONLY_CHAT_KEYS).map((k) => `agentic.chat.${k}`),
+    ...workspaceOverrides(vscode.workspace.getConfiguration("agentic", scope), USER_ONLY_RUN_KEYS).map((k) => `agentic.${k}`),
     ...workspaceOverrides(vscode.workspace.getConfiguration("agentic.delegation", scope), USER_ONLY_DELEGATION_KEYS).map((k) => `agentic.delegation.${k}`),
     ...workspaceOverrides(vscode.workspace.getConfiguration("agentic.scratch", scope), USER_ONLY_SCRATCH_KEYS).map((k) => `agentic.scratch.${k}`),
     ...workspaceOverrides(vscode.workspace.getConfiguration("agentic.commands", scope), USER_ONLY_COMMAND_KEYS).map((k) => `agentic.commands.${k}`),

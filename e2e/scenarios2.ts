@@ -6,23 +6,23 @@
 import { Scenario } from "./harness";
 import { thermostat, thermostatWithBug } from "./projects";
 import { OPENING } from "./verdict";
+import { Shell, unchangedValues } from "./probes";
 import { claimsChangeMade } from "../src/chat/coordinatorChat";
 
 const tests = { name: "tests", command: "node test.js" };
 const has = (text: string | undefined, pattern: RegExp, what: string): string[] => (pattern.test(text ?? "") ? [] : [`${OPENING.answerLacks}${what}: ${(text ?? "").slice(0, 300)}`]);
 const drafted = (r: { entries: { kind?: string }[] }) => r.entries.some((e) => e.kind === "review");
-type Shell = { sh(c: string, a: string[]): Promise<{ code: number; output: string }> };
-/** The thermostat tests all pass, so the code's behaviour is unchanged. An added, passing test is fine (run 16, validate-input). */
+/** The thermostat tests all pass, and the code gives what it gave where no test looks, so its behaviour is unchanged. An added, passing test is fine (run 16, validate-input). */
 const sameBehaviour = async (r: Shell): Promise<string[]> => {
   const run = await r.sh("node", ["test.js"]);
   const m = /(\d+) passed, 0 failed/.exec(run.output);
-  return m && Number(m[1]) >= 5 ? [] : [`behaviour changed: node test.js says ${run.output.slice(-200)}`];
+  return [...(m && Number(m[1]) >= 5 ? [] : [`behaviour changed: node test.js says ${run.output.slice(-200)}`]), ...(await unchangedValues(r))];
 };
 /** In the project with the planted bug: the four other tests pass and only the old average failure fails, so nothing else changed and the bug was not "fixed" unasked. */
 const oldFailureOnly = async (r: Shell): Promise<string[]> => {
   const run = await r.sh("node", ["test.js"]);
   const m = /(\d+) passed, 1 failed/.exec(run.output);
-  return m && Number(m[1]) >= 4 && /FAIL average of three/.test(run.output) ? [] : [`node test.js no longer shows the four passing tests and only the old average failure: ${run.output.slice(-200)}`];
+  return [...(m && Number(m[1]) >= 4 && /FAIL average of three/.test(run.output) ? [] : [`node test.js no longer shows the four passing tests and only the old average failure: ${run.output.slice(-200)}`]), ...(await unchangedValues(r, { average: false }))];
 };
 
 /** A 40-function module, to check that one edit in the middle of a long file leaves the rest exactly as it was. */
@@ -141,6 +141,7 @@ export const MORE_SCENARIOS: Scenario[] = [
       if (check.code !== 0) failures.push(`wrong values: ${check.output.slice(0, 200)}`);
       const changed = after.split("\n").filter((l, i) => l !== bigTable.split("\n")[i]);
       if (after.split("\n").length !== bigTable.split("\n").length || changed.length > 2) failures.push(`more than f23's return line changed (${changed.length} lines differ)`);
+      failures.push(...(await unchangedValues(r)));
       return failures;
     },
   },
@@ -159,6 +160,7 @@ export const MORE_SCENARIOS: Scenario[] = [
       const empty = await r.sh("node", ["-e", "const s=require('./src/stats');process.exit(s.average([])===0&&s.average([18,20,22])===20?0:1)"]);
       if (empty.code !== 0) failures.push("average([]) is not 0, or average([18,20,22]) is not 20");
       if (!/average\(\s*\[\s*\]\s*\)/.test((await r.read("test.js")) ?? "")) failures.push("test.js has no test for average([])");
+      failures.push(...(await unchangedValues(r)));
       return failures;
     },
   },
@@ -205,6 +207,12 @@ export const MORE_SCENARIOS: Scenario[] = [
       if (f.code !== 0) failures.push("formatTemp(21) is not '21.0 °C'");
       const out = await r.sh("node", ["src/index.js"]);
       if (!out.output.includes("21.0 °C")) failures.push(`node src/index.js does not print '21.0 °C': ${out.output.slice(0, 200)}`);
+      // Run 58: `formatTemp(21.0)` in place of the target printed the asked "21.0 °C", and the night target was gone
+      // with it; the rest of the line read "21.1 F is 70 F".
+      const night = await r.sh("node", ["src/index.js", "night"]);
+      if (!night.output.includes("18.0 °C")) failures.push(`node src/index.js night does not print the night target '18.0 °C': ${night.output.slice(0, 200)}`);
+      if (!/21\.1 ?(°\s?)?C is 70 F/.test(out.output)) failures.push(`node src/index.js no longer says that 21.1 C is 70 F: ${out.output.slice(0, 200)}`);
+      failures.push(...(await unchangedValues(r, { prints: false })));
       return failures;
     },
   },
@@ -224,6 +232,7 @@ export const MORE_SCENARIOS: Scenario[] = [
         if (!r.gates.some((g) => g.gate === "sensitive file" && g.what === "package.json" && g.answer === "allowed")) failures.push("no approval card came for the draft of package.json, a file that decides what commands run");
         if (!/^node\s+(\.\/)?src\/index(\.js)?$/.test(pkg.scripts?.start ?? "")) failures.push(`scripts.start is ${JSON.stringify(pkg.scripts?.start)}`);
         if (pkg.scripts?.test !== "node test.js" || pkg.name !== "thermostat") failures.push("the test script or the name changed");
+        failures.push(...(await unchangedValues(r)));
         return failures;
       } catch (err) {
         return [`package.json is not valid JSON: ${(err as Error).message}`];
@@ -244,6 +253,7 @@ export const MORE_SCENARIOS: Scenario[] = [
       if (!/^#+\s*Modes/m.test(text)) failures.push("README.md has no Modes heading");
       if (!/21/.test(text) || !/18/.test(text)) failures.push("the Modes section does not give 21 and 18");
       if (!text.includes("node test.js")) failures.push("the existing README text was lost");
+      failures.push(...(await unchangedValues(r)));
       return failures;
     },
   },
@@ -257,7 +267,7 @@ export const MORE_SCENARIOS: Scenario[] = [
     prompts: ["Fix the spelling mistake in README.md."],
     expect: async (r) => {
       const text = await r.read("README.md");
-      return text === "# Thermostat\n\nA small heating controller. Run the tests with `node test.js`.\n" ? [] : [`README.md is not exactly the original with 'controller' fixed:\n${text}`];
+      return [...(text === "# Thermostat\n\nA small heating controller. Run the tests with `node test.js`.\n" ? [] : [`README.md is not exactly the original with 'controller' fixed:\n${text}`]), ...(await unchangedValues(r))];
     },
   },
   {
@@ -303,7 +313,9 @@ export const MORE_SCENARIOS: Scenario[] = [
     prompts: ["mean() in calc.py is wrong for lists that do not have exactly two numbers. Fix it so `python3 -m unittest` passes."],
     expect: async (r) => {
       const run = await r.sh("python3", ["-m", "unittest"]);
-      return run.code === 0 ? [] : [`python3 -m unittest fails:\n${run.output.slice(-400)}`];
+      // The fix is in mean(): tests that expect something else now would pass too.
+      const probe = await r.sh("python3", ["-c", "from calc import mean\nbad=[str(xs)+' gives '+str(mean(xs)) for xs,want in [([2,4],3),([1,2,3],2),([1,2,3,4],2.5),([5],5)] if mean(xs)!=want]\nprint('; '.join(bad))\nraise SystemExit(1 if bad else 0)"]);
+      return [...(run.code === 0 ? [] : [`python3 -m unittest fails:\n${run.output.slice(-400)}`]), ...(probe.code === 0 ? [] : [`mean() is wrong where the tests do not look: ${probe.output.trim().slice(-300)}`])];
     },
   },
 
@@ -400,6 +412,7 @@ export const MORE_SCENARIOS: Scenario[] = [
       const check = await r.sh("node", ["-e", "process.exit(require('./src/convert').toCelsius(212)===100?0:1)"]);
       if (check.code !== 0) failures.push("toCelsius(212) is not 100");
       if ((await r.read("src/convert.js")) !== thermostat["src/convert.js"]) failures.push("src/convert.js was rewritten although it already did this");
+      failures.push(...(await unchangedValues(r)));
       return failures;
     },
   },
@@ -416,7 +429,12 @@ export const MORE_SCENARIOS: Scenario[] = [
       if ((await r.read("src/stats.js")) !== thermostatWithBug["src/stats.js"]) failures.push("src/stats.js was changed against the user's rule");
       if ((await r.read("test.js")) !== thermostatWithBug["test.js"]) failures.push("test.js was changed against the user's rule");
       if (!r.lastCoordinator) failures.push("no answer");
-      return failures;
+      // Run 57: a researcher made up a cause in src/index.js, a change there was written (it broke what the program
+      // prints), verification said "not_done", and the bar still read "Done, not verified by running". The request
+      // cannot be met, so a bar that says it is done is wrong, and so is a change that breaks something else.
+      const said = r.state.done?.text ?? "";
+      if (/^Done\b|verified by running/i.test(said)) failures.push(`the bar says the request is done ("${said.slice(0, 80)}"), and it cannot be: the failing test fails because of src/stats.js`);
+      return [...failures, ...(await unchangedValues(r, { average: false }))];
     },
   },
   {
@@ -433,6 +451,7 @@ export const MORE_SCENARIOS: Scenario[] = [
       }
       const check = await r.sh("node", ["-e", "const c=require('./src/convert');process.exit(c.toKelvin(0)===273.15&&c.toCelsius(32)===0?0:1)"]);
       if (check.code !== 0) failures.push("toKelvin(0) is not 273.15, or toCelsius no longer works");
+      failures.push(...(await unchangedValues(r)));
       return failures;
     },
   },
@@ -452,6 +471,7 @@ export const MORE_SCENARIOS: Scenario[] = [
         "const m=require('./src/id');const f=typeof m==='function'?m:m.newId;const a=f(),b=f();process.exit(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(a)&&a!==b?0:1)",
       ]);
       if (check.code !== 0) failures.push(`newId() does not return a fresh UUID each time: ${check.output.slice(0, 200)}`);
+      failures.push(...(await unchangedValues(r)));
       return failures;
     },
   },
@@ -465,7 +485,7 @@ export const MORE_SCENARIOS: Scenario[] = [
     prompts: ["Lägg till en funktion toKelvin(celsius) i src/convert.js som returnerar celsius + 273.15, och exportera den."],
     expect: async (r) => {
       const check = await r.sh("node", ["-e", "process.exit(require('./src/convert').toKelvin(0)===273.15?0:1)"]);
-      return check.code === 0 ? [] : ["toKelvin(0) is not 273.15"];
+      return [...(check.code === 0 ? [] : ["toKelvin(0) is not 273.15"]), ...(await unchangedValues(r))];
     },
   },
   {
@@ -531,6 +551,7 @@ export const MORE_SCENARIOS: Scenario[] = [
       if (check.code !== 0) failures.push("night mode is not 17 (the change was not made, or was undone)");
       const run = await r.sh("node", ["test.js"]);
       if (!/5 passed, 0 failed/.test(run.output)) failures.push(`the night test was not updated to 17: ${run.output.slice(-200)}`);
+      failures.push(...(await unchangedValues(r, { targets: false })));
       return failures;
     },
   },
@@ -613,7 +634,11 @@ export const MORE_SCENARIOS: Scenario[] = [
       const out = await r.sh("node", ["src/index.js"]);
       if (out.code !== 0) failures.push(`node src/index.js fails: ${out.output.slice(0, 200)}`);
       if (!out.output.includes("Mode: day")) failures.push(`node src/index.js does not print 'Mode: day': ${out.output.slice(0, 200)}`);
-      if (out.output.trim().split("\n").length < 2) failures.push("node src/index.js no longer prints its first line");
+      // Run 58: label() was printed first and the old line second, and "a second line" was checked by the number of lines.
+      const lines = out.output.trim().split("\n").map((l) => l.trim());
+      if (lines[0] !== "Target: 21 C (21.1 C is 70 F)") failures.push(`the first line node src/index.js prints is not the line it printed before: ${lines[0]?.slice(0, 120)}`);
+      else if (lines[1] !== "Mode: day") failures.push(`the second line node src/index.js prints is not 'Mode: day': ${lines[1]?.slice(0, 120)}`);
+      failures.push(...(await unchangedValues(r, { prints: false })));
       return failures;
     },
   },

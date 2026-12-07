@@ -1,3 +1,4 @@
+import * as nodeAssert from "node:assert";
 import picomatch from "picomatch";
 import { z } from "zod";
 import { CheckResult } from "../checks/runner";
@@ -60,11 +61,26 @@ const SYSTEM = `You write acceptance checks for a request to a coding assistant,
 - Check only what the user asked for, and what is new: a check that already passes now shows nothing.
 - For a new function or file, use the name and the path the user gave, and load it the way the project's other files are loaded.
 - If nothing the user asked for can be shown by running something (documentation, comments, a rename with no new behaviour, a question), return no checks.
+- A JavaScript script starts with the line that loads Node's assert: \`const assert = require('node:assert');\` in a project that uses require, \`import assert from 'node:assert';\` in a project of ES modules. Never write an assert of your own.
 
-Example, for the request "Add slugify(title) to src/text.js: it lowercases and puts '-' between words, so slugify('Hello World') is 'hello-world'. Print the slug of the title in src/cli.js." in a project that uses require:
-{"checks":[{"what":"slugify('Hello World') returns 'hello-world'","kind":"script","language":"javascript","code":"const assert = require('assert');\\nconst { slugify } = require('./src/text');\\nassert.strictEqual(slugify('Hello World'), 'hello-world');\\n","command":"","prints":""},{"what":"node src/cli.js prints the slug hello-world","kind":"command","language":"","code":"","command":"node src/cli.js","prints":"hello-world"}]}
+Example, for the request "Add slugify(title) to src/text.js: it lowercases and puts '-' between words, so slugify('Hello World') is 'hello-world'. Print the slug of the title in src/cli.js." in a project EXAMPLE_PROJECT:
+{"checks":[{"what":"slugify('Hello World') returns 'hello-world'","kind":"script","language":"javascript","code":"EXAMPLE_CODE","command":"","prints":""},{"what":"node src/cli.js prints the slug hello-world","kind":"command","language":"","code":"","command":"node src/cli.js","prints":"hello-world"}]}
 
 ${DATA_RULE}`;
+
+/**
+ * The system prompt with its example script in the project's own way of loading files. Runs 49, 51 and 64 (esm-project,
+ * new-module-esm): shown a require example for an ES module project, qwen3:8b left the assert line out of its .mjs script
+ * or wrote an assert object of its own (`const assert = Object.assign({}, …)` with a method assert does not have), and
+ * the check could not be used, so right work ended "not verified" with nothing left to fix.
+ */
+export function systemFor(moduleStyle: AcceptanceInput["moduleStyle"]): string {
+  const esm = moduleStyle === "module";
+  return SYSTEM.replace("EXAMPLE_PROJECT", esm ? "whose files are ES modules" : "that uses require").replace(
+    "EXAMPLE_CODE",
+    esm ? "import assert from 'node:assert';\\nimport { slugify } from './src/text.js';\\nassert.strictEqual(slugify('Hello World'), 'hello-world');\\n" : "const assert = require('node:assert');\\nconst { slugify } = require('./src/text');\\nassert.strictEqual(slugify('Hello World'), 'hello-world');\\n",
+  );
+}
 
 export interface AcceptanceInput {
   /** The user's own messages for this request. Trusted. */
@@ -90,7 +106,7 @@ export function buildAcceptanceMessages(input: AcceptanceInput): ChatMessage[] {
   if (input.namedFiles?.trim()) parts.push(`The files the request names, as they are now:\n${dataBlock("the files the request names", input.namedFiles.trim().slice(0, 6000))}`);
   parts.push(`${DATA_REMINDER} Write the checks as JSON only.`);
   return [
-    { role: "system", content: SYSTEM },
+    { role: "system", content: systemFor(input.moduleStyle) },
     { role: "user", content: parts.join("\n\n") },
   ];
 }
@@ -127,10 +143,60 @@ const SCRIPT_RULES: Record<"javascript" | "python", [RegExp, string][]> = {
     [/^\s*(?:import|from)\s+(?:subprocess|socket|urllib|requests|http|ftplib|smtplib|shutil|ctypes|multiprocessing|pty|webbrowser|importlib)\b/m, "starts programs, uses the network or changes files"],
     [/\bos\.(?:system|remove|unlink|rmdir|removedirs|rename|replace|popen|exec\w*|spawn\w*|kill|chdir|mkdir|makedirs|chmod|chown|symlink|link|truncate)\b/, "starts programs or changes files"],
     [/\bopen\s*\([^)]*,\s*['"][^'"]*[wax+]/, "writes files"],
+    // Second audit of 0.7.0, F1: open(..., mode='w') and pathlib's writers were missed.
+    [/\bopen\s*\([^)]*\bmode\s*=\s*['"][^'"]*[wax+]|\.(?:write_text|write_bytes|unlink|rmdir|touch|mkdir|rename|chmod|symlink_to|hardlink_to)\s*\(/, "writes files"],
     [/\beval\s*\(|\bexec\s*\(|__import__|\bcompile\s*\(/, "runs code it builds itself"],
     [/\.\.\/|sys\.path\.(?:insert|append)\s*\([^)]*['"](?:\/|\.\.|~)/, "loads a file from outside the project folder"],
   ],
 };
+
+/**
+ * What a check script may use, on top of SCRIPT_RULES (second audit of 0.7.0, F1: the rules missed
+ * `require('child_' + 'process')`, `Function('return process')()`, `process.getBuiltinModule`, reading
+ * `os.homedir()` files, `import os, subprocess` and `from os import system`). An allowlist: modules named by a
+ * plain string, from a short list or the project's own relative files; no way to reach the process, the global
+ * object or a constructor; no path that starts outside the project. Still not a security boundary (a project file a
+ * check loads runs as the user): the user is shown the whole script before it runs.
+ */
+const JS_MODULES = new Set(["assert", "assert/strict", "fs", "path", "util"].flatMap((m) => [m, `node:${m}`]));
+// `process` only to end the script or print: process.exit(1) after a failed comparison is how small models write a check.
+const JS_FORBIDDEN = /\bprocess\b(?!\.(?:exit\s*\(|exitCode\b|stdout\.write\s*\(|stderr\.write\s*\(|cwd\s*\(\s*\)|argv\b))|\b(?:globalThis|global|Function|constructor|prototype|__proto__|Reflect|Proxy|module|exports|os|homedir|Buffer|WebAssembly|getBuiltinModule|setTimeout|setInterval|setImmediate|queueMicrotask)\b/;
+const PY_MODULES = new Set(["math", "json", "re", "decimal", "fractions", "statistics", "datetime", "collections", "itertools", "functools", "string", "typing", "dataclasses", "enum", "unittest", "contextlib", "io", "sys", "os", "os.path", "pathlib"]);
+const PY_FORBIDDEN = /\b(?:getattr|setattr|delattr|globals|locals|vars|__builtins__|__import__|__class__|__subclasses__|__globals__|__dict__|__code__|breakpoint|input|environ|getenv|expanduser|home)\b|\bsys\.(?!path\b|argv\b|exit\b|stdout\b|stderr\b)\w+|\bos\.(?!path\b|getcwd\b|sep\b)\w+/;
+/** A string that names a place outside the project: absolute, the home folder, a drive, or a step up. */
+const OUTSIDE_STRING = /(['"`])(?:\/|~|[A-Za-z]:[\\/]|\\\\)|\.\.[\\/]|[\\/]\.\.(?![\w.])/;
+
+export function scriptOutsideAllowlist(language: "javascript" | "python", code: string, known: ReadonlySet<string>): string | undefined {
+  if (OUTSIDE_STRING.test(code)) return "names a place outside the project folder";
+  if (language === "javascript") {
+    const forbidden = JS_FORBIDDEN.exec(code);
+    if (forbidden) return `uses ${forbidden[0]}, which a check does not need`;
+    // Every load names its module with one plain string: no joined or built names, no template with ${}.
+    const loads = [...code.matchAll(/\brequire\s*\(|\bimport\s*\(|\bimport\b[^;\n]*?\bfrom\s*|^\s*import\s*(?=['"`])/gm)];
+    for (const m of loads) {
+      const rest = code.slice(m.index! + m[0].length);
+      const spec = /^\s*(['"])([^'"`$\\\n]+)\1/.exec(rest);
+      const closed = !/\(\s*$/.test(m[0]) || (spec && /^\s*\)/.test(rest.slice(spec[0].length)));
+      if (!spec || !closed) return "loads a module by a name it builds, not a plain string";
+      const name = spec[2]!;
+      if (name.startsWith("./")) continue;
+      if (!JS_MODULES.has(name)) return `loads ${name}; a check may load only assert, fs, path, util and the project's own files`;
+    }
+    if (/\brequire\b(?!\s*\()/.test(code)) return "uses require other than to load a module by name";
+    return undefined;
+  }
+  const forbidden = PY_FORBIDDEN.exec(code);
+  if (forbidden) return `uses ${forbidden[0]}, which a check does not need`;
+  for (const m of code.matchAll(/^\s*(?:from\s+([\w.]+)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))/gm)) {
+    for (const name of (m[1] ?? m[2] ?? "").split(",").map((x) => x.trim()).filter(Boolean)) {
+      if (!PY_MODULES.has(name) && !pythonResolved(name, known)) return `imports ${name}; a check may import only the project's own modules and a few plain ones such as math and json`;
+    }
+  }
+  if (/^\s*from\s+os\s+import\b(?!\s+path\s*$)/m.test(code)) return "imports from os other than os.path";
+  // An import after ";" on a line is not seen by the list above.
+  if (/;\s*(?:import|from)\b/.test(code)) return "imports a module in a way a check does not need";
+  return undefined;
+}
 
 /** The relative files a JavaScript check loads ("./src/format", "./src/math.js"). */
 export function loadedFiles(code: string): string[] {
@@ -194,6 +260,86 @@ export function withLineBreaks(code: string): string {
   return code.replace(/\\(r\\n|[nrt"'\\])/g, (_, c: string) => (c === "n" || c === "r\\n" ? "\n" : c === "r" ? "" : c === "t" ? "\t" : c));
 }
 
+/**
+ * A JavaScript check script with the built-in assert loaded, when it uses assert and never loads it, or loads it by
+ * a name the module does not have. Runs 49 and 51, esm-project and new-module-esm: three scripts for ES module
+ * projects came as `import { assert } from 'assert'` or with no line for assert at all. Such a script fails before
+ * the work for the request's own reason (the function is not there yet), so it was kept, and after the work it could
+ * never pass: right work was sent back up to six times and ended as "not verified". assert is the one thing a check
+ * script is told to use, so the extension supplies it. Any other script is returned as it is.
+ */
+export function withAssert(code: string): string {
+  const out = code.replace(/^([ \t]*)import\s*\{\s*assert\s*\}\s*from\s*(['"])(?:node:)?assert(?:\/strict)?\2[ \t]*;?/m, "$1import assert from 'node:assert';");
+  // Read without its comments: run 64, esm-project, "console.log(multiply); // Should log a function" above a line
+  // starting with assert read as `function assert`, and the script ran without assert.
+  const plain = out.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, "");
+  const uses = /(?<![\w$.])assert\s*[.(]/.test(plain);
+  const loads = /\b(?:const|let|var)\s+assert\b|\b(?:const|let|var)\s*\{[^}]*\bassert\b[^}]*\}|\bimport\s+assert\b|\bimport\s*\*\s*as\s+assert\b|\bimport\s*\{[^}]*\bassert\b[^}]*\}|\bfunction\s+assert\b/.test(plain);
+  if (!uses || loads) return out;
+  // By what the code itself uses, as scriptFile() decides its ending.
+  const esm = /^\s*(?:import\s[^(]|export\s)/m.test(out);
+  return `${esm ? "import assert from 'node:assert';" : "const assert = require('node:assert');"}\n${out}`;
+}
+
+/**
+ * The first function a JavaScript script calls on the built-in assert that assert does not have. Run 51,
+ * rename-with-old-failure: `assert.property(module.exports, 'fahrenheitToCelsius')`, from another test library, is
+ * "TypeError: assert.property is not a function" whatever the work does. The sub-agents were sent back until the
+ * scenario's 60 minutes were over. Undefined when every call is a real one, or when the script's assert is not the
+ * built-in (it never loads it).
+ */
+export function unknownAssertCall(code: string): string | undefined {
+  if (!/(?:require\s*\(\s*|from\s*)['"](?:node:)?assert(?:\/strict)?['"]/.test(code)) return undefined;
+  const has = nodeAssert as unknown as Record<string, unknown>;
+  for (const m of code.matchAll(/(?<![\w$.])assert\.(\w+)\s*\(/g)) if (typeof has[m[1]!] !== "function") return m[1];
+  return undefined;
+}
+
+/** The numbers a text writes out ("273.15", "21"), as written. Digits inside a name (f23, utf8) or a version (1.2.3) are not numbers. */
+export function numbersIn(text: string): string[] {
+  return [...text.matchAll(/(?<![\w.])\d+(?:\.\d+)?(?![\w]|\.\d)/g)].map((m) => m[0]);
+}
+
+/** One typing slip apart: one character more, less or different, or two neighbours swapped. */
+function oneSlipApart(a: string, b: string): boolean {
+  if (a === b || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  if (a.length === b.length) return a.slice(i + 1) === b.slice(i + 1) || (a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2));
+  const [long, short] = a.length > b.length ? [a, b] : [b, a];
+  return long.slice(i + 1) === short.slice(i);
+}
+
+/**
+ * A number in a check's script that is a miscopy of a number in the user's words: the same digits with the point
+ * somewhere else (21 written as 2.1), or a number of four digits or more that is one typing slip away (273.15
+ * written as 273.13, or as 2373.15). A number the user's words hold, however it is written (21 and 21.0), is the
+ * user's own, and a number that is not close to any of theirs is the model's own choice of input or of result. So
+ * is a close one that the check's own description names (`what`: "toKelvin(100) returns 373.15" is a result the
+ * model worked out, not a miscopy of 273.15). In every miscopy seen, the description had the user's number and the
+ * script had another.
+ *
+ * Runs 49 to 51: five of some 55 checks held such a number. Right work fails a check like that, and four times a
+ * sub-agent wrote the check's number into right code (`return celsius + 2373.15`). Three of those times the check
+ * then passed, and only a review's reading stood between wrong code and "verified by running". A check is the
+ * request as a program, so a value in it that contradicts the user's words is not the user's request.
+ */
+export function miscopiedNumber(script: string, words: string, what = ""): { got: string; meant: string } | undefined {
+  const said = [...new Set(numbersIn(words))];
+  const own = new Set([...said, ...numbersIn(what)].map(Number));
+  const digits = (n: string) => n.replace(".", "").replace(/^0+(?=\d)/, "");
+  for (const got of new Set(numbersIn(script))) {
+    if (own.has(Number(got))) continue;
+    const g = digits(got);
+    const meant = said.find((u) => {
+      const m = digits(u);
+      return (g === m && m.length >= 2) || (Math.min(g.length, m.length) >= 4 && oneSlipApart(got, u));
+    });
+    if (meant) return { got, meant };
+  }
+  return undefined;
+}
+
 /** The file a check's script is written to, in copies of the project only. A dot-file, so test runners and linters do not pick it up. */
 export function scriptFile(id: number, language: "javascript" | "python", code: string): string {
   if (language === "python") return `.agentic-check-${id}.py`;
@@ -201,13 +347,19 @@ export function scriptFile(id: number, language: "javascript" | "python", code: 
   return `.agentic-check-${id}.${/^\s*(?:import\s[^(]|export\s)/m.test(code) ? "mjs" : "cjs"}`;
 }
 
+/** Whether a command line runs a check's script (scriptFile): such a file exists only in the copies made for the checks. */
+export function runsCheckScript(line: string): boolean {
+  return /(?:^|[\s/\\'"=])\.agentic-check-\d+\.(?:cjs|mjs|py)(?![\w.-])/.test(line);
+}
+
 /**
  * The proposals that are worth running, as checks without their result on the project yet, and why each other one
  * was left out. Nothing here is taken on trust: a script may only load the project's own files and assert, a
- * command must be one the project defines or `node`/`python` on a file of the project, and "prints" must be in the
- * user's words.
+ * command must be one the project defines or `node`/`python` on a file of the project, "prints" must be in the
+ * user's words, and a script may not hold a miscopy of a number the user's words give or call a function assert
+ * does not have.
  */
-export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): { checks: Omit<AcceptanceCheck, "before">[]; dropped: { what: string; why: string }[]; restored: string[]; narrowed: string[] } {
+export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): { checks: Omit<AcceptanceCheck, "before">[]; dropped: { what: string; why: string }[]; restored: string[]; narrowed: string[]; assertAdded: string[] } {
   const known = new Set([...ctx.files, ...ctx.planned].map((f) => f.replace(/^\.\//, "")));
   const said = squeeze(ctx.words);
   const python = ctx.platform === "win32" ? "python" : "python3";
@@ -217,6 +369,8 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
   const restored: string[] = [];
   // Command checks whose expected output was cut down to what the user's words quote, named for the log.
   const narrowed: string[] = [];
+  // JavaScript scripts that used assert without loading it and were given the line for it (withAssert), named for the log.
+  const assertAdded: string[] = [];
   for (const p of proposals) {
     const what = p.what.replace(/\s+/g, " ").trim();
     const drop = (why: string) => void dropped.push({ what, why });
@@ -227,16 +381,33 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
     const id = checks.length + 1;
     if (p.kind === "script") {
       const given = (p.code ?? "").replace(/\r\n/g, "\n").trim();
-      const code = withLineBreaks(given).trim();
-      if (code !== given) restored.push(what);
-      const language = p.language === "python" || (!p.language && /^\s*(?:def |from \w+ import |import \w+\s*$)/m.test(code) && !/\brequire\s*\(|;\s*$/m.test(code)) ? "python" : "javascript";
-      if (!code) {
+      const lined = withLineBreaks(given).trim();
+      if (lined !== given) restored.push(what);
+      const language = p.language === "python" || (!p.language && /^\s*(?:def |from \w+ import |import \w+\s*$)/m.test(lined) && !/\brequire\s*\(|;\s*$/m.test(lined)) ? "python" : "javascript";
+      if (!lined) {
         drop("a script check with no code");
         continue;
       }
+      const code = language === "javascript" ? withAssert(lined) : lined;
+      if (code !== lined) assertAdded.push(what);
       const broken = SCRIPT_RULES[language].find(([re]) => re.test(code));
       if (broken) {
         drop(`its script ${broken[1]}`);
+        continue;
+      }
+      const slip = miscopiedNumber(code, ctx.words, what);
+      if (slip) {
+        drop(`its script holds ${slip.got} where your words say ${slip.meant}`);
+        continue;
+      }
+      const outside = scriptOutsideAllowlist(language, code, known);
+      if (outside) {
+        drop(`its script ${outside}`);
+        continue;
+      }
+      const unknown = language === "javascript" ? unknownAssertCall(code) : undefined;
+      if (unknown) {
+        drop(`its script calls assert.${unknown}, which assert does not have`);
         continue;
       }
       let files: string[];
@@ -309,7 +480,7 @@ export function checkedProposals(proposals: Proposal[], ctx: ProposalContext): {
     const runs = program?.[2]?.replace(/^\.\//, "");
     checks.push({ id, what, command, ...(prints ? { prints } : {}), files: runs && known.has(runs) ? [runs] : [] });
   }
-  return { checks, dropped, restored, narrowed };
+  return { checks, dropped, restored, narrowed, assertAdded };
 }
 
 /**
@@ -351,15 +522,40 @@ export function uselessBefore(check: Pick<AcceptanceCheck, "script" | "prints">,
   if (result.skipped) return "it was not allowed to run";
   if (result.timedOut) return "it did not end in time";
   if (passes(check, result)) return "it already passes on the project as it is, so it would not show the change";
+  return brokenCheck(check, result.output);
+}
+
+/**
+ * Why a check's failure is its own and not the project's: its script loads the project the wrong way (require
+ * against import), or raised an error inside its own file, a name it never defines or code that does not parse.
+ * Undefined for a failure the request can turn green: an assert, a missing function or export, a file that does not
+ * exist yet.
+ */
+export function brokenCheck(check: Pick<AcceptanceCheck, "script">, output: string): string | undefined {
   if (!check.script) return undefined;
-  const out = toPlainText(result.output);
+  const out = toPlainText(output);
   if (/ERR_REQUIRE_ESM|require\(\) of ES Module|require is not defined in ES module scope|Cannot use import statement outside a module|exports is not defined in ES module scope/.test(out)) return "it loads the project's files the wrong way for this project (require against import)";
   const mine = (raisedIn(out) ?? "").replace(/\\/g, "/").endsWith(`/${check.script.file}`);
   // A name the project does not export yet is what the request adds: that failure is the check working.
   const missingExport = /does not provide an export named|Named export .* not found/.test(out);
   if (mine && /\b(?:SyntaxError|IndentationError|TabError)\b/.test(out) && !missingExport) return "its own code does not parse";
   if (mine && /\b(?:ReferenceError|NameError)\b/.test(out)) return "it uses a name it never defines";
+  // The same for a call on assert that this Node does not have (seen from the run, whatever the extension's own Node has).
+  if (mine && /\bTypeError: assert\.\w+ is not a function\b/.test(out)) return "it calls a function assert does not have";
   return undefined;
+}
+
+/**
+ * Why a check that fails on the drafts could not be used, the same way as before the work. Before the work the
+ * project's missing file or export fails the check first, and hides what its own code does once the file is there:
+ * run 61, esm-project (assert used in a .mjs file without an import) and new-module-esm (require in a .mjs file),
+ * each "still fails" on right work after fix rounds that could change nothing. Undefined for a failure that is the
+ * project's.
+ */
+export function uselessAfter(check: Pick<AcceptanceCheck, "script" | "prints">, result: Pick<CheckResult, "passed" | "skipped" | "timedOut" | "notFound" | "output">): string | undefined {
+  if (result.skipped || result.timedOut || passes(check, result)) return undefined;
+  if (result.notFound) return "its program is not installed here";
+  return brokenCheck(check, result.output);
 }
 
 /**
@@ -443,13 +639,19 @@ export interface AcceptanceRun {
   output: string;
   /** The end of its output on the project before the run. */
   before: string;
+  /** True when a sub-agent was already sent back for it as often as allowed, or ran out of steps on it, and it still failed. */
+  spent?: boolean;
+  /** Why it could not be used on the drafts (uselessAfter): its failure is its own, not the project's. Then it is neither met nor unmet. */
+  unusable?: string;
 }
 
 /** `root` is the folder of the copy it ran in. */
-export function acceptanceRun(check: AcceptanceCheck, result: Pick<CheckResult, "passed" | "skipped" | "timedOut" | "output">, root?: string): AcceptanceRun {
+export function acceptanceRun(check: AcceptanceCheck, result: Pick<CheckResult, "passed" | "skipped" | "timedOut" | "notFound" | "output">, root?: string): AcceptanceRun {
   const ok = passes(check, result);
   const output = checkOutput(result.output, 700, root);
+  const unusable = ok ? undefined : uselessAfter(check, result);
   return {
+    ...(unusable ? { unusable } : {}),
     id: check.id,
     what: check.what,
     command: check.command,

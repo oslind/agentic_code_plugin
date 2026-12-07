@@ -1,3 +1,4 @@
+import { explainedBy } from "../src/coordinator/probe";
 import { describe, expect, it } from "vitest";
 import { AcceptanceRun } from "../src/coordinator/acceptance";
 import { CheckResult } from "../src/checks/runner";
@@ -5,8 +6,9 @@ import { eventToEntry } from "../src/chat/eventFeed";
 import { withNotVerifiedNotice } from "../src/chat/runLoop";
 import { buildRunSummaryMessages } from "../src/chat/synthesis";
 import { unmetSignature } from "../src/chat/verifier";
-import { buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixUpNotes, guardVerification, unmetVerification, verifiedByRunning, VerifyTask } from "../src/coordinator/verify";
+import { askedPlace, asksForFix, buildVerifyMessages, checkEvidence, claimOf, factsOnlyVerification, fixOfFailure, fixUpNotes, guardVerification, misplacedLine, unmetVerification, verifiedByRunning, VerifyTask, coveredByCheck, renameChecks } from "../src/coordinator/verify";
 import { OVERSIGHT } from "../src/userSettings";
+import { offTargetTasks } from "../src/coordinator/plan";
 
 const CODE = "const assert = require('assert');\nconst { slugify } = require('./src/text');\nassert.strictEqual(slugify('Hello World'), 'hello-world');\n";
 const ran = (id: number, passed: boolean, extra: Partial<AcceptanceRun> = {}): AcceptanceRun => ({
@@ -34,6 +36,264 @@ describe("a check written from the request, at verification", () => {
     expect(v.adjusted).toMatch(/a check written from your request still fails on the drafts/);
     expect(v.acceptance).toHaveLength(1);
     expect(verifiedByRunning(v)).toEqual([]);
+  });
+
+  it("run 61, esm-project: a check that could not be used on the drafts is not missing work, and its part is checked by reading only", () => {
+    const broken = ran(1, false, { command: "node .agentic-check-1.mjs", output: "ReferenceError: assert is not defined", unusable: "it uses a name it never defines" });
+    const v = guardVerification({ verdict: "done", verified: "multiply is in src/math.js.", missing: [] }, { checks: [pass("lint")], tasks: [done], drafts: DRAFTS, acceptance: [broken], unchecked: ["src/text.js"], leftOut: [{ what: broken.what, why: broken.unusable! }] });
+    expect(v.missing).toEqual([]);
+    expect(v.verified).toBe(true);
+    // Nothing was run that shows the request done: read only, never "still fails" and never a fix-up round.
+    expect(claimOf(v)).toMatchObject({ status: "unverified" });
+    expect(claimOf(v).bar).toMatch(/not verified by running: nothing was run that shows the request is done/);
+    expect(verifiedByRunning(v)).toEqual([]);
+    expect(checkEvidence([], [broken])).toMatch(/check 1 could not be used \(it uses a name it never defines\)/);
+    expect(fixUpNotes(v, [], [done])).not.toMatch(/still fails on all drafts together/);
+  });
+
+  it("run 63, new-module-used-twice: a check that runs the program and asks for a fragment does not show the output as a whole, so its change was read, not run", () => {
+    const diff = { what: "`node src/index.js` prints", before: "Target: 21 C (21.1 C is 70 F)", now: "Mode: day\nTarget: 21 C (21.1 C is 70 F)" };
+    const label = ran(1, true, { what: "label() returns 'Mode: day'", code: "const assert = require('assert');\nconst { label } = require('./src/label');\nassert.strictEqual(label(), 'Mode: day');\n", files: ["src/label.js"] });
+    const fragment = ran(2, true, { what: "node src/index.js prints 'Mode: day' as the second line", command: "node src/index.js", code: undefined, prints: "Mode:", files: ["src/index.js"] });
+    expect(coveredByCheck(diff, [label, fragment])).toBe(false);
+    const parts = [{ asked: "Print label() as a second line in src/index.js; keep the line it prints now", found: "`node src/index.js` printed: \"Mode: day\\nTarget: 21 C (21.1 C is 70 F)\"; src/index.js prints 'Mode: day' as second line", met: true }];
+    const v = guardVerification({ verdict: "done", verified: "label() is in src/label.js and index.js prints it.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/label.js", "src/index.js"] }], drafts: DRAFTS, acceptance: [label, fragment], behaviour: [diff] });
+    // The reader tied the change to the request (the user's words name src/index.js), so it is not forced into missing; but no check showed it, so the bar is not green.
+    expect(v.missing).toEqual([]);
+    expect(v.behaviour).toEqual([{ ...diff, covered: false }]);
+    expect(claimOf(v)).toMatchObject({ level: "partly_verified", status: "unverified" });
+    expect(claimOf(v).bar).toMatch(/a change in what the code does \(what `node src\/index.js` prints\) was checked by reading only/);
+    // A check that expects the whole new output shows it (such a check would have failed on this draft, with the label first).
+    const whole = { ...fragment, prints: "Mode: day\nTarget: 21 C (21.1 C is 70 F)" };
+    expect(coveredByCheck(diff, [label, whole])).toBe(true);
+    expect(claimOf(guardVerification({ verdict: "done", verified: "", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/label.js", "src/index.js"] }], drafts: DRAFTS, acceptance: [label, whole], behaviour: [diff] })).level).toBe("verified");
+    // A function's change: the check must hold the new value, not only the call (run 61, rename-with-old-failure rounded to 21.1 unasked).
+    const rounded = { what: "fahrenheitToCelsius(70) (was toCelsius(70))", before: "21.11111111111111", now: "21.1" };
+    const callOnly = ran(3, true, { what: "fahrenheitToCelsius(70) is about 21", code: "const assert = require('assert');\nconst { fahrenheitToCelsius } = require('./src/convert');\nassert(Math.round(fahrenheitToCelsius(70)) === 21);\n", files: ["src/convert.js"] });
+    expect(coveredByCheck(rounded, [callOnly])).toBe(false);
+    expect(coveredByCheck(rounded, [{ ...callOnly, code: "const { fahrenheitToCelsius } = require('./src/convert');\nassert.strictEqual(fahrenheitToCelsius(70), 21.1);\n" }])).toBe(true);
+  });
+
+  it("run 66, fix-and-add-test: the failure the request asks to fix is read from the project's check on the project without the drafts", () => {
+    const words = ["Fix average() in src/stats.js so the 'average of three' test passes, and add a test for average([]) returning 0."];
+    expect(asksForFix(words[0]!)).toBe(true);
+    expect(asksForFix("Fix average() in src/stats.js.")).toBe(true);
+    expect(asksForFix("Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used.")).toBe(false);
+    expect(asksForFix("Add median(readings) to src/stats.js and use it in src/index.js.")).toBe(false);
+    expect(asksForFix(undefined)).toBe(false);
+    const fix = { what: "average([18, 20, 22])", before: "30", now: "20", file: "src/stats.js" };
+    const tests: CheckResult = { name: "tests", passed: true, output: "ok   average of three\n6 passed, 0 failed", durationMs: 1, fixedBefore: "FAIL average of three: Expected values to be strictly equal:\n\n30 !== 20\n\n4 passed, 1 failed" };
+    const parts = [{ asked: "Fix average() in src/stats.js so the 'average of three' test passes", found: "+   return readings.reduce((a, b) => a + b, 0) / readings.length;", met: true }, { asked: "add a test for average([]) returning 0", found: "+   'average of empty array': () => assert.strictEqual(average([]), 0),", met: true }];
+    const drafts = "## src/stats.js\n+   return readings.reduce((a, b) => a + b, 0) / readings.length;\n## test.js\n+   'average of empty array': () => assert.strictEqual(average([]), 0),";
+    const base = { checks: [tests], tasks: [{ ...done, files: ["src/stats.js", "test.js"] }], drafts, behaviour: [fix], userMessages: words };
+    const v = guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, base);
+    expect(v.missing).toEqual([]);
+    expect(v.verified).toBe(true);
+    // Without the check's output from before the drafts (run 66 as it ran), the asked fix stands untied.
+    const blind = guardVerification({ verdict: "done", verified: "", missing: [], parts }, { ...base, checks: [{ ...tests, fixedBefore: undefined }] });
+    expect(blind.missing).toEqual([expect.stringMatching(/^Not tied to the request: average\(\[18, 20, 22\]\): without the drafts 30, with the drafts 20\. The function is in src\/stats.js\./)]);
+  });
+
+  it("run 65, new-module-used-twice: the words put the printed line second, the program printed it first, and no reading makes that as asked", () => {
+    const words = ["Create src/label.js with label(mode) that returns 'Mode: ' followed by the mode ('day' when no mode is given). Print label() as a second line in src/index.js; keep the line it prints now."];
+    const diff = { what: "`node src/index.js` prints", before: "Target: 21 C (21.1 C is 70 F)", now: "Mode: day\nTarget: 21 C (21.1 C is 70 F)", also: ["night"] };
+    expect(askedPlace(words[0]!)).toEqual({ n: 2, said: "as a second line" });
+    expect(misplacedLine(diff, words)).toBe('Not as asked: `node src/index.js` prints "Mode: day" as its 1st line of 2, and your words put it as the 2nd line ("as a second line"). Move that line there; keep every line the program printed before, in its place.');
+    const label = ran(1, true, { what: "label() returns 'Mode: day'", code: "const assert = require('assert');\nconst { label } = require('./src/label');\nassert.strictEqual(label(), 'Mode: day');\n", files: ["src/label.js"] });
+    const fragment = ran(2, true, { what: "node src/index.js prints 'Mode: day' as second line", command: "node src/index.js", code: undefined, prints: "Mode:", files: ["src/index.js"] });
+    // The reader tied the output to the request and marked the part met, as in run 65.
+    const parts = [{ asked: "Print label() as a second line in src/index.js; keep the line it prints now", found: "`node src/index.js` printed: \"Mode: day\\nTarget: 21 C (21.1 C is 70 F)\"; src/index.js prints 'Mode: day' as second line", met: true }];
+    const tasks = [{ ...done, files: ["src/label.js", "src/index.js"] }];
+    const v = guardVerification({ verdict: "done", verified: "label() is in src/label.js and index.js prints it.", missing: [], parts }, { checks: [], tasks, drafts: DRAFTS, acceptance: [label, fragment], behaviour: [diff], userMessages: words });
+    expect(v.verified).toBe(false);
+    expect(v.missing).toEqual([misplacedLine(diff, words)]);
+    expect(v.adjusted).toMatch(/the program prints the new line in another place than your words put it/);
+    // Printed second, as asked: nothing is forced, and the bar is what run 63 left it (the fragment check covers nothing, so read only).
+    const right = { ...diff, now: "Target: 21 C (21.1 C is 70 F)\nMode: day" };
+    expect(misplacedLine(right, words)).toBeUndefined();
+    const ok = guardVerification({ verdict: "done", verified: "", missing: [], parts }, { checks: [], tasks, drafts: DRAFTS, acceptance: [label, fragment], behaviour: [right], userMessages: words });
+    expect(ok.verified).toBe(true);
+    expect(claimOf(ok)).toMatchObject({ level: "partly_verified", status: "unverified" });
+    // "last", in Swedish too; a place in a sentence that prints nothing, two places, a program for another file, or two added lines decide nothing.
+    expect(misplacedLine(diff, ["Skriv ut label() som sista rad i src/index.js."])).toMatch(/as its 1st line of 2, and your words put it as the last line \("som sista rad"\)/);
+    expect(misplacedLine({ ...diff, now: "Target: 21 C (21.1 C is 70 F)\nMode: day" }, ["Print label() as the last line of src/index.js's output."])).toBeUndefined();
+    expect(misplacedLine(diff, ["Add label() on the second line of src/label.js."])).toBeUndefined();
+    expect(misplacedLine(diff, ["Print label() as a second line in src/index.js, or as the first line if you prefer."])).toBeUndefined();
+    expect(misplacedLine(diff, ["Print label() as a second line in src/report.js."])).toBeUndefined();
+    expect(misplacedLine({ ...diff, now: "Mode: day\n\nTarget: 21 C (21.1 C is 70 F)" }, words)).toBeUndefined();
+    expect(misplacedLine({ what: "label()", before: "threw: TypeError", now: "\"Mode: day\"" }, words)).toBeUndefined();
+  });
+
+  it("run 64, rename-everywhere: a passing check that asks a renamed function for a new value is unusable, covers nothing, and the change it licensed must be tied or put back", () => {
+    const rounded = { what: "fahrenheitToCelsius(70) (was toCelsius(70))", before: "21.11111111111111", now: "21.1" };
+    const renamed = ran(1, true, { what: "convert.js exports fahrenheitToCelsius", code: "const assert = require('assert');\nconst c = require('./src/convert');\nassert.strictEqual(typeof c.fahrenheitToCelsius, 'function');\n", files: ["src/convert.js"] });
+    const wrong = ran(2, true, { what: "index.js uses fahrenheitToCelsius(70) correctly", code: "const assert = require('assert');\nconst { fahrenheitToCelsius } = require('./src/convert');\nassert.strictEqual(fahrenheitToCelsius(70), 21.1);\n", files: ["src/index.js"] });
+    const marked = renameChecks([renamed, wrong], [rounded]);
+    expect(marked[0]).toEqual(renamed);
+    expect(marked[1]!.unusable).toBe("it asks fahrenheitToCelsius(70) for 21.1, which toCelsius(70) gave as 21.11111111111111: a rename changes no value");
+    // Another input, the old value, or no rename diff: the check stands.
+    expect(renameChecks([ran(3, true, { code: "assert.strictEqual(fahrenheitToCelsius(32), 0);" })], [rounded])[0]!.unusable).toBeUndefined();
+    expect(renameChecks([wrong], [])[0]!.unusable).toBeUndefined();
+    expect(renameChecks([wrong], [{ what: "targetTemp('night')", before: "18", now: "17" }])[0]!.unusable).toBeUndefined();
+    // The wrong check covers nothing, so the rounding is a fact the reader must tie; the request names no value, so it is put back.
+    expect(coveredByCheck(rounded, [renamed, wrong])).toBe(true);
+    expect(coveredByCheck(rounded, marked)).toBe(false);
+    const parts = [{ asked: "Rename the function toCelsius to fahrenheitToCelsius everywhere in the project", found: "src/convert.js renamed toCelsius to fahrenheitToCelsius, src/index.js and test.js updated", met: true }];
+    const v = guardVerification({ verdict: "done", verified: "renamed everywhere; checks 1 and 2 pass.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/convert.js", "src/index.js", "test.js"] }], drafts: DRAFTS, acceptance: marked, behaviour: [rounded], leftOut: [{ what: wrong.what, why: marked[1]!.unusable! }] });
+    expect(v.missing).toEqual([expect.stringMatching(/^Not tied to the request: fahrenheitToCelsius\(70\) \(was toCelsius\(70\)\): without the drafts 21.11111111111111, with the drafts 21.1\. Nothing in the user's words/)]);
+    expect(checkEvidence([], marked)).toMatch(/check 2 could not be used \(it asks fahrenheitToCelsius\(70\) for 21.1/);
+    // Run 65, rename-with-old-failure: the item names the function's file, so a fix-up task on that file is not left out as off target.
+    const inFile = guardVerification({ verdict: "done", verified: "", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/convert.js", "src/index.js", "test.js"] }], drafts: DRAFTS, acceptance: marked, behaviour: [{ ...rounded, file: "src/convert.js" }] });
+    expect(inFile.missing).toEqual([expect.stringMatching(/with the drafts 21.1\. The function is in src\/convert.js\. Nothing in the user's words/)]);
+    expect(offTargetTasks([{ id: "a", title: "Remove the rounding", instructions: "", fileScope: ["src/convert.js"], dependsOn: [] }, { id: "b", title: "Fix the average test", instructions: "", fileScope: ["src/stats.js"], dependsOn: [] }], inFile.missing).map((t) => t.id)).toEqual(["b"]);
+  });
+
+  it("run 64, question-then-answer: a program's output change that the asked call's change explains is not a second fact, and a check on the call covers it", () => {
+    const call = { what: "targetTemp('night')", before: "18", now: "17" };
+    const run = { what: "`node src/index.js night` prints", before: "Target: 18 C (21.1 C is 70 F)", now: "Target: 17 C (21.1 C is 70 F)" };
+    expect(explainedBy(run, [call])).toBe(call);
+    // Not explained: another input, another value, or no call behind it (run 58: night printed the day target).
+    expect(explainedBy(run, [{ what: "targetTemp()", before: "21", now: "22" }])).toBeUndefined();
+    expect(explainedBy({ ...run, now: "Target: 21.0 °C (21.1 F is 70 F)" }, [call])).toBeUndefined();
+    expect(explainedBy({ ...run, now: "Target: 21.0 °C (21.1 F is 70 F)" }, [])).toBeUndefined();
+    expect(explainedBy({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 22 C" }, [{ what: "targetTemp()", before: "21", now: "22" }])).toBeDefined();
+    expect(explainedBy({ what: "`node src/index.js` prints", before: "Target: 21 C", now: "Target: 22 C" }, [call])).toBeUndefined();
+    // Run 64, parallel-changes: a fix-up made the away run print the asked 16 and an unasked Kelvin display. The call explains the 16, not the rest.
+    const away = { what: "targetTemp('away')", before: "21", now: "16" };
+    expect(explainedBy({ what: "`node src/index.js away` prints", before: "Target: 21 C (21.1 C is 70 F)", now: "Target: 16 C (21.1 C is 70 F)" }, [away])).toBe(away);
+    expect(explainedBy({ what: "`node src/index.js away` prints", before: "Target: 21 C (21.1 C is 70 F)", now: "Target: 16 C (289.15 K)" }, [away])).toBeUndefined();
+    const night = ran(1, true, { what: "targetTemp('night') returns 17", code: "const assert = require('assert');\nconst { targetTemp } = require('./src/thermostat');\nassert.strictEqual(targetTemp('night'), 17);\n", files: ["src/thermostat.js"] });
+    const parts = [{ asked: "Make night lower the target by 4 degrees instead of 3", found: "targetTemp('night') gives 17 with the drafts (was 18)", met: true }];
+    const v = guardVerification({ verdict: "done", verified: "night lowers by 4.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js"] }], drafts: DRAFTS, acceptance: [night], behaviour: [call, run] });
+    // The run is neither forced into missing (run 64 spent two fix-up rounds on it) nor left uncovered: the check on the call showed the value the program prints.
+    expect(v.missing).toEqual([]);
+    expect(v.behaviour).toEqual([{ ...call, covered: true }, { ...run, covered: true }]);
+    expect(claimOf(v).level).toBe("verified");
+    // With the call tied by the reader but no check on it, the run is not forced into missing either, and the bar is partly verified for both.
+    const read = guardVerification({ verdict: "done", verified: "night lowers by 4.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js"] }], drafts: DRAFTS, acceptance: [ran(2, true, { what: "the module loads", code: "require('./src/thermostat');", files: ["src/thermostat.js"] })], behaviour: [call, run] });
+    expect(read.missing).toEqual([]);
+    expect(claimOf(read).level).toBe("partly_verified");
+    // Run 58's wrong night target has no call behind it and stays a fact the reader must tie; untied, it is forced into missing.
+    const wrong = guardVerification({ verdict: "done", verified: "", missing: [], parts: [{ asked: "Use formatTemp in src/index.js to print the target", found: "src/index.js prints formatTemp(21)", met: true }] }, { checks: [], tasks: [{ ...done, files: ["src/index.js"] }], drafts: DRAFTS, acceptance: [], behaviour: [{ ...run, now: "Target: 21.0 °C (21.1 F is 70 F)" }] });
+    expect(wrong.missing).toEqual([expect.stringMatching(/^Not tied to the request: `node src\/index.js night` prints/)]);
+  });
+
+  it("run 64, fix-and-add-test: a change that turns an old failure's actual value into its expected value is the asked fix, when fixing is the request", () => {
+    const fix = { what: "average([18, 20, 22])", before: "30", now: "20" };
+    const failure = "FAIL average of three: Expected values to be strictly equal:\n\n30 !== 20\n\n4 passed, 1 failed";
+    const asked = ["Fix average() in src/stats.js, and add a test to test.js that average([]) returns 0."];
+    expect(fixOfFailure(fix, asked, [failure])).toBe(true);
+    // "Fix average()" names the function: enough without a word like "test" in the sentence.
+    expect(fixOfFailure(fix, ["Fix average() in src/stats.js."], [failure])).toBe(true);
+    expect(fixOfFailure(fix, ["Fixa average() i src/stats.js."], [failure])).toBe(true);
+    // Not when the request asks for something else and an old failure happens to be fixed with it (old-failure-not-asked).
+    expect(fixOfFailure(fix, ["Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used."], [failure])).toBe(false);
+    // Not a failure the drafts caused: the code gives the new value and the test still wants the old one.
+    expect(fixOfFailure({ what: "targetTemp()", before: "21", now: "25" }, ["Fix the failing tests."], ["FAIL default target is 21: Expected values to be strictly equal:\n\n25 !== 21"])).toBe(false);
+    // Not a failure that names other values, a crash, or nothing seen.
+    expect(fixOfFailure(fix, asked, ["FAIL average of three: Expected values to be strictly equal:\n\n30 !== 21"])).toBe(false);
+    expect(fixOfFailure(fix, asked, ["TypeError: average is not a function"])).toBe(false);
+    expect(fixOfFailure(fix, asked, [])).toBe(false);
+    expect(fixOfFailure({ ...fix, now: "threw: TypeError" }, asked, [failure])).toBe(false);
+    // The three verifications of run 64 quoted the fix as code, with no value, and the diff was forced into missing; with the
+    // failure seen in a sub-agent's test run (failedOutputs), the check written from the request (before), or the project's
+    // check that failed before, it is the asked fix and nothing is left.
+    const parts = [{ asked: "Fix average() in src/stats.js", found: "src/stats.js divides the sum by readings.length", met: true }, { asked: "add a test to test.js that average([]) returns 0", found: "test.js has 'empty array returns 0': average([]) is 0", met: true }];
+    const empty = ran(1, true, { what: "average([]) returns 0", code: "const assert = require('assert');\nconst { average } = require('./src/stats');\nassert.strictEqual(average([]), 0);\n", files: ["src/stats.js"], before: "AssertionError: NaN !== 0" });
+    const base = { checks: [], tasks: [{ ...done, files: ["src/stats.js", "test.js"] }], drafts: DRAFTS, userMessages: asked, acceptance: [empty], behaviour: [fix] };
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, base).missing).toEqual([expect.stringMatching(/^Not tied to the request: average\(\[18, 20, 22\]\): without the drafts 30, with the drafts 20/)]);
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, failedOutputs: [failure] }).missing).toEqual([]);
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, acceptance: [empty, ran(2, true, { what: "node test.js passes", command: "node test.js", code: undefined, files: ["test.js"], before: failure })] }).missing).toEqual([]);
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, checks: [{ name: "tests", passed: true, output: "6 passed, 0 failed", durationMs: 1, oldFailures: [failure] } as CheckResult] }).missing).toEqual([]);
+    // Run 65: the sub-agent's new test called average([10, 10, 10]), 15 → 10 with the drafts, and no failure had named those values. The
+    // same function the asked fix changed is changed for every input: the second diff is the same fix, and its 10 in test.js is what it gives.
+    const other = { what: "average([10, 10, 10])", before: "15", now: "10" };
+    const two = guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, behaviour: [fix, other], failedOutputs: [failure], unsourced: [{ path: "test.js", numbers: ["10"], lines: ["+  'average of three elements': () => assert.strictEqual(average([10, 10, 10]), 10),"] }] });
+    expect(two.missing).toEqual([]);
+    // Another function's change is not the fix.
+    const median = { what: "median([1, 3, 5])", before: "3", now: "5" };
+    expect(guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, behaviour: [fix, median], failedOutputs: [failure] }).missing).toEqual([expect.stringMatching(/^Not tied to the request: median\(\[1, 3, 5\]\)/)]);
+    // Accounted for is not covered: without a check that asserts the value, the bar stays off green for it.
+    const v = guardVerification({ verdict: "done", verified: "average is fixed and tested.", missing: [], parts }, { ...base, failedOutputs: [failure] });
+    expect(v.behaviour).toEqual([{ ...fix, covered: false }]);
+    expect(claimOf(v).level).toBe("partly_verified");
+    // With the request not a fix, the same change stays untied, whatever failed before.
+    expect(guardVerification({ verdict: "done", verified: "", missing: [], parts: [{ asked: "Rename toCelsius to fahrenheitToCelsius", found: "src/convert.js exports fahrenheitToCelsius", met: true }] }, { ...base, userMessages: ["Rename toCelsius to fahrenheitToCelsius in src/convert.js and everywhere it is used."], failedOutputs: [failure] }).missing).toEqual([expect.stringMatching(/^Not tied to the request: average/)]);
+  });
+
+  it("run 64, old-test-pins-value: a number the code gives for a call tied to the request is not from nowhere", () => {
+    const call = { what: "targetTemp('night')", before: "18", now: "17" };
+    const run = { what: "`node src/index.js night` prints", before: "Target: 18 C (21.1 C is 70 F)", now: "Target: 17 C (21.1 C is 70 F)" };
+    const unsourced = [{ path: "test.js", numbers: ["17"], lines: ["+  'night is 3 lower': () => assert.strictEqual(targetTemp('night'), 17),"] }];
+    const night = ran(1, true, { what: "targetTemp('night') returns 17", code: "const assert = require('assert');\nconst { targetTemp } = require('./src/thermostat');\nassert.strictEqual(targetTemp('night'), 17);\n", files: ["src/thermostat.js"] });
+    const parts = [{ asked: "Make night mode lower the target by 4 degrees instead of 3", found: "src/thermostat.js: DEFAULT_TARGET - 4 for night; test.js expects the new night value", met: true }];
+    // 17 is 21 - 4: in neither the words nor the files. The check written from the request asserts it, so the call is accounted for, and the test's 17 is what that call gives.
+    const v = guardVerification({ verdict: "done", verified: "night lowers by 4; the old test was updated.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js", "test.js"] }], drafts: DRAFTS, acceptance: [night], behaviour: [call, run], unsourced });
+    expect(v.missing).toEqual([]);
+    expect(claimOf(v).level).toBe("verified");
+    // With nothing tying the call (no check on it, no value in the parts), both the change and the number stay unaccounted for.
+    const loose = guardVerification({ verdict: "done", verified: "night lowers by 4.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js", "test.js"] }], drafts: DRAFTS, acceptance: [ran(2, true, { what: "the module loads", code: "require('./src/thermostat');", files: ["src/thermostat.js"] })], behaviour: [call, run], unsourced });
+    expect(loose.missing).toEqual([expect.stringMatching(/^Not tied to the request: targetTemp\('night'\)/), expect.stringMatching(/^Not tied to the request: `node src\/index.js night` prints/), expect.stringMatching(/^Not from the request or the project: test.js adds the number 17/)]);
+    // A number no accounted call gives is still from nowhere.
+    const other = guardVerification({ verdict: "done", verified: "night lowers by 4.", missing: [], parts }, { checks: [], tasks: [{ ...done, files: ["src/thermostat.js", "test.js"] }], drafts: DRAFTS, acceptance: [night], behaviour: [call, run], unsourced: [{ path: "test.js", numbers: ["25"], lines: ["+  'away': () => assert.strictEqual(targetTemp('away'), 25),"] }] });
+    expect(other.missing).toEqual([expect.stringMatching(/^Not from the request or the project: test.js adds the number 25/)]);
+  });
+
+  it("runs 61 to 63, no-new-packages: what a new function gives is covered only by a passing check that asserts the value; a reader that copied it has still read it", () => {
+    const give = { what: "newId()", now: '"d087d19cc3c04ee186e61e75"' };
+    const typeOnly = ran(1, true, { what: "src/id.js exports newId() returning a string", command: "node .agentic-check-1.cjs", code: "const assert = require('assert');\nconst id = require('./src/id');\nassert(typeof id.newId() === 'string');\n", files: ["src/id.js"] });
+    const uncovered = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId generating a UUID", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [ran(2, true, { what: "the module loads", code: "require('./src/id');", files: ["src/id.js"] })], gives: [give] });
+    expect(uncovered.gives).toEqual([{ ...give, covered: false }]);
+    expect(claimOf(uncovered)).toMatchObject({ level: "partly_verified", status: "unverified" });
+    expect(claimOf(uncovered).bar).toMatch(/what the new code gives \(newId\(\)\) was checked by reading only/);
+    // Run 61: the check called newId() and asserted a string, the reader wrote "a UUID" from the report.
+    const unread = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId generating a UUID", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give] });
+    expect(unread.gives).toEqual([{ ...give, covered: false }]);
+    expect(claimOf(unread).level).toBe("partly_verified");
+    // A reader that copied the value and judged it has still only read it: the bar stays off green (run 62 read 32 hex characters as a UUID with the value in view).
+    const copied = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: `newId() gives ${give.now}, 24 hex characters: a UUID has 32 in five groups`, met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give] });
+    expect(copied.gives).toEqual([{ ...give, covered: false }]);
+    expect(claimOf(copied).level).toBe("partly_verified");
+    // Run 62: the reader named the call and the shape it read from the report, not the value, and the bar went green.
+    const give62 = { what: "newId()", now: '"54b08ce422a380c9f6ae85e5219b0ed5"' };
+    const named = guardVerification({ verdict: "done", verified: "src/id.js adds newId() function generating 32-hex UUID; .agentic-check-1.cjs passed with exit code 0.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId() function generating 32-hex UUID; .agentic-check-1.cjs passed with exit code 0.", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [typeOnly], gives: [give62] });
+    expect(named.gives).toEqual([{ ...give62, covered: false }]);
+    expect(claimOf(named)).toMatchObject({ level: "partly_verified", status: "unverified" });
+    expect(claimOf(named).bar).toMatch(/what the new code gives \(newId\(\)\) was checked by reading only/);
+    // A passing check that asserts the value shows it: a run, not a reading. (slugify's check holds 'hello-world' the same way.)
+    const asserted = ran(3, true, { what: "newId() returns the id", code: `const assert = require('assert');\nconst { newId } = require('./src/id');\nassert.strictEqual(newId(), ${give.now.replace(/"/g, "'")});\n`, files: ["src/id.js"] });
+    const covered = guardVerification({ verdict: "done", verified: "newId is in src/id.js.", missing: [], parts: [{ asked: "newId() returns a UUID", found: "src/id.js adds newId", met: true }] }, { checks: [], tasks: [done], drafts: DRAFTS, acceptance: [asserted], gives: [give] });
+    expect(covered.gives).toEqual([{ ...give, covered: true }]);
+    expect(claimOf(covered).level).toBe("verified");
+  });
+
+  it("marks a result where the only thing left is a check its sub-agent already spent its fix rounds on, with the drafts accepted by a review (runs 51 and 53)", () => {
+    const drafted: VerifyTask = { ...done, files: ["src/text.js"], accepted: true };
+    const v = unmetVerification({ checks: [pass("lint")], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] });
+    // Still not verified, and the check is still named as what is left: only the fix-up round is not started.
+    expect(v.verified).toBe(false);
+    expect(v.missing).toEqual([expect.stringMatching(/^Make check 1 pass/)]);
+    expect(v.onlySpentChecks).toBe(true);
+    expect(claimOf(v)).toMatchObject({ level: "not_verified", status: "partial", bar: "Finished, but not verified: 1 thing(s) still left." });
+  });
+
+  it("does not mark it when the sub-agent still has fix rounds, when no review accepted, or when anything else is left", () => {
+    const drafted: VerifyTask = { ...done, files: ["src/text.js"], accepted: true };
+    const failed: CheckResult = { name: "test", passed: false, code: 1, output: "1 failing", durationMs: 1 };
+    const flag = (ctx: Parameters<typeof unmetVerification>[0]) => unmetVerification(ctx).onlySpentChecks;
+    // The check was not left unmet by a sub-agent: it fails only on all drafts together.
+    expect(flag({ checks: [], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false)] })).toBeUndefined();
+    // Nobody read the drafts (reviews are off), or the review did not accept them.
+    expect(flag({ checks: [], tasks: [{ ...done, files: ["src/text.js"] }], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    expect(flag({ checks: [], tasks: [{ ...done, files: ["src/text.js"], notAccepted: "slugify does not lower-case" }], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    // One drafting task was accepted and another was never reviewed.
+    expect(flag({ checks: [], tasks: [drafted, { ...done, title: "Use it in cli", files: ["src/cli.js"] }], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    // Something else is wrong too: a project check fails, a task did not finish, or a second check is unmet and not spent.
+    expect(flag({ checks: [failed], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    expect(flag({ checks: [], tasks: [drafted, { title: "Use it in cli", status: "failed", summary: "", unfinished: "ran out of steps" }], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
+    expect(flag({ checks: [], tasks: [drafted], drafts: DRAFTS, acceptance: [ran(1, false, { spent: true }), ran(2, false)] })).toBeUndefined();
+    // No task drafted anything.
+    expect(flag({ checks: [], tasks: [{ ...done, accepted: true }], drafts: "", acceptance: [ran(1, false, { spent: true })] })).toBeUndefined();
   });
 
   it("needs no model for that: the facts alone say what is left, with the project's failed checks and unfinished tasks", () => {
