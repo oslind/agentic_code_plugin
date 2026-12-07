@@ -570,7 +570,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.11",
     "@types/picomatch": "^4.0.3",
     "@types/vscode": "~1.90.0",
     "@vscode/vsce": "^3.9.2",
