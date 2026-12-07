@@ -42,7 +42,7 @@ cp -r "$PROJECT" "$WORK/project"
 STARTED="$(date -u +%FT%TZ)"
 T0=$(date +%s)
 set +e
-( cd "$WORK/project" && timeout "${LIMIT_MIN}m" claude "${ARGS[@]}" ) > "$ATTEMPT/claude-output.json" 2> "$ATTEMPT/claude-stderr.log"
+( cd "$WORK/project" && timeout "${LIMIT_MIN}m" claude "${ARGS[@]}" < /dev/null ) > "$ATTEMPT/claude-output.json" 2> "$ATTEMPT/claude-stderr.log"
 CODE=$?
 set -e
 T1=$(date +%s)
