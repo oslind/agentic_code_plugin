@@ -575,7 +575,7 @@
     "@types/vscode": "~1.90.0",
     "@vscode/vsce": "^3.9.2",
     "eslint": "^9.0.0",
-    "typescript": "^5.8.0",
+    "typescript": "^7.0.2",
     "typescript-eslint": "^8.0.0",
     "vitest": "^4.1.12"
   },
