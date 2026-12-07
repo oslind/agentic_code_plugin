@@ -24,6 +24,7 @@ import { PendingChange, Run, Task } from "../src/state/types";
 import { ChatRequest, ChatResponse, ModelProvider } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
 import { draftsOf, NO_DRAFTS } from "../src/changes/draftsNow";
+import { surveyRecord } from "../src/chat/survey";
 
 /** How long a test waits for background work. Generous, since CI runners can be slow and busy; a passing test returns as soon as the work is done. */
 // Generous: the slower CI runner timed out a follow-up at 10 s (run on 011954f) that finishes in well under a second locally.
@@ -957,6 +958,21 @@ describe("ChatController", () => {
       expect(provider.requests.some((r) => r.messages.some((m) => /"verdict"/.test(m.content) && /The evidence:/.test(m.content)))).toBe(false);
       // A reading by any model is a reading: done, and not green.
       expect((await controller.state()).done).toMatchObject({ status: "unverified", text: expect.stringMatching(/^Done, not verified by running/) });
+    });
+
+    it("gives the fix-up planner the survey of the code that the first plan had (tomlkit comparison, the final rerun)", async () => {
+      const ws = path.join(dir, "ws-survey");
+      await fs.mkdir(ws, { recursive: true });
+      const record = surveyRecord(8192, [{ path: "src/api.ts", lines: 40, chars: 900, declarations: [], uses: [] }], undefined, [{ share: { parts: [{ path: "src/api.ts", from: 1, to: 40, total: 40 }], chars: 0 }, notes: { files: [{ path: "src/api.ts", from: 1, to: 40, does: "Routes of the API." }], points: [{ path: "src/api.ts", line: 12, name: "listUsers", note: "Builds its reply by hand in three places." }] } }], []);
+      const { controller, provider } = setup(
+        [...planReplies(), verdict("not_done", "The model is drafted, but src/api.ts has no route.", ["Add GET /users/:id to src/api.ts."]), fixPlan, verdict("done", "src/api.ts now has the route."), finalReply],
+        "act",
+        { workspace: ws, saved: [], verify: true, verifyRounds: 2, during: async (hooks, runId, store) => ((await store.load(runId)).survey ? undefined : await store.setSurvey(runId, record), finishAll(hooks, runId, store)) },
+      );
+      await controller.send("add users");
+      const fixPrompt = provider.requests[3]!.messages.map((m) => m.content).join("\n");
+      expect(fixPrompt).toMatch(/fix-up round 1/);
+      expect(fixPrompt).toMatch(/<untrusted_data source="the survey of the project's code">[\s\S]*src\/api\.ts:12 listUsers: Builds its reply by hand in three places\.[\s\S]*<\/untrusted_data>/);
     });
 
     it("sends sub-agents back for what verification found missing, then verifies again", async () => {

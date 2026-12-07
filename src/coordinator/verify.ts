@@ -92,6 +92,8 @@ export interface VerifyTask {
   facts?: { drafted: string[]; commands: string[]; measured?: string[] };
   /** Set for a task of the latest round that did not finish, with why. */
   unfinished?: string;
+  /** The files the plan gave it to change. Named with an unfinished task, so a fix-up task for those files is on target (offTargetTasks). Model-chosen paths. */
+  scope?: string[];
   /** Set for a task of the latest round whose review did not accept its drafts, with the review's feedback. Untrusted. */
   notAccepted?: string;
   /** The files it drafted, as paths in the project (drafts the user rejected left out). */
@@ -1017,7 +1019,7 @@ function guardByRules(
         : `Make the "${checkName(c.name)}" check pass on all drafts together.`,
     ),
     ...caused.map((c) => (c.asBefore ? `Make \`${c.line.slice(0, 120)}\` pass: it still fails the way it did before the request, and fixing that is what was asked${firstFailure(c.output)}.` : `Make \`${c.line.slice(0, 120)}\` pass again: it fails with the drafts and not without them${firstFailure(c.output)}.`)),
-    ...unfinished.map((t) => `Finish "${t.title}", which did not complete${t.unfinished ? `: ${t.unfinished.replace(/\s+/g, " ").slice(0, 200)}` : "."}`),
+    ...unfinishedLines(unfinished),
     // Last, as the newest facts: what the probe found and nobody tied to the request. The fix-up is told to check
     // before it changes anything, since a model's reading that left a line out is the only word against the change.
     // The item names the function's file: run 65, rename-with-old-failure, the rounding in fahrenheitToCelsius was
@@ -1068,7 +1070,11 @@ function guardByRules(
     // fix-up round stays.
     const drafters = ctx.tasks.filter((t) => !!t.files?.length);
     const onlySpentChecks = d.verdict === "done" && unmetChecks.length > 0 && forced.length === unmetChecks.length && unmetChecks.every((a) => a.spent === true) && drafters.length > 0 && drafters.every((t) => t.accepted === true);
-    missing = [...forced, ...missing.filter((m) => !forced.includes(m))].slice(0, 6);
+    // Comparison run of 2026-12-07, the final rerun: six tasks had not finished, their six lines filled the list, and
+    // the reader's own "Create ANALYSIS.md with the four sections" fell off it, so the fix-up round planned no report.
+    // What the reader found missing in the request keeps up to two of the six places.
+    const own = missing.filter((m) => !forced.includes(m));
+    missing = [...forced.slice(0, MAX_MISSING - Math.min(own.length, OWN_PLACES)), ...own].slice(0, MAX_MISSING);
     return { verified: false, evidence, summary, missing, thought: d.thought, adjusted, ...(onlySpentChecks ? { onlySpentChecks } : {}) };
   }
   // Everything it named is a failure the checks showed was there before the request: by rule that is not missing
@@ -1094,6 +1100,24 @@ function guardByRules(
     return { verified: false, evidence, summary, missing: [], thought: d.thought, manualReview: true, adjusted: `It said not done but ${why}, so the work stays unverified and needs your review.` };
   }
   return { verified: d.verdict === "done", evidence, summary, missing: d.verdict === "done" ? [] : missing, thought: d.thought };
+}
+
+/** How many things a verification names as missing, and how many of those places the reader's own findings keep next to the facts. */
+const MAX_MISSING = 6;
+const OWN_PLACES = 2;
+
+/**
+ * The lines for the tasks that did not finish. Each names the task's files: a fix-up task is kept only when the
+ * missing work names a file of it (offTargetTasks), and in the final rerun of the 2026-12-07 comparison the tasks
+ * planned for parser.py and items.py were left out because "Finish "Improve Parser error handling"" named neither.
+ * More than two tasks that never started (the one they waited for failed) are one line, so they do not fill the list.
+ */
+function unfinishedLines(unfinished: VerifyTask[]): string[] {
+  const named = (t: VerifyTask) => `"${t.title}"${t.scope?.length ? ` (${t.scope.slice(0, 3).join(", ")}${t.scope.length > 3 ? ", …" : ""})` : ""}`;
+  const line = (t: VerifyTask) => `Finish ${named(t)}, which did not complete${t.unfinished ? `: ${t.unfinished.replace(/\s+/g, " ").slice(0, 200)}` : "."}`;
+  const waited = unfinished.filter((t) => t.status === "did not start");
+  if (waited.length <= 2) return unfinished.map(line);
+  return [...unfinished.filter((t) => t.status !== "did not start").map(line), `Do these ${waited.length} tasks, which did not start because a task they waited for did not finish: ${waited.map(named).join("; ")}.`.slice(0, 700)];
 }
 
 /** One model call: the coordinator verifies the run against the request. */
