@@ -334,6 +334,13 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       if (!names.length || !files.length) return undefined;
       return agent({ text: `Checked by rule: my task names ${names.map((n) => `\`${n}\``).join(", ")}, which ${files.join(", ")} ${files.length === 1 ? "does" : "do"} not have. I was told so and will look for what is really there.`, tag: "names" });
     }
+    case "share_split": {
+      // A survey reader whose reply could not be used reads its part again as two halves (survey.splitShare). The
+      // halves are named by the extension (paths and line numbers); the model's unusable reply is not shown.
+      const halves = Array.isArray(data.halves) ? data.halves.filter((h): h is string[] => Array.isArray(h) && h.every((x) => typeof x === "string")) : [];
+      if (halves.length !== 2) return undefined;
+      return agent({ text: `My reply for my part could not be used, so I read it again as two halves: first ${halves[0]!.join("; ")}, then ${halves[1]!.join("; ")}.`, tag: "read again" });
+    }
     case "starts_after_failure": {
       // By rule (state/taskStore.needsWhatFailed): the tasks planned before this one failed, no file they were to
       // create is missing, and this task names nothing they were to add. Only the count is shown: the titles are

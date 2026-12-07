@@ -21,9 +21,9 @@ import { Conversation } from "./types";
 import { resumableTasks, resumeState } from "../state/resume";
 import { ChatHost } from "./host";
 import { ChatSession } from "./session";
-import { dealShares, digest, digestChars, notesText, partName, readerBrief, readerOverhead, readShare, Share, ShareNotes, shareTitle, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyRecord } from "./survey";
+import { CODE_RATE_WHEN_UNKNOWN, splitShare, dealShares, digest, digestChars, measureCodeRate, notesText, partName, readerBrief, readerOverhead, readShare, Share, ShareNotes, shareChars, shareTitle, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyRecord } from "./survey";
 import { measureProject } from "../context/facts";
-import { tokenRate } from "../context/budget";
+import { StructuredOutputError } from "../llm/structured";
 import { DoneBar } from "./viewState";
 import { clip, clipLine, describePlan, isUnstarted, plural, title } from "./helpers";
 import { learnedSoFar, ownRequest, runScope, userMessagesOf, userRequestOf } from "./scope";
@@ -718,7 +718,12 @@ export class RunLoop {
     const questions = researchQuestions(turn, this.host.delegationLimits().maxResearchers);
     const brief = readerBrief(questions, asked);
     const window = provider.contextWindow;
-    const { shares, left } = dealShares(facts.files, texts, Math.floor(shareTokens(window, readerOverhead(brief)) * tokenRate()), surveyReaderLimit(this.host.delegationLimits().surveyReaders));
+    // The parts are sized by how this model counts this project's code, measured with one short call (survey.ts).
+    this.s.busy = "Measuring how the model counts the project's code…";
+    this.s.changed();
+    const rate = await measureCodeRate(provider, facts.files, texts, signal);
+    this.host.log("info", rate !== undefined ? `Survey: the model counts about ${rate.toFixed(2)} characters of this project's code per token (measured with one short call), and the readers' parts are sized by that.` : `Survey: the model server gave no token count to measure the code by, so the readers' parts are sized at ${CODE_RATE_WHEN_UNKNOWN} characters per token.`);
+    const { shares, left } = dealShares(facts.files, texts, shareChars(window, readerOverhead(brief), rate), surveyReaderLimit(this.host.delegationLimits().surveyReaders));
     const run = await this.tasks.createRun(turn.request.trim() || questions.join(" "), c.workspaceRoot, "research");
     this.s.runOwner.set(run.id, c.id);
     await this.conversations.update(c.id, (x) => x.runIds.push(run.id));
@@ -758,15 +763,44 @@ export class RunLoop {
         const share = shares[i]!;
         try {
           let thinking: string | undefined;
-          const { notes } = await readShare(this.s.agentProvider(provider, run.id, task.id), share, texts, byPath, brief, {
-            signal,
-            onThinking: (x) => (thinking = x),
-            onAttempt: (n, err) => n > 0 && this.host.log("warn", `Reader "${task.title}" retry ${n}: ${err}`),
-          });
-          results[i]!.notes = notes;
-          const summary = notesText(share, notes);
+          const read = async (sh: Share) =>
+            (
+              await readShare(this.s.agentProvider(provider, run.id, task.id), sh, texts, byPath, brief, {
+                signal,
+                onThinking: (x) => (thinking = x),
+                onAttempt: (n, err) => n > 0 && this.host.log("warn", `Reader "${task.title}" retry ${n}: ${err}`),
+              })
+            ).notes;
+          let got: { share: Share; notes?: ShareNotes }[];
+          try {
+            got = [{ share, notes: await read(share) }];
+          } catch (err) {
+            // A reader whose reply could not be used reads its part again as two halves (survey.splitShare). In the
+            // final rerun of the 2026-12-07 comparison three readers gave nothing twice, and 1,431 lines went unread.
+            const halves = !signal.aborted && err instanceof StructuredOutputError ? splitShare(share, texts, byPath) : undefined;
+            if (!halves) throw err;
+            await this.tasks.log({ runId: run.id, taskId: task.id, type: "share_split", message: `Its reply could not be used (${(err as Error).message.replace(/\s+/g, " ").slice(0, 200)}), so it reads its part again as two halves: ${halves.map((h) => h.parts.map(partName).join("; ")).join(" | ")}`, data: { halves: halves.map((h) => h.parts.map(partName)) } });
+            got = [];
+            let last: unknown = err;
+            for (const half of halves) {
+              try {
+                got.push({ share: half, notes: await read(half) });
+              } catch (e) {
+                if (signal.aborted) throw e;
+                last = e;
+                got.push({ share: half });
+              }
+            }
+            if (got.every((g) => !g.notes)) throw last;
+          }
+          // The first result takes this reader's place; a second half is one more result of the survey.
+          results[i] = got[0]!;
+          results.push(...got.slice(1));
+          const readParts = got.filter((g) => g.notes).flatMap((g) => g.share.parts);
+          const unreadParts = got.filter((g) => !g.notes).flatMap((g) => g.share.parts);
+          const summary = [...got.filter((g) => g.notes).map((g) => notesText(g.share, g.notes!)), ...(unreadParts.length ? [`Not read (its reply for these lines could not be used): ${unreadParts.map(partName).join("; ")}.`] : [])].join("\n\n");
           // The lines were in its prompt: counted as read the way a read_file result is.
-          await this.tasks.log({ runId: run.id, taskId: task.id, type: "files_read", message: share.parts.map((p) => p.path).join(", "), data: { reads: share.parts.map((p) => ({ path: p.path, from: p.from, to: p.to, total: p.total })), survey: true } });
+          await this.tasks.log({ runId: run.id, taskId: task.id, type: "files_read", message: readParts.map((p) => p.path).join(", "), data: { reads: readParts.map((p) => ({ path: p.path, from: p.from, to: p.to, total: p.total })), survey: true } });
           await this.tasks.log({ runId: run.id, taskId: task.id, type: "tool_call", message: "finish", data: { call: { tool: "finish", summary }, thinking: clip(thinking) } });
           await this.tasks.updateTask(run.id, task.id, { summary, changedFiles: [] });
           await this.tasks.setStatus(run.id, task.id, "done");

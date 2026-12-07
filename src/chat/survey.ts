@@ -13,7 +13,7 @@
  * It adds one model call per part, so it runs only when the user's own settings turn it on.
  */
 import { z } from "zod";
-import { estimateTokens, stepReplyReserve, tokenRate } from "../context/budget";
+import { CUT_PROMPT_RATE, estimateTokens, stepReplyReserve, tokenRate } from "../context/budget";
 import { Declaration, FileFacts, isTestPath, measuredLines } from "../context/facts";
 import { escapeRegExp } from "../context/outline";
 import { DATA_REMINDER, DATA_RULE, toolDataBlock } from "../context/untrusted";
@@ -25,8 +25,12 @@ export type SurveyMode = "off" | "coordinator" | "always";
 
 /** Most tokens of code in one reader's prompt, however large the window: my judgement, not measured, that notes on more get thin. */
 export const MAX_SHARE_TOKENS = 12_000;
-/** Readers one survey may use unless the user's settings say otherwise, and the most they can say. */
-export const DEFAULT_SURVEY_READERS = 40;
+/**
+ * Readers one survey may use unless the user's settings say otherwise, and the most they can say. 60 since the parts
+ * are sized by how the model counts code (shareChars): a part holds about two thirds of what it held when 40 was
+ * chosen, so the same amount of code needs half as many readers again.
+ */
+export const DEFAULT_SURVEY_READERS = 60;
 export const MAX_SURVEY_READERS = 200;
 /** Points one reader may give. */
 export const MAX_POINTS = 8;
@@ -61,6 +65,72 @@ const WINDOW_WHEN_UNKNOWN = 32768;
 export function shareTokens(contextWindow: number, promptTokens: number): number {
   const w = contextWindow > 0 ? contextWindow : WINDOW_WHEN_UNKNOWN;
   return Math.max(600, Math.min(MAX_SHARE_TOKENS, w - stepReplyReserve(w) - promptTokens - Math.ceil(w * 0.05)));
+}
+
+/**
+ * Characters of code per token assumed for a reader's part when the server gives no count to measure by. Code shown
+ * with line numbers is short words, indentation and punctuation, and counts far more tokens than prose of the same
+ * length.
+ */
+export const CODE_RATE_WHEN_UNKNOWN = 2.5;
+/** What is kept back of a measured rate: the sample is a few slices, and some files are denser than they are. */
+const RATE_MARGIN = 0.9;
+const SAMPLE_FILES = 4;
+const SAMPLE_CHARS_PER_FILE = 1500;
+const MIN_SAMPLE = 1500;
+
+/** Slices from the middle of the largest code files and the largest test files, as a reader is shown them. */
+export function codeSample(facts: FileFacts[], texts: ReadonlyMap<string, string>): string {
+  const largest = (tests: boolean) => facts.filter((f) => texts.has(f.path) && isTestPath(f.path) === tests).sort((a, b) => b.lines - a.lines || a.path.localeCompare(b.path));
+  const code = largest(false);
+  const tests = largest(true);
+  const picked = [...code.slice(0, Math.max(SAMPLE_FILES - Math.min(2, tests.length), 2)), ...tests.slice(0, 2)].slice(0, SAMPLE_FILES);
+  return picked
+    .map((f) => {
+      const lines = linesOf(texts.get(f.path)!);
+      const out: string[] = [];
+      let used = 0;
+      for (let n = Math.floor(lines.length / 3) + 1; n <= lines.length && used < SAMPLE_CHARS_PER_FILE; n++) {
+        const line = numbered(n, lines[n - 1]!);
+        out.push(line);
+        used += line.length + 1;
+      }
+      return out.join("\n");
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * How many characters of this project's code, shown as a reader gets it, this model counts as one token: one short
+ * call with a sample of the code and a reply of one token, read from the server's own count of the prompt.
+ *
+ * Comparison run of 2026-12-07, the final rerun: the parts were sized at 3.5 characters per token, the rate the
+ * prompts before them had shown. tomlkit's code with its line numbers ran at 2.45, so readers' prompts reached
+ * 8,133 of 8,192 tokens, 13 replies were cut off for want of room and 3 of 34 readers gave nothing. A part is
+ * sized by what was measured on the code itself. Undefined when the server reports no usable count.
+ */
+export async function measureCodeRate(provider: ModelProvider, facts: FileFacts[], texts: ReadonlyMap<string, string>, signal?: AbortSignal): Promise<number | undefined> {
+  const sample = codeSample(facts, texts);
+  if (sample.length < MIN_SAMPLE) return undefined;
+  const system = "This is a count of tokens only. Reply with the one word OK.";
+  try {
+    const reply = await provider.chat({ messages: [{ role: "system", content: system }, { role: "user", content: sample }], maxTokens: 1, noThinking: true, temperature: 0, signal });
+    const tokens = reply.promptTokens;
+    if (!(typeof tokens === "number" && tokens > 0)) return undefined;
+    const rate = (sample.length + system.length) / tokens;
+    // Outside this, the count is not of this text (a cached prompt, a template's own tokens).
+    return rate >= 1 && rate <= CUT_PROMPT_RATE ? rate : undefined;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return undefined;
+  }
+}
+
+/** Characters of code as shown that one part may hold: the tokens a reader has for code, by the rate measured on this code, or by a careful guess. */
+export function shareChars(contextWindow: number, promptTokens: number, measured: number | undefined): number {
+  const rate = Math.min(tokenRate(), measured !== undefined ? measured * RATE_MARGIN : CODE_RATE_WHEN_UNKNOWN);
+  return Math.floor(shareTokens(contextWindow, promptTokens) * rate);
 }
 
 const LONG_LINE = 400;
@@ -137,6 +207,38 @@ function cutBefore(declarations: Declaration[], lines: string[], start: number, 
   // Decorators and comments right above a declaration go with it.
   while (line - 1 > half && /^\s*(@|#|\/\/|\/\*|\*)/.test(lines[line - 2] ?? "")) line--;
   return line;
+}
+
+/** Fewest lines a part must have to be read again as two halves. */
+const MIN_SPLIT_LINES = 40;
+
+/**
+ * A part as two halves, for a reader whose reply could not be used: a model that has too much in front of it, or
+ * too much to say about it, gets half as much. Several files are divided between the halves by their lines; one
+ * file is cut where a function or class begins nearest its middle, else at the middle. Undefined for a part too
+ * small to halve.
+ */
+export function splitShare(share: Share, texts: ReadonlyMap<string, string>, facts: ReadonlyMap<string, FileFacts>): [Share, Share] | undefined {
+  const size = (p: SharePart) => p.to - p.from + 1;
+  const total = share.parts.reduce((n, p) => n + size(p), 0);
+  if (total < MIN_SPLIT_LINES) return undefined;
+  const chars = (parts: SharePart[]) => parts.reduce((n, p) => n + (texts.has(p.path) ? partText(p, texts.get(p.path)!).length + 1 : 0), 0);
+  const make = (a: SharePart[], b: SharePart[]): [Share, Share] => [{ parts: a, chars: chars(a) }, { parts: b, chars: chars(b) }];
+  // The part in which the middle line falls.
+  let before = 0;
+  const at = share.parts.findIndex((p) => (before += size(p)) > total / 2);
+  const mid = share.parts[at]!;
+  const head = share.parts.slice(0, at);
+  const tail = share.parts.slice(at + 1);
+  const linesBefore = before - size(mid);
+  // The middle falls near the edge of a file: the files are divided there, and none is cut.
+  if (head.length && total / 2 - linesBefore < size(mid) * 0.25) return make(head, [mid, ...tail]);
+  if (tail.length && before - total / 2 < size(mid) * 0.25) return make([...head, mid], tail);
+  if (size(mid) < 2) return undefined;
+  const want = mid.from + Math.max(1, Math.round(total / 2 - linesBefore));
+  const starts = (facts.get(mid.path)?.declarations ?? []).map((d) => d.line).filter((l) => l > mid.from && l <= mid.to && Math.abs(l - want) <= size(mid) * 0.25);
+  const cut = starts.length ? starts.reduce((best, l) => (Math.abs(l - want) < Math.abs(best - want) ? l : best)) : Math.min(mid.to, Math.max(mid.from + 1, want));
+  return make([...head, { ...mid, to: cut - 1 }], [{ ...mid, from: cut }, ...tail]);
 }
 
 /** "tomlkit/items.py lines 1-420 of 2664", or the path alone for a whole file. */

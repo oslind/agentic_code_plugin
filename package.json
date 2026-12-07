@@ -384,12 +384,12 @@
             "Every time researchers are sent for a new message, every line is read first."
           ],
           "default": "off",
-          "markdownDescription": "Reads the whole code before the work, for requests about the project as a whole. The extension measures the code, deals it out in parts that fit the model's context window, and gives each part to a reader: a model call that has those lines in its prompt, no tools, and writes notes. So the number of readers follows the size of the code and the window (about 27 for 12,000 lines at 8,192 tokens, 13 at 32,768), every line is read exactly once, and anything that was not read is said. The notes are checked against the lines by rule and given to the planner and the sub-agents. It adds one model call per part, so it is off by default. Read from your user settings only: a project's `.vscode/settings.json` cannot change it.",
+          "markdownDescription": "Reads the whole code before the work, for requests about the project as a whole. The extension measures the code, deals it out in parts that fit the model's context window, and gives each part to a reader: a model call that has those lines in its prompt, no tools, and writes notes. So the number of readers follows the size of the code, the window and how the model counts code, which one short call measures first (about 50 for 12,000 lines of Python at 8,192 tokens, 20 at 32,768), every line is read exactly once, and anything that was not read is said. The notes are checked against the lines by rule and given to the planner and the sub-agents. It adds one model call per part (two more for a part whose notes could not be used, which is read again as two halves), so it is off by default. Read from your user settings only: a project's `.vscode/settings.json` cannot change it.",
           "scope": "machine"
         },
         "agentic.delegation.surveyReaders": {
           "type": "number",
-          "default": 40,
+          "default": 60,
           "minimum": 1,
           "maximum": 200,
           "markdownDescription": "Most readers one survey may use (see `agentic.delegation.survey`). The code is read before its tests; parts that are left over are not read, and the answer says which. Read from your user settings only.",
