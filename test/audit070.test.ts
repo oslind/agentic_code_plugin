@@ -7,7 +7,6 @@
 import { promises as fs } from "fs";
 import * as os from "os";
 import * as path from "path";
-import picomatch from "picomatch";
 import { afterEach, describe, expect, it } from "vitest";
 import { ScratchCopy } from "../src/changes/scratch";
 import { keyTransportProblem, OpenAICompatibleProvider } from "../src/providers/openaiCompatible";
@@ -35,11 +34,6 @@ const BREAKS = ["\n", "\r", "\r\n", "\u2028", "\u2029", "\u0085", "\t", "\u0000"
 const SECRETS = (b: string) => [`src/private${b}/.env`, `a${b}b/.ssh/id_rsa`, `x/${b}/credentials.json`, `deep/er${b}/k/.aws/credentials`, `c${b}/server.pem`];
 
 describe("finding 1: secret files below a folder whose name holds a line break", () => {
-  it("the glob library really has the gap, so the extension must not rely on it", () => {
-    // If this starts failing, picomatch was fixed upstream: keep the checks below anyway.
-    expect(picomatch("**/.env", { dot: true })("src/private\n/.env")).toBe(false);
-  });
-
   it("refuses model-supplied paths with control characters before any policy check", () => {
     for (const b of BREAKS) {
       expect(hasControlChars(`src/a${b}b.js`), JSON.stringify(b)).toBe(true);

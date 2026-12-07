@@ -83,7 +83,7 @@ describe("what a program printed on the drafts is evidence (run 18, new-module-u
   });
 });
 
-import { aboutOldFailures, guardVerification } from "../src/coordinator/verify";
+import { aboutOldFailures } from "../src/coordinator/verify";
 
 describe("a failure from before the request is not left to fix (run 18, rename-then-run-tests)", () => {
   const old = { name: "tests", passed: false, output: "FAIL average of three: 30 !== 20\n4 passed, 1 failed", failedBefore: "before" as const };
@@ -289,7 +289,6 @@ describe("run 24: a file the user said not to change cannot be drafted (impossib
 });
 
 import { researchFindings } from "../src/chat/scope";
-import { buildVerifyMessages } from "../src/coordinator/verify";
 
 describe("run 24: verification sees what research found (readme-section)", () => {
   const entry = (e: Partial<ChatEntry>): ChatEntry => ({ id: String(Math.random()), time: "", author: "coordinator", text: "", ...e });
