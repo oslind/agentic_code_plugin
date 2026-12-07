@@ -298,7 +298,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
 async function samePathHint(ctx: ToolContext, p: string): Promise<string> {
   const base = p.split("/").pop()!;
   const found = (await ctx.sandbox.listFiles(`**/${base}`, 5).catch(() => [] as string[])).filter((f) => f !== p);
-  return found.length ? ` The project has ${found.join(", ")}: use that path. Never report a file as missing before you have tried it.` : "";
+  return found.length ? ` The project has ${found.map(safeFileName).join(", ")}: use that path. Never report a file as missing before you have tried it.` : "";
 }
 
 /** loadWarning(), plus names the draft takes from a project module that does not export them (read through the sandbox). */

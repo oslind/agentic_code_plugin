@@ -1,5 +1,6 @@
 import { isHeldTestChange } from "../changes/testGuard";
-import { matchesAny, normalizeWorkspacePath } from "./paths";
+import { hasControlChars, matchesAny, normalizeWorkspacePath } from "./paths";
+import { safeFileName } from "../context/untrusted";
 import { ToolCall } from "./protocol";
 import { commandLeavesProject } from "./commandGuard";
 import { addsPackage, isKept } from "../context/userRules";
@@ -289,12 +290,25 @@ function matchesNoCase(p: string, globs: string[]): boolean {
   return matchesAny(m, globs, { nocase: true }) || matchesAny(p, globs, { nocase: true });
 }
 
-/** Whether a workspace-relative path may hold secrets. Such files are never read, searched, copied to the scratch copy or written. */
+/**
+ * Whether a workspace-relative path may hold secrets. Such files are never read, searched, copied to the scratch copy or written.
+ * A path with a control character counts as secret whatever its name (fail closed): glob matching cannot be trusted
+ * with one (external audit of 0.7.0, finding 1), so a file in a folder whose name holds a line break is never read,
+ * listed or copied, even when it is not a secret.
+ */
 export function isSecretPath(path: string): boolean {
+  if (hasControlChars(path)) return true;
   const p = normalizeWorkspacePath(path);
   if (!p) return false;
   if (extraSecrets.length && matchesNoCase(p, extraSecrets)) return true;
   return matchesNoCase(p, SECRET) && !matchesAny(p, SECRET_EXCEPTIONS, { nocase: true });
+}
+
+/** Why a path was refused, with the path escaped so a line break in it cannot start a line of its own. */
+function badPath(raw: string, outside = "is outside the workspace"): string {
+  return hasControlChars(raw)
+    ? `'${safeFileName(raw)}' contains a line break or another control character. Such paths are never read or written.`
+    : `'${raw}' ${outside}`;
 }
 
 export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecision {
@@ -335,7 +349,7 @@ export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecisio
     case "search": {
       const glob = call.glob;
       if (glob !== undefined && !normalizeWorkspacePath(glob)) {
-        return { verdict: "deny", reason: `'${glob}' must be a relative glob inside the workspace` };
+        return { verdict: "deny", reason: badPath(glob, "must be a relative glob inside the workspace") };
       }
       return { verdict: "allow" };
     }
@@ -345,14 +359,14 @@ export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecisio
       if (!paths.length) return { verdict: "deny", reason: "read_files needs at least one file path" };
       for (const raw of paths) {
         const p = normalizeWorkspacePath(raw);
-        if (!p) return { verdict: "deny", reason: `'${raw}' is outside the workspace` };
+        if (!p) return { verdict: "deny", reason: badPath(raw) };
         if (isSecretPath(p)) return { verdict: "deny", reason: `'${p}' may contain secrets and cannot be read; leave it out` };
       }
       return { verdict: "allow" };
     }
     case "read_file": {
       const p = normalizeWorkspacePath(call.path);
-      if (!p) return { verdict: "deny", reason: `'${call.path}' is outside the workspace` };
+      if (!p) return { verdict: "deny", reason: badPath(call.path) };
       if (isSecretPath(p)) {
         return { verdict: "deny", reason: `'${p}' may contain secrets and cannot be read` };
       }
@@ -362,7 +376,7 @@ export function checkToolCall(call: ToolCall, ctx: PolicyContext): PolicyDecisio
     case "replace_in_file":
     case "insert_lines": {
       const p = normalizeWorkspacePath(call.path);
-      if (!p) return { verdict: "deny", reason: `'${call.path}' is outside the workspace` };
+      if (!p) return { verdict: "deny", reason: badPath(call.path) };
       if (isProtectedPath(p)) return { verdict: "deny", reason: `'${p}' is protected` };
       if (ctx.keep?.length && isKept(p, ctx.keep)) {
         return { verdict: "deny", reason: `The user said not to change '${p}'. That rule comes from the user and no task can lift it.${KEPT_FILE}` };

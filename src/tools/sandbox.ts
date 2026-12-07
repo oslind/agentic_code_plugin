@@ -1,12 +1,15 @@
 import { constants, promises as fs } from "fs";
 import * as path from "path";
 import picomatch from "picomatch";
-import { normalizeWorkspacePath } from "./paths";
+import { hasControlChars, normalizeWorkspacePath } from "./paths";
+import { safeFileName } from "../context/untrusted";
 import { isProtectedPath, isSecretPath, isSensitivePath } from "./policy";
 
 export class SandboxError extends Error {
   constructor(message: string) {
-    super(message);
+    // Messages name paths, and a path can hold a line break: escaped like any file name shown to a model, so a
+    // name cannot start a line of its own in a tool result.
+    super(safeFileName(message));
     this.name = "SandboxError";
   }
 }
@@ -91,7 +94,7 @@ export class WorkspaceSandbox implements ProjectFiles {
   private lexical(relPath: string): string {
     const normal = normalizeWorkspacePath(relPath);
     if (!normal) {
-      throw new SandboxError(`'${relPath}' is outside the workspace`);
+      throw new SandboxError(hasControlChars(relPath) ? `'${relPath}' contains a line break or another control character and is never read or written` : `'${relPath}' is outside the workspace`);
     }
     return path.join(this.root, ...normal.split("/"));
   }
@@ -245,7 +248,8 @@ export class WorkspaceSandbox implements ProjectFiles {
         if (e.isDirectory()) {
           if (!SKIP_DIRS.has(e.name)) await walk(childAbs, childRel);
         } else if (e.isFile()) {
-          if (match(childRel)) out.push(childRel);
+          // Second audit of 0.7.0, F6: secret files are left out by name too, so their names never reach a model.
+          if (match(childRel) && !isSecretPath(childRel)) out.push(childRel);
         } else if (e.isSymbolicLink()) {
           const real = await fs.realpath(childAbs).catch(() => undefined);
           // A link to a secret file is left out, like the secret file itself would be unreadable.
@@ -260,7 +264,7 @@ export class WorkspaceSandbox implements ProjectFiles {
           }
           if (!stat?.isFile() || !match(childRel)) continue;
           if (!this.contains(real)) onSkipped?.(childRel, "it links to a file outside the project");
-          else if (!isSecretPath(this.relative(real))) out.push(childRel);
+          else if (!isSecretPath(childRel) && !isSecretPath(this.relative(real))) out.push(childRel);
         }
       }
     };
