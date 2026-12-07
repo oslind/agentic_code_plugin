@@ -42,7 +42,8 @@ import * as path from "path";
 import { normalizeWorkspacePath } from "../tools/paths";
 import { DraftsNow, draftsLine, draftsOf, NO_DRAFTS } from "../changes/draftsNow";
 import { COORDINATOR, REMEMBER_NOTE } from "./runApprovals";
-import { digest, digestChars } from "./survey";
+import { digest, digestChars, fittingPlaces } from "./survey";
+import { roomLines, targetRoom } from "../coordinator/targets";
 
 /** Whether a workspace-relative file exists. Never looks outside the workspace. */
 async function fileExists(root: string, rel: string): Promise<boolean> {
@@ -1408,7 +1409,7 @@ export class Verifier {
         // The survey of the code made for this request goes to the fix-up planner as it went to the first plan. In the
         // final rerun of the 2026-12-07 comparison it did not: the round that was to plan "Write ANALYSIS.md" and three
         // code tasks knew nothing of what 34 readers had found, and named whole files.
-        { request: fixUpRequest(userRequest, round, v.missing.length, !!diagnosis), planned: run.request.trim() === userRequest?.trim() ? undefined : run.request, fileTree, project: await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined), learned: [diagnosis, fixUpNotes(v, v.checks ?? [], reports)].filter(Boolean).join("\n\n"), ...(run.survey ? { survey: digest(run.survey, digestChars(provider.contextWindow, 0.2), { pointsFirst: true }) } : {}), maxTasks: Math.min(4, Math.max(1, v.missing.length), this.host.delegationLimits().maxTasks), skills: await this.host.skills?.(workspaceRoot).catch(() => undefined) },
+        { request: fixUpRequest(userRequest, round, v.missing.length, !!diagnosis), planned: run.request.trim() === userRequest?.trim() ? undefined : run.request, fileTree, project: await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined), learned: [diagnosis, fixUpNotes(v, v.checks ?? [], reports)].filter(Boolean).join("\n\n"), ...(run.survey ? { survey: digest(run.survey, digestChars(provider.contextWindow, 0.2), { pointsFirst: true, roomLines: roomLines(targetRoom(provider.contextWindow)) }), fits: fittingPlaces(run.survey, roomLines(targetRoom(provider.contextWindow))) } : {}), maxTasks: Math.min(4, Math.max(1, v.missing.length), this.host.delegationLimits().maxTasks), skills: await this.host.skills?.(workspaceRoot).catch(() => undefined) },
         { signal, onAttempt: (n, err) => n > 0 && this.host.log("warn", `Fix-up plan retry ${n}: ${err}`) },
       );
     } catch (err) {

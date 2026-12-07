@@ -16,7 +16,7 @@ import { z } from "zod";
 import { codeRate, CUT_PROMPT_RATE, estimateTokens, stepReplyReserve, tokenRate } from "../context/budget";
 import { Declaration, FileFacts, isTestPath, measuredLines } from "../context/facts";
 import { escapeRegExp } from "../context/outline";
-import { DATA_REMINDER, DATA_RULE, toolDataBlock } from "../context/untrusted";
+import { DATA_REMINDER, DATA_RULE, safeFileName, toolDataBlock } from "../context/untrusted";
 import { callStructured } from "../llm/structured";
 import { ChatMessage, ModelProvider } from "../providers/types";
 
@@ -310,6 +310,8 @@ export interface Point {
   line: number;
   name: string;
   note: string;
+  /** The last line of the function or class the point names, when it names one that is declared in the reader's lines. */
+  end?: number;
 }
 
 export interface ShareNotes {
@@ -369,8 +371,9 @@ export function checkedNotes(share: Share, texts: ReadonlyMap<string, string>, f
       const want = typeof p.line === "number" && Number.isFinite(p.line) ? p.line : hits[0]!;
       const nearest = (xs: number[]) => xs.reduce((a, b) => (Math.abs(b - want) < Math.abs(a - want) ? b : a));
       const line = declared.length ? nearest(declared.map((d) => d.line)) : nearest(hits);
-      const full = declared.find((d) => d.line === line)?.name ?? name;
-      found = { path: part.path, line, name: full, note };
+      const named = declared.find((d) => d.line === line);
+      const full = named?.name ?? name;
+      found = { path: part.path, line, name: full, note, ...(named && named.end >= named.line ? { end: named.end } : {}) };
       break;
     }
     if (!found) dropped++;
@@ -504,6 +507,15 @@ export interface DigestFocus {
   files?: string[];
   /** For choosing what to change: the measured facts and the points before what each file does. */
   pointsFirst?: boolean;
+  /**
+   * For planning: about how many lines of code one sub-agent can have in front of it while it changes them. A
+   * function or class longer than that is marked as too large for one task as a whole, in the counted list and
+   * in the points, and the points on places that fit come before those on larger ones. Comparison attempt 4: the
+   * planner was told the size in a sentence, took the three longest functions of the counted list for its three
+   * code tasks all the same (194, 120 and 163 lines where about 70 fit), gave the same tasks again when the plan
+   * was sent back for size, and none of the three was finished.
+   */
+  roomLines?: number;
 }
 
 /**
@@ -524,11 +536,19 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
       return `- ${f.path} (${count(f.lines)} lines${f.uses.length ? `; uses ${f.uses.slice(0, 8).join(", ")}${f.uses.length > 8 ? ", …" : ""}` : ""})${said ? `: ${said}` : ""}`;
     });
   if (tests.length) fileLines.push(`- Tests: ${tests.length} file(s), ${count(tests.reduce((n, f) => n + f.lines, 0))} lines (${tests.slice(0, 6).map((f) => f.path).join(", ")}${tests.length > 6 ? ", …" : ""}).`);
+  const size = (p: Point) => (p.end !== undefined ? p.end - p.line + 1 : undefined);
+  // With a room given: a place that fits one sub-agent before one that does not; a point with no size is neither.
+  const tooLarge = (p: Point) => Number(focus.roomLines !== undefined && (size(p) ?? 0) > focus.roomLines);
   const pointLines = [...s.points]
-    .sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)) || Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || a.rank - b.rank || a.share - b.share)
-    .map((p) => `- ${p.path}:${p.line} ${p.name}: ${p.note}`);
+    .sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)) || Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || tooLarge(a) - tooLarge(b) || a.rank - b.rank || a.share - b.share)
+    .map((p) => `- ${p.path}:${p.line} ${p.name}${size(p) !== undefined && size(p)! > 1 ? ` (${count(size(p)!)} lines${tooLarge(p) ? `, ${TOO_LARGE}` : ""})` : ""}: ${p.note}`);
   const filesBlock = { title: "What each file does (readers' notes):", lines: fileLines, what: "file(s)" };
-  const measuredBlock = { title: "Counted by the extension, not by a model:", lines: s.measured, what: "line(s)" };
+  // The longest functions are the first thing a planner reads here, and each of them may be more than one sub-agent can hold.
+  const whole = (line: string) => {
+    const lines = Number(/\(([\d,]+) lines\)$/.exec(line)?.[1]?.replace(/,/g, ""));
+    return focus.roomLines !== undefined && lines > focus.roomLines ? `${line}: ${TOO_LARGE}` : line;
+  };
+  const measuredBlock = { title: "Counted by the extension, not by a model:", lines: s.measured.map(whole), what: "line(s)" };
   const pointsBlock = { title: "Readers' points, each with the line where what it names begins:", lines: pointLines, what: "point(s)" };
   // Each block may use a share of the room that is left when its turn comes; the last one gets all of it.
   const order: [typeof filesBlock, number][] = focus.pointsFirst
@@ -546,6 +566,29 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
     room -= t.used + b.title.length + 2;
   }
   return [head, ...order.filter(([b]) => out.has(b)).map(([b]) => out.get(b)!)].join("\n\n").slice(0, Math.max(maxChars, head.length));
+}
+
+const TOO_LARGE = "too large for one task as a whole";
+
+/**
+ * Places the survey's points name that one sub-agent can have in front of it whole: a function or class of at
+ * most `roomLines` lines, the code before its tests, each reader's first point before anyone's second. For the
+ * planner whose task was too large: something that fits to plan instead.
+ */
+export function fittingPlaces(s: SurveyRecord, roomLines: number, max = 8): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const p of [...s.points].sort((a, b) => Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || a.rank - b.rank || a.share - b.share)) {
+    if (p.end === undefined) continue;
+    const lines = p.end - p.line + 1;
+    const key = `${p.path}:${p.line}`;
+    if (lines < 3 || lines > roomLines || seen.has(key)) continue;
+    seen.add(key);
+    // Outside a fence in the planner's feedback: the name is a declaration's, found in the file by rule, and the path is escaped.
+    out.push(`\`${p.name}\` in ${safeFileName(p.path)}, lines ${p.line}-${p.end} (${count(lines)} lines)`);
+    if (out.length >= max) break;
+  }
+  return out;
 }
 
 /** Characters of digest a prompt with this context window is given: `share` of the window. */

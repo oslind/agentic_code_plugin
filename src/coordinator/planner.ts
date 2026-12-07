@@ -71,6 +71,11 @@ export interface PlanInput {
    * planner once with the measured sizes. Without it nothing is measured.
    */
   project?: Pick<ProjectFiles, "readFile">;
+  /**
+   * Places the survey points at that one sub-agent can hold whole (chat/survey.ts fittingPlaces), as counted
+   * lines of text. Offered in the size send-back as what a task can be planned on instead.
+   */
+  fits?: string[];
   /** Most tasks the plan may have (agentic.delegation.maxTasks). */
   maxTasks?: number;
   /** Skills the planner may give tasks, and its own planning skills. */
@@ -253,7 +258,7 @@ export async function planRequest(
         sentBack = await oversizedTasks(p.tasks, project, provider.contextWindow, seen);
         if (!sentBack.length) return undefined;
         first = p;
-        return sizeFeedback(sentBack, provider.contextWindow, p.tasks.length - sentBack.length);
+        return sizeFeedback(sentBack, provider.contextWindow, p.tasks.length - sentBack.length, input.fits);
       }),
     signal: options.signal,
     onAttempt: options.onAttempt,

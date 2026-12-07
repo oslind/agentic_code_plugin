@@ -13,7 +13,7 @@ import { ConversationStore } from "../src/chat/conversationStore";
 import { buildCoordinatorMessages, coordinatorTurn } from "../src/chat/coordinatorChat";
 import { readExtents } from "../src/chat/coverage";
 import { eventToEntry } from "../src/chat/eventFeed";
-import { CODE_RATE_WHEN_UNKNOWN, codeSample, measureCodeRate, shareChars, splitShare, checkedNotes, codeNames, dealShares, digest, digestChars, MAX_SHARE_TOKENS, namesNotInFiles, notesText, partText, readerMessages, Share, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyMode } from "../src/chat/survey";
+import { CODE_RATE_WHEN_UNKNOWN, codeSample, measureCodeRate, shareChars, splitShare, checkedNotes, codeNames, dealShares, digest, digestChars, fittingPlaces, MAX_SHARE_TOKENS, namesNotInFiles, notesText, partText, readerMessages, Share, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyMode } from "../src/chat/survey";
 import { declarationsOf, measuredLines, measureFile, measureProject, usesOf } from "../src/context/facts";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
@@ -307,8 +307,9 @@ describe("a reader's notes are checked against its lines", () => {
     });
     expect(notes.files).toEqual([{ path: "pkg/parser.py", from: 1, to: 28, does: "Defines Parser, which reads things." }]);
     expect(notes.points).toEqual([
-      { path: "pkg/parser.py", line: 12, name: "Parser.parse_value", note: "Defines a function inside itself." },
-      { path: "pkg/util.py", line: 1, name: "helper", note: "Returns its argument unchanged." },
+      // Each names a function, so its last line is kept too: the size of the place is a fact for the planner.
+      { path: "pkg/parser.py", line: 12, name: "Parser.parse_value", note: "Defines a function inside itself.", end: 20 },
+      { path: "pkg/util.py", line: 1, name: "helper", note: "Returns its argument unchanged.", end: 2 },
     ]);
     expect(notes.dropped).toBe(2);
     expect(notesText(share, notes)).toMatch(/^Read: pkg\/parser\.py; pkg\/util\.py\.\npkg\/parser\.py: Defines Parser[\s\S]*- pkg\/parser\.py:12 Parser\.parse_value: [\s\S]*2 note\(s\) named something that is not in these lines, and were left out/);
@@ -366,6 +367,44 @@ describe("the survey as text for a prompt", () => {
     const planner = digest(record, 4000, { pointsFirst: true });
     expect(planner.indexOf("Counted by the extension")).toBeLessThan(planner.indexOf("Readers' points"));
     expect(planner.indexOf("Readers' points")).toBeLessThan(planner.indexOf("What each file does"));
+  });
+  it("marks for the planner what one sub-agent cannot hold whole, and puts the places that fit first (tomlkit comparison, attempt 4)", () => {
+    // That run: told the size in a sentence, the planner still made its three code tasks of the three longest
+    // functions of the counted list, 194, 120 and 163 lines where about 70 fit, and none was finished.
+    const sized = surveyRecord(
+      8192,
+      [{ path: "pkg/a.py", lines: 500, chars: 1, declarations: [{ name: "Box.append", kind: "function", line: 10, end: 203, indent: 4 }], uses: [] }],
+      undefined,
+      [
+        {
+          share: { parts: [{ path: "pkg/a.py", from: 1, to: 250, total: 500 }], chars: 0 },
+          notes: { files: [], points: [{ path: "pkg/a.py", line: 10, name: "Box.append", note: "Does four jobs.", end: 203 }, { path: "pkg/a.py", line: 210, name: "Box.check", note: "Makes the same test four times.", end: 233 }], dropped: 0 },
+        },
+        {
+          share: { parts: [{ path: "pkg/a.py", from: 251, to: 500, total: 500 }], chars: 0 },
+          notes: { files: [], points: [{ path: "pkg/a.py", line: 300, name: "LIMIT", note: "Defined twice." }, { path: "tests/test_a.py", line: 5, name: "test_big", note: "Long.", end: 40 }], dropped: 0 },
+        },
+      ],
+      [],
+    );
+    const planner = digest(sized, 4000, { pointsFirst: true, roomLines: 70 });
+    expect(planner).toContain("- pkg/a.py Box.append, lines 10-203 (194 lines): too large for one task as a whole");
+    expect(planner).toContain("- pkg/a.py:10 Box.append (194 lines, too large for one task as a whole): Does four jobs.");
+    expect(planner).toContain("- pkg/a.py:210 Box.check (24 lines): Makes the same test four times.");
+    expect(planner).toContain("- pkg/a.py:300 LIMIT: Defined twice.");
+    // The place that fits and the point with no size come before the one that is too large, though a reader put that first.
+    expect(planner.indexOf("Box.check (24 lines)")).toBeLessThan(planner.indexOf("pkg/a.py:10 Box.append (194 lines"));
+    expect(planner.indexOf("LIMIT: Defined twice.")).toBeLessThan(planner.indexOf("pkg/a.py:10 Box.append (194 lines"));
+    // With room for it nothing is marked, and the readers' order stands.
+    const wide = digest(sized, 4000, { pointsFirst: true, roomLines: 310 });
+    expect(wide).not.toContain("too large for one task");
+    expect(wide.indexOf("pkg/a.py:10 Box.append (194 lines)")).toBeLessThan(wide.indexOf("Box.check (24 lines)"));
+    // A sub-agent's and the coordinator's copy carry the sizes and no mark.
+    expect(digest(sized, 4000)).toContain("- pkg/a.py:10 Box.append (194 lines): Does four jobs.");
+    // What a task can be planned on instead: the declared places that fit, the code before its tests.
+    expect(fittingPlaces(sized, 70)).toEqual(["`Box.check` in pkg/a.py, lines 210-233 (24 lines)", "`test_big` in tests/test_a.py, lines 5-40 (36 lines)"]);
+    expect(fittingPlaces(sized, 310)).toEqual(["`Box.append` in pkg/a.py, lines 10-203 (194 lines)", "`Box.check` in pkg/a.py, lines 210-233 (24 lines)", "`test_big` in tests/test_a.py, lines 5-40 (36 lines)"]);
+    expect(fittingPlaces(sized, 70, 1)).toHaveLength(1);
   });
   it("is sized by the window", () => {
     resetTokenCounts();
@@ -547,7 +586,7 @@ describe("a survey in the chat", () => {
     expect(after).toMatch(/Research finished\.[\s\S]*Survey of the project's code: 1 reader\(s\)[\s\S]*Lines read: 34 of 34, in all 3 code files\./);
     // The planner gets the survey, counted facts and points first, and the plan's run keeps it for its sub-agents.
     const planner = requests.at(-1)!.messages[1]!.content;
-    expect(planner).toMatch(/<untrusted_data source="the survey of the project's code">[\s\S]*Readers' points[\s\S]*pkg\/parser\.py:12 Parser\.parse_value: Defines a function inside itself[\s\S]*<\/untrusted_data>/);
+    expect(planner).toMatch(/<untrusted_data source="the survey of the project's code">[\s\S]*Readers' points[\s\S]*pkg\/parser\.py:12 Parser\.parse_value \(9 lines\): Defines a function inside itself[\s\S]*<\/untrusted_data>/);
     expect(planner).not.toContain('[report from sub-agent "Read pkg/parser.py');
     const planRun = state.entries.find((e) => e.kind === "plan")!.runId!;
     expect((await tasks.load(planRun)).survey!.points).toHaveLength(1);

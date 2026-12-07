@@ -265,7 +265,7 @@ export async function oversizedTasks(tasks: SizedTask[], project: Pick<ProjectFi
 }
 
 /** What the planner is told about tasks that are too large, as the problem of its plan. Counted facts and one way out. */
-export function sizeFeedback(found: TooLarge[], contextWindow: number, others = 0): string {
+export function sizeFeedback(found: TooLarge[], contextWindow: number, others = 0, fits: string[] = []): string {
   const room = targetRoom(contextWindow);
   const w = contextWindow > 0 ? contextWindow : WINDOW_WHEN_UNKNOWN;
   return [
@@ -273,6 +273,10 @@ export function sizeFeedback(found: TooLarge[], contextWindow: number, others = 
     ...found.slice(0, MAX_LISTED).map((f) => `- ${f.taskId}: ${f.fact}.${f.inside}`),
     found.length > MAX_LISTED ? `- (${found.length - MAX_LISTED} more task(s) are too large as well.)` : "",
     `Plan ${found.length === 1 ? "this task" : "these tasks"} again, and only ${found.length === 1 ? "this one" : "these"}. Give each one place that fits: one function or method, written as above (its name in backticks with its class in front, its file, its lines). For a function that is too large as a whole, the task names one part of it by its lines. Several places are several tasks, and tasks on the same file depend on each other. Where the request asks for more than fits, plan the part of it that fits.`,
+    // Comparison attempt 4: sent back for Container.append (194 lines) and Parser._parse_value (120), the planner
+    // gave the same two tasks again; it had not seen inside either function, so it had no part to name. What it
+    // can plan instead is counted for it: places the survey's readers pointed at that fit.
+    fits.length ? `Places the survey's readers pointed at that do fit one sub-agent, any of which a task can be planned on instead:\n${fits.map((f) => `- ${f}`).join("\n")}` : "",
     // Comparison run of 2026-12-07, the final rerun: "Keep the other tasks as they are" was answered with a plan that
     // had lost the four tasks for the report. The other tasks are kept by rule (putBackKeptTasks), and the reply is
     // shorter without them.

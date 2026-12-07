@@ -172,6 +172,10 @@ describe("a task that is too large", () => {
     expect(text).toMatch(/^Checked by rule against the project's files: a sub-agent works in a context window of 8,192 tokens and can have about 60 lines of code in front of it while it changes them\. This task gives it more:\n- split: `Container` in pkg\/container\.py is lines 4-323 \(320 lines\)\. Its functions: /);
     expect(text).toMatch(/\nPlan this task again, and only this one\. Give each one place that fits: one function or method, written as above/);
     expect(text).not.toMatch(/put back by the extension/);
+    // Places the survey points at that fit are offered as what to plan instead (attempt 4: the same two tasks came back).
+    const offered = sizeFeedback([found], 8192, 1, ["`Box.check` in pkg/a.py, lines 210-233 (24 lines)", "`ParseError.__init__` in pkg/exceptions.py, lines 10-17 (8 lines)"]);
+    expect(offered).toContain("\nPlaces the survey's readers pointed at that do fit one sub-agent, any of which a task can be planned on instead:\n- `Box.check` in pkg/a.py, lines 210-233 (24 lines)\n- `ParseError.__init__` in pkg/exceptions.py, lines 10-17 (8 lines)\nThe plan's other task stays");
+    expect(sizeFeedback([found], 8192, 1)).not.toContain("Places the survey");
     expect(sizeFeedback([found], 8192, 1)).toMatch(/\nThe plan's other task stays as it is and is put back by the extension: do not write it again\. A new task may wait for it by its id\.$/);
     expect(sizeFeedback([found, found], 8192, 5)).toMatch(/\nPlan these tasks again, and only these\. [\s\S]*\nThe plan's other 5 tasks stay as they are and are put back by the extension: do not write them again\. A new task may wait for one of them by its id\.$/);
     expect(estimateTokens(text)).toBeLessThan(400);
@@ -212,6 +216,13 @@ describe("the planner and the size of its tasks", () => {
     expect(planSizedMessage(result.sizes)).toBe(
       "the first plan gave 1 task(s) more code than one sub-agent can have in front of it at once (`Container` in pkg/container.py is lines 4-323 (320 lines)). The planner was shown the measured sizes and planned again. Every task now fits.",
     );
+  });
+
+  it("offers the planner places from the survey that fit, when it has one", async () => {
+    const provider = scripted([TOO_LARGE, FITS]);
+    await planRequest(provider, { request: "Refactor the container.", project: project({ "pkg/container.py": CONTAINER }), fits: ["`Container.add` in pkg/container.py, lines 7-16 (10 lines)"] });
+    const again = provider.requests[1]!.messages;
+    expect(again[again.length - 1]!.content).toContain("\nPlaces the survey's readers pointed at that do fit one sub-agent, any of which a task can be planned on instead:\n- `Container.add` in pkg/container.py, lines 7-16 (10 lines)\n");
   });
 
   it("asks only once: a plan that stays too large is used, and says so", async () => {

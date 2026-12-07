@@ -21,7 +21,8 @@ import { Conversation } from "./types";
 import { resumableTasks, resumeState } from "../state/resume";
 import { ChatHost } from "./host";
 import { ChatSession } from "./session";
-import { CODE_RATE_WHEN_UNKNOWN, splitShare, dealShares, digest, digestChars, measureCodeRate, notesText, partName, readerBrief, readerOverhead, readShare, Share, ShareNotes, shareChars, shareTitle, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyRecord } from "./survey";
+import { CODE_RATE_WHEN_UNKNOWN, splitShare, dealShares, digest, digestChars, fittingPlaces, measureCodeRate, notesText, partName, readerBrief, readerOverhead, readShare, Share, ShareNotes, shareChars, shareTitle, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyRecord } from "./survey";
+import { roomLines, targetRoom } from "../coordinator/targets";
 import { measureProject } from "../context/facts";
 import { StructuredOutputError } from "../llm/structured";
 import { DoneBar } from "./viewState";
@@ -363,7 +364,8 @@ export class RunLoop {
             project: projectFiles,
             fileTree,
             learned,
-            survey: survey && digest(survey.record, digestChars(provider.contextWindow, 0.2), { pointsFirst: true }),
+            survey: survey && digest(survey.record, digestChars(provider.contextWindow, 0.2), { pointsFirst: true, roomLines: roomLines(targetRoom(provider.contextWindow)) }),
+            fits: survey && fittingPlaces(survey.record, roomLines(targetRoom(provider.contextWindow))),
             maxTasks: this.host.delegationLimits().maxTasks,
             skills: await this.skillsFor(c.workspaceRoot),
           },
