@@ -11,7 +11,7 @@ import { answerSubAgent } from "../coordinator/consult";
 import { failureLines } from "../checks/failures";
 import { conventionsText } from "../skills/catalog";
 import { asksResearchForCode, overrulesWithOtherReports, feedbackInScope, saysImpossible, nothingToRename, renameDoneInScope, revertsAccepted, onlyRunsOrChecks, withoutMootUndo, MAX_REVIEW_ROUNDS, ReviewOutcome, ReviewSkip, reviewSubAgentResult, ReviewVerdict, AddedFailures, addedFailuresFeedback } from "../coordinator/review";
-import { AgentMonitor, Concern, CONCERN_LABEL, superviseAgent } from "../coordinator/monitor";
+import { AgentMonitor, Concern, CONCERN_LABEL, STOP_REASON, superviseAgent } from "../coordinator/monitor";
 import { ChatHost, RunControl } from "./host";
 import { ChatSession } from "./session";
 import { clip } from "./helpers";
@@ -197,7 +197,7 @@ export class Oversight {
     });
     if (action === "message") this.s.inboxes.set(key, [...(this.s.inboxes.get(key) ?? []), { from: "coordinator", text: note }]);
     this.host.log("info", `Coordinator checked on "${task.title}" (${CONCERN_LABEL[concern.kind]}) and chose "${action}".${adjusted ? ` ${adjusted}` : ""}`);
-    if (action === "stop") s.control?.cancelTask(task.id);
+    if (action === "stop") s.control?.stopTask(task.id, STOP_REASON[concern.kind]);
   }
 
   /**

@@ -47,6 +47,16 @@ export const CONCERN_LABEL: Record<ConcernKind, string> = {
   progress: "regular progress check",
 };
 
+/** Why a sub-agent was stopped, as its task's error says it. A stop is only ever allowed after a note. */
+export const STOP_REASON: Record<ConcernKind, string> = {
+  looping: "it went in circles, and a note did not help",
+  blocked: "it kept being blocked by the rules, and a note did not help",
+  no_progress: "it took many steps without progress, and a note did not help",
+  checks_failing: "its checks kept failing, and a note did not help",
+  guessing: "it kept guessing instead of asking, and a note did not help",
+  progress: "it was going nowhere, and a note did not help",
+};
+
 /** A thought that says the sub-agent is about to assume or guess, instead of asking the coordinator. */
 const GUESSING = /\b(i'?ll assume|i will assume|i assume|assuming|let'?s assume|i'?m not sure|i am not sure|not sure (what|which|whether|if|how)|unclear (what|which|whether|if|how)|i guess|i don'?t know (what|which|whether|if|how))\b/i;
 
@@ -339,7 +349,7 @@ const SUPERVISE_SYSTEM = `You are the coordinator of a team of coding sub-agents
 - "message": send it a short, concrete note that gets it unstuck: what to try instead, which file to look at, or to finish with what it has. Write the note in message.
 - If it keeps failing because of a file outside its task (its tests fail on code it may not change), tell it to stop working around it and finish now, naming that file in its summary: the file is fixed after it finishes, not by bending its own work to fit.
 - If the failing file is one of its own task's files (for example a test it wrote expects a different error message than the code throws), never tell it to finish: tell it exactly what to change, such as the expected text the code really uses.
-- "stop": stop it. Only if a note did not help and it keeps going nowhere, or it is working against the user's request. Its drafts are kept for the user's review.
+- "stop": stop it. Only if a note did not help and it keeps going nowhere, or it is working against the user's request. Its task then counts as failed and what it drafted is set aside: none of it goes into the project, and the other sub-agents go on without it.
 Never tell it to change files outside its task, run commands, or skip the user's review.
 A file counts as changed only when its drafts show it: a write that was blocked or refused changed nothing.
 Another sub-agent fixed a file only when the list of the others shows a draft of that file and says its review accepted it. Its report alone proves nothing; never tell a sub-agent a file is already fixed otherwise.

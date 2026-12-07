@@ -139,7 +139,7 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       const progress = data.concern === "progress";
       const text =
         event.message === "stop"
-          ? `Stopped ${name}. ${detail} Its drafts are kept for your review, and you can retry the task.`
+          ? `Stopped ${name}. ${detail} Its task counts as failed and its drafts are set aside, so the other sub-agents and the checks work without them. You can retry the task.`
           : event.message === "message"
             ? `Checked on ${name}. ${detail} I sent it a note: ${String(data.note ?? "")}${adjusted}`
             : progress

@@ -426,6 +426,65 @@ describe("Stop", () => {
     expect(events.find((e) => e.type === "cancelled")?.data).toEqual({ kept: ["a.txt", "README.md"] });
   });
 
+  it("a stop by the coordinator is a failure: the draft is not kept, nothing is retried, and the tasks after it start (tomlkit comparison, attempt 4)", async () => {
+    // That run: a sub-agent the coordinator stopped left two changed lines of parser.py in the project. No check or
+    // review had seen them, 33 tests failed on them for every later task, and the three tasks behind it never started.
+    await writeFile(path.join(repo, "b.txt"), "b\n");
+    const runId = await setup([task("stuck", ["README.md"]), task("after", ["b.txt"], ["stuck"])]);
+    let started!: () => void;
+    const working = new Promise<void>((r) => (started = r));
+    const hang = (req: ChatRequest) =>
+      new Promise<Turn>((_, reject) => {
+        started();
+        req.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    const seen: ChatRequest[] = [];
+    const { o, proposed } = make(runId, scripted({ stuck: [write("README.md", "broken\n"), hang], after: [write("b.txt", "B\n"), finish] }, seen), { autoRetries: 3 });
+    const running = o.run();
+    await working;
+    expect(o.stopStuckTask("stuck", "it went in circles, and a note did not help")).toBe(true);
+    const outcome = await running;
+    expect(outcome).toMatchObject({ failed: ["stuck"], done: ["after"], blocked: [] });
+    const run = await store.load(runId);
+    expect(run.tasks[0]).toMatchObject({ status: "failed", attempts: 1, error: "Stopped by the coordinator: it went in circles, and a note did not help" });
+    // Only the later task's draft waits for review: the stopped one's was never put up.
+    expect(run.changes!.filter((c) => c.status === "pending").map((c) => c.path)).toEqual(["b.txt"]);
+    expect(proposed.flatMap((x) => x.changes.map((c) => c.path))).toEqual(["b.txt"]);
+    expect(onDisk("README.md")).toBe("hello\nworld\n");
+    const events = await store.readLog(runId);
+    expect(events.some((e) => e.type === "cancelled" || e.type === "auto_retry")).toBe(false);
+    expect(events.find((e) => e.type === "task_failed")).toMatchObject({ taskId: "stuck", message: "Stopped by the coordinator: it went in circles, and a note did not help" });
+    expect(events.filter((e) => e.type === "starts_after_failure").map((e) => e.taskId)).toEqual(["after"]);
+    // The later task worked on the file as it was before the stopped sub-agent, and was told so.
+    const first = seen.find((r) => /^Task: after$/m.test(r.messages[1]!.content))!.messages[1]!.content;
+    expect(first).toMatch(/- "stuck" \(README\.md\): Stopped by the coordinator: it went in circles, and a note did not help/);
+    // What it had written is still there for a retry the user starts.
+    expect(run.tasks[0]!.unfinished).toEqual([{ path: "README.md", content: "broken\n" }]);
+    expect(o.stopStuckTask("stuck", "again")).toBe(false);
+  });
+
+  it("sets aside a draft the stopped sub-agent had already put up, and the user's own Stop still wins", async () => {
+    const hang = (started: () => void) => (req: ChatRequest) =>
+      new Promise<Turn>((_, reject) => {
+        started();
+        req.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    // Stopped by the coordinator, then the whole run by the user before the sub-agent had ended: the user's Stop keeps drafts.
+    const runId = await setup([task("a", ["a.txt"])]);
+    const controller = new AbortController();
+    let started!: () => void;
+    const working = new Promise<void>((r) => (started = r));
+    const { o } = make(runId, scripted({ a: [write("a.txt", "A"), hang(started)] }), { signal: controller.signal });
+    const running = o.run();
+    await working;
+    controller.abort();
+    o.stopStuckTask("a", "it went in circles, and a note did not help");
+    await running;
+    const run = await store.load(runId);
+    expect(run.tasks[0]!.status).toBe("cancelled");
+    expect(run.changes!.map((c) => [c.path, c.status])).toEqual([["a.txt", "pending"]]);
+  });
+
   it("kills a running check command and everything it started", async () => {
     const runId = await setup([task("a", ["a.txt"])]);
     const controller = new AbortController();

@@ -142,8 +142,11 @@ export interface RunHooks {
 
 /** What the coordinator can do to a running sub-agent of a plan. */
 export interface RunControl {
-  /** Stops one sub-agent. Its drafts are kept for review. */
-  cancelTask(taskId: string): boolean;
+  /**
+   * Stops one sub-agent that is going nowhere. Its task ends as failed and its drafts are set aside, so the run
+   * goes on without them. `why` is shown as the task's error: the extension's own words, never a model's.
+   */
+  stopTask(taskId: string, why: string): boolean;
   /** A sub-agent's step budget. */
   maxTurns?: number;
 }

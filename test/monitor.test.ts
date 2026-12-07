@@ -195,7 +195,7 @@ describe("showing the exchanges", () => {
     expect(eventToEntry(ev("coordinator_answer", "ISO", { from: "user" }), tasks)).toBeUndefined();
     const stop = eventToEntry(ev("coordinator_checkin", "stop", { detail: "Refused 3 times." }), tasks)!;
     expect(stop).toMatchObject({ kind: "checkin", tag: "stopped by coordinator", tone: "warning" });
-    expect(stop.text).toMatch(/drafts are kept/);
+    expect(stop.text).toMatch(/counts as failed and its drafts are set aside/);
   });
 
   it("shows who is asking, and what the coordinator is doing about it", () => {

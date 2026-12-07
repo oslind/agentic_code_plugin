@@ -147,6 +147,8 @@ type Optional = "signal" | "onChange" | "askUser" | "inbox" | "approveCommand" |
 export class Orchestrator {
   private readonly o: Required<Omit<OrchestratorOptions, Optional>> & Pick<OrchestratorOptions, Optional>;
   private readonly taskControllers = new Map<string, AbortController>();
+  /** Tasks the coordinator stopped (stopStuckTask), with why. */
+  private readonly coordinatorStops = new Map<string, string>();
   private root = "";
 
   private testCommandFound?: Promise<string | undefined>;
@@ -175,11 +177,29 @@ export class Orchestrator {
     this.o.onChange?.();
   }
 
-  /** Stops one task. What it wrote so far is kept for a retry. */
+  /** Stops one task for the user. What it wrote so far is kept for their review and for a retry. */
   cancelTask(taskId: string): boolean {
     const controller = this.taskControllers.get(taskId);
     controller?.abort();
     return controller !== undefined;
+  }
+
+  /**
+   * Stops one sub-agent because the coordinator found it going nowhere. The run goes on, so this is not the
+   * user's Stop: the task ends as failed, its drafts are set aside, and the tasks planned after it start by the
+   * same rule as after any failed task. `why` is the extension's own wording, never a model's.
+   *
+   * Comparison run of 2026-12-07, attempt 4: the coordinator stopped a sub-agent that went in circles on
+   * parser.py. Its two changed lines were kept like a user's Stop keeps them, so every later task and the
+   * verification ran their tests on a draft no check or review had seen (33 failures), and the three tasks
+   * that waited behind it (two test runs and the write-up of the changes) never started.
+   */
+  stopStuckTask(taskId: string, why: string): boolean {
+    const controller = this.taskControllers.get(taskId);
+    if (!controller) return false;
+    this.coordinatorStops.set(taskId, why);
+    controller.abort();
+    return true;
   }
 
   async run(): Promise<RunOutcome> {
@@ -751,21 +771,25 @@ export class Orchestrator {
         const unfinished = [...files.writes].map(([p, content]) => ({ path: p, content: content.slice(0, 20000) })).slice(0, 20);
         await this.o.store.updateTask(this.o.runId, task.id, { unfinished }).catch(() => undefined);
       }
+      // Stopped by the coordinator while the run goes on (stopStuckTask): a failure, not the user's Stop.
+      const stuck = this.o.signal?.aborted ? undefined : this.coordinatorStops.get(task.id);
+      const byUser = signal.aborted && stuck === undefined;
       // Stopped by the user: what the sub-agent drafted stays reviewable. Nothing is written, and the
       // auto-approve switches do not apply, because the user asked for everything to stop.
       let kept: string[] = [];
-      if (files && signal.aborted) {
+      if (files && byUser) {
         await this.publishDrafts(task, files, published, false).catch(() => []);
         kept = [...published.keys()];
         if (kept.length) await this.o.store.updateTask(this.o.runId, task.id, { changedFiles: kept }).catch(() => undefined);
       }
-      await this.handleFailure(task, err, controller.signal.aborted, kept);
-      // A stopped sub-agent keeps its checkpoint so it can continue; a failed one starts over with a note on what went wrong.
-      if (!signal.aborted) await this.o.store.deleteCheckpoint(this.o.runId, task.id).catch(() => undefined);
+      await this.handleFailure(task, stuck === undefined ? err : new CoordinatorStopError(stuck), byUser && controller.signal.aborted, kept);
+      // A sub-agent the user stopped keeps its checkpoint so it can continue; a failed one starts over with a note on what went wrong.
+      if (!byUser) await this.o.store.deleteCheckpoint(this.o.runId, task.id).catch(() => undefined);
     } finally {
       // Kept so the user can reopen this sub-agent later and it remembers its work.
       if (worker) await this.o.store.saveHistory(this.o.runId, task.id, worker.history()).catch(() => undefined);
       this.taskControllers.delete(task.id);
+      this.coordinatorStops.delete(task.id);
       await scratch.remove().catch(() => undefined);
     }
   }
@@ -813,8 +837,8 @@ export class Orchestrator {
       await this.setStatus(task, "pending", `Retrying after: ${message}`);
       return;
     }
-    // Any other failure gets a bounded number of fresh attempts. Not after Stop (the user's, or the coordinator's
-    // for a stuck sub-agent), not when the run's model-call budget is used, and not when the model server is still down.
+    // Any other failure gets a bounded number of fresh attempts. Not after the user's Stop, not for a sub-agent the
+    // coordinator stopped as stuck, not when the run's model-call budget is used, and not when the model server is still down.
     const used = current.autoRetries ?? 0;
     if (!cancelled && used < this.o.autoRetries && isRetryableFailure(err)) {
       await this.o.store.updateTask(this.o.runId, task.id, { autoRetries: used + 1 });
@@ -861,6 +885,14 @@ export async function publishDrafts(
   return changes;
 }
 
+/** The coordinator stopped a sub-agent that was going nowhere. The message is the extension's own text. */
+export class CoordinatorStopError extends Error {
+  constructor(why: string) {
+    super(`Stopped by the coordinator: ${why}`);
+    this.name = "CoordinatorStopError";
+  }
+}
+
 function isTransient(err: unknown): boolean {
   return err instanceof ProviderError && err.retryable;
 }
@@ -871,7 +903,7 @@ function isTransient(err: unknown): boolean {
  * whole run (checked by name, so this module does not depend on the chat).
  */
 function isRetryableFailure(err: unknown): boolean {
-  if (err instanceof ProviderError) return false;
+  if (err instanceof ProviderError || err instanceof CoordinatorStopError) return false;
   return !(err instanceof Error && err.name === "ModelCallBudgetError");
 }
 

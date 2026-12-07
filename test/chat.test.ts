@@ -3063,7 +3063,7 @@ describe("ChatController", () => {
       const decision = JSON.stringify({ thought: "It keeps reading.", action: "stop", message: "Edit src/model.ts now, then finish." });
       const { controller } = setup([...planReplies(), decision], "act", {
         during: async (hooks, runId, tasks) => {
-          hooks.attach?.({ cancelTask: (id) => (cancelled.push(id), true), maxTurns: 10 });
+          hooks.attach?.({ stopTask: (id) => (cancelled.push(id), true), maxTurns: 10 });
           await tasks.setStatus(runId, "add-model", "running");
           for (let i = 0; i < 3; i++) await tasks.log({ runId, taskId: "add-model", type: "tool_call", message: "read_file", data: sameRead });
           notes.push(...(await until(() => {
@@ -3090,7 +3090,7 @@ describe("ChatController", () => {
       const second = JSON.stringify({ action: "stop", message: "" });
       const { controller } = setup([...planReplies(), first, second], "act", {
         during: async (hooks, runId, tasks) => {
-          hooks.attach?.({ cancelTask: (id) => (cancelled.push(id), true), maxTurns: 10 });
+          hooks.attach?.({ stopTask: (id) => (cancelled.push(id), true), maxTurns: 10 });
           await tasks.setStatus(runId, "add-model", "running");
           for (let i = 0; i < 3; i++) await tasks.log({ runId, taskId: "add-model", type: "tool_call", message: "read_file", data: sameRead });
           await until(() => hooks.inbox("add-model").length > 0);
@@ -3106,7 +3106,7 @@ describe("ChatController", () => {
       expect(cancelled).toEqual(["add-model"]);
       const entries = (await controller.state()).current!.entries.filter((e) => e.kind === "checkin");
       expect(entries.map((e) => e.tag)).toEqual(["note from coordinator", "stopped by coordinator"]);
-      expect(entries[1]!.text).toMatch(/drafts are kept/);
+      expect(entries[1]!.text).toMatch(/counts as failed and its drafts are set aside/);
     });
 
     it("looks at a working sub-agent every few steps and passes on what another sub-agent reported (Oskar: too little feedback)", async () => {
@@ -3114,7 +3114,7 @@ describe("ChatController", () => {
       const { controller, provider } = setup([...planReplies(), decision], "act", {
         progressEvery: 3,
         during: async (hooks, runId, tasks) => {
-          hooks.attach?.({ cancelTask: () => true, maxTurns: 10 });
+          hooks.attach?.({ stopTask: () => true, maxTurns: 10 });
           await tasks.setStatus(runId, "add-model", "running");
           await tasks.updateTask(runId, "add-model", { summary: "Added an email field to User." });
           await tasks.setStatus(runId, "add-model", "done");

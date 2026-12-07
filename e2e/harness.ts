@@ -336,7 +336,7 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
         inbox: hooks.inbox,
         wrapProvider: hooks.wrapProvider,
       });
-      hooks.attach?.({ cancelTask: (taskId) => orchestrator.cancelTask(taskId), maxTurns });
+      hooks.attach?.({ stopTask: (taskId, why) => orchestrator.stopStuckTask(taskId, why), maxTurns });
       try {
         return await orchestrator.run();
       } finally {
