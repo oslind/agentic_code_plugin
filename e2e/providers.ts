@@ -119,7 +119,17 @@ export class RecordingProvider implements ModelProvider {
    * model, so its calls show in the transcript and a long verdict is not taken for a stall.
    */
   also(other: ModelProvider): ModelProvider {
-    return { model: other.model, contextWindow: other.contextWindow, chat: (request) => this.chat(request, other) };
+    // Read when asked: the window can change once the server has said which one it runs the model with.
+    const chat = (request: ChatRequest) => this.chat(request, other);
+    return {
+      get model() {
+        return other.model;
+      },
+      get contextWindow() {
+        return other.contextWindow;
+      },
+      chat,
+    };
   }
 
   async chat(request: ChatRequest, via: ModelProvider = this.inner): Promise<ChatResponse> {
