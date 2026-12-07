@@ -8,7 +8,7 @@ import { OverlayFiles, pendingBase } from "../changes/overlay";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { CommandSink } from "../checks/commandTerminal";
 import { untrustedSection } from "../context/untrusted";
-import { draftsForReview, ReviewSkip, ReviewVerdict } from "./review";
+import { AddedFailures, draftsForReview, ReviewSkip, ReviewVerdict } from "./review";
 import { acceptanceNote, ACCEPTANCE_TIMEOUT_MS, checkOutput, checksForTask, passes, unmetNote, uselessAfter } from "./acceptance";
 import { CheckConfig, CheckResult, runAllChecks } from "../checks/runner";
 import { asksToFixFailures, failedBefore, missingNames, pinsOldValue, splitFailures, withAssertNotes } from "../checks/failures";
@@ -92,13 +92,26 @@ export interface OrchestratorOptions {
   askCoordinator?: (task: Task, question: string, signal: AbortSignal) => Promise<CoordinatorReply>;
   /** The coordinator reviews a sub-agent's report and drafts when it finishes, and may send it back. */
   /** `changes`: the task's drafts under review (not yet recorded in the run), for checks by rule on their text. */
-  reviewResult?: (task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[]) => Promise<ReviewVerdict>;
+  reviewResult?: (
+    task: Task,
+    summary: string,
+    drafts: string,
+    signal: AbortSignal,
+    skip?: ReviewSkip,
+    changes?: Pick<PendingChange, "path" | "original" | "proposed">[],
+    /** What its own commands report with its drafts and not without them, counted from two runs of each. */
+    added?: AddedFailures[],
+  ) => Promise<ReviewVerdict>;
   onChange?: () => void;
   /** The model a task's sub-agent uses. By default `provider`; the chat wraps it to show each call live. */
   wrapProvider?: (task: Task, provider: ModelProvider) => ModelProvider;
   /** Skills the sub-agents may use: each task's own skills, and load_skill for the rest. */
   skills?: SkillCatalog;
 }
+
+/** Most commands of one sub-agent that are run again without its drafts, and most added failure lines it is shown. */
+const MAX_COMPARED_COMMANDS = 3;
+const MAX_ADDED_SHOWN = 6;
 
 export interface RunOutcome {
   done: string[];
@@ -263,6 +276,75 @@ export class Orchestrator {
   }
 
   /**
+   * What the commands this sub-agent ran itself report with its drafts and not without them. Each command whose
+   * latest run failed (at most three, the newest) runs once on the copy without this sub-agent's writes and once
+   * on the copy with them, and the failure lines of the two are compared (checks/failures.ts). Until now a failed
+   * command was only looked at when the whole request was verified, and one that failed both ways counted as
+   * "failed before", however many failures the draft added. Asked about once per command; no model call.
+   */
+  private async addedFailures(
+    task: Task,
+    overlay: OverlayFiles,
+    scratch: ScratchCopy,
+    checkDir: () => Promise<string>,
+    changes: PendingChange[] | undefined,
+    signal: AbortSignal,
+    draftsNow: () => DraftsNow,
+  ): Promise<AddedFailures[]> {
+    if (!overlay.writes.size) return [];
+    const latest = new Map<string, boolean>();
+    for (const e of await this.o.store.readLog(this.o.runId)) {
+      // Configured checks and the request's own checks have their gates already.
+      if (e.taskId !== task.id || e.type !== "command" || e.data?.check !== undefined) continue;
+      const line = String(e.data?.command ?? e.message).trim();
+      latest.delete(line);
+      latest.set(line, e.data?.passed === false && e.data?.timedOut !== true);
+    }
+    const failed = [...latest].filter(([, f]) => f).map(([line]) => line).slice(-MAX_COMPARED_COMMANDS);
+    if (!failed.length) return [];
+    const before = new Map<string, string>();
+    const created: string[] = [];
+    for (const p of overlay.writes.keys()) {
+      const b = overlay.basisOf(p);
+      if (b === null || b === undefined) created.push(p);
+      else before.set(p, b);
+    }
+    const commands: CheckConfig[] = failed.map((command, i) => ({ name: `compare ${i + 1}`, command }));
+    // One answer per command covers both runs; the copy with the drafts is the one that runs unaccepted code.
+    const answers = new Map<string, Promise<boolean>>();
+    const approve = this.o.approveCommand && ((c: CheckConfig) => answers.get(c.command) ?? answers.set(c.command, this.o.approveCommand!(task, c, draftsNow())).get(c.command)!);
+    const now = await runAllChecks(commands, checkDir, signal, approve, this.o.terminal);
+    signal.throwIfAborted();
+    const stillFailing = commands.filter((_, i) => now[i] && !now[i]!.skipped && !now[i]!.passed && !now[i]!.timedOut);
+    if (!stillFailing.length) return [];
+    const base = await runAllChecks(
+      stillFailing,
+      async () => {
+        const dir = await scratch.sync(before);
+        // A file this sub-agent created is not in the project without its writes.
+        await scratch.withoutFiles(created);
+        return dir;
+      },
+      signal,
+      approve,
+      this.o.terminal,
+    );
+    signal.throwIfAborted();
+    const out: AddedFailures[] = [];
+    for (const [i, c] of stillFailing.entries()) {
+      const b = base[i];
+      const n = now[commands.indexOf(c)]!;
+      if (!b || b.skipped || b.timedOut) continue;
+      const split = splitFailures(n.compare ?? n.output, b);
+      if (!b.passed && !split.added.length) continue;
+      const fact: AddedFailures = { command: c.command, added: split.added.slice(0, MAX_ADDED_SHOWN), more: Math.max(0, split.added.length - MAX_ADDED_SHOWN), before: split.before.length, passedBefore: b.passed };
+      out.push(fact);
+      await this.log("added_failures", c.command, task.id, { command: c.command, added: split.added.length, before: split.before.length, passedBefore: b.passed });
+    }
+    return out;
+  }
+
+  /**
    * The code names a task's text gives that none of its own files has, as those files are now (earlier tasks'
    * drafts included). Comparison on tomlkit: three tasks were planned for functions and classes that were not
    * where the plan said. Counted by rule from the files, and said as a fact; what to do about it is the
@@ -388,7 +470,17 @@ export class Orchestrator {
         skills: this.o.skills,
         askUser: this.o.askUser && ((q) => this.o.askUser!(task, q)),
         askCoordinator: this.o.askCoordinator && ((q) => this.o.askCoordinator!(task, q, signal)),
-        reviewResult: this.o.reviewResult && (async (summary, skip) => this.o.reviewResult!(task, summary, draftsForReview(overlay.pending(task.id), undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(overlay.pending(task.id), (p) => overlay.readFile(p))), signal, skip, overlay.pending(task.id))),
+        reviewResult:
+          this.o.reviewResult &&
+          (async (summary, skip) => {
+            // Its own commands, once without its drafts and once with them: a fact for the review, not a reading.
+            const added = await this.addedFailures(task, overlay, scratch, checkDir, run.changes, signal, draftsNow).catch((err) => {
+              if (signal.aborted) throw err;
+              void this.log("compare_failed", (err as Error).message, task.id);
+              return [];
+            });
+            return this.o.reviewResult!(task, summary, draftsForReview(overlay.pending(task.id), undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(overlay.pending(task.id), (p) => overlay.readFile(p))), signal, skip, overlay.pending(task.id), added);
+          }),
         doneWhen: mine.length ? doneWhen : undefined,
         draftsNow: () => overlay.pending(task.id),
         // A question is usually about the drafts ("is this what you wanted?"), so show them first.

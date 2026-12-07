@@ -9,7 +9,7 @@ import { DetectedCheck } from "../checks/detect";
 import { ToolCall } from "../tools/protocol";
 import { AutoApprove } from "../tools/policy";
 import { CoordinatorReply, InboxMessage } from "../worker/worker";
-import { ReviewSkip, ReviewVerdict } from "../coordinator/review";
+import { ReviewSkip, ReviewVerdict, AddedFailures } from "../coordinator/review";
 import { ChatMode } from "./types";
 import { SkillCatalog } from "../skills/catalog";
 import { SkillsView } from "../skills/service";
@@ -128,7 +128,7 @@ export interface RunHooks {
   /** A sub-agent's question to the coordinator. The coordinator answers, or asks the user. */
   askCoordinator: (task: Task, question: string, signal: AbortSignal) => Promise<CoordinatorReply>;
   /** The coordinator reviews a sub-agent's result (its report and drafts as diffs) before it counts as done. */
-  reviewResult?: (task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[]) => Promise<ReviewVerdict>;
+  reviewResult?: (task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[], added?: AddedFailures[]) => Promise<ReviewVerdict>;
   inbox: (taskId: string) => InboxMessage[];
   /** Called once the run has started, with what the coordinator may do to its sub-agents while it supervises them. */
   attach?: (control: RunControl) => void;

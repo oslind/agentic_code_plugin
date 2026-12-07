@@ -9,7 +9,7 @@ import { CoordinatorReply } from "../worker/worker";
 import { answerSubAgent } from "../coordinator/consult";
 import { failureLines } from "../checks/failures";
 import { conventionsText } from "../skills/catalog";
-import { asksResearchForCode, overrulesWithOtherReports, feedbackInScope, saysImpossible, nothingToRename, renameDoneInScope, revertsAccepted, onlyRunsOrChecks, withoutMootUndo, MAX_REVIEW_ROUNDS, ReviewOutcome, ReviewSkip, reviewSubAgentResult, ReviewVerdict } from "../coordinator/review";
+import { asksResearchForCode, overrulesWithOtherReports, feedbackInScope, saysImpossible, nothingToRename, renameDoneInScope, revertsAccepted, onlyRunsOrChecks, withoutMootUndo, MAX_REVIEW_ROUNDS, ReviewOutcome, ReviewSkip, reviewSubAgentResult, ReviewVerdict, AddedFailures, addedFailuresFeedback } from "../coordinator/review";
 import { AgentMonitor, Concern, CONCERN_LABEL, superviseAgent } from "../coordinator/monitor";
 import { ChatHost, RunControl } from "./host";
 import { ChatSession } from "./session";
@@ -278,7 +278,17 @@ export class Oversight {
    * model-call budget) never counts as a pass. Either way the chat says so,
    * and the drafts wait for the user even when auto-approve is on.
    */
-  async reviewResult(conversationId: string, runId: string, task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[]): Promise<ReviewVerdict> {
+  async reviewResult(
+    conversationId: string,
+    runId: string,
+    task: Task,
+    summary: string,
+    drafts: string,
+    signal: AbortSignal,
+    skip?: ReviewSkip,
+    changes?: Pick<PendingChange, "path" | "original" | "proposed">[],
+    added?: AddedFailures[],
+  ): Promise<ReviewVerdict> {
     const key = `${runId}:${task.id}`;
     const limit = Math.min(MAX_REVIEW_ROUNDS, this.host.delegationLimits().reviewRounds ?? 1);
     const round = this.reviewRounds.get(key) ?? 0;
@@ -306,6 +316,18 @@ export class Oversight {
         return { accept: false, feedback, outcome: "sent_back" };
       }
       return unreviewed("not_accepted", { byRule: true, why: "the report claims a change research cannot make" });
+    }
+    // A command the sub-agent ran itself reports failures with its drafts that it does not report without them
+    // (counted from two runs, orchestrator.addedFailures): the drafts are not accepted, whatever the report says.
+    // Sent back by rule while that is allowed; after that the drafts wait for the user and hold "done".
+    if (!research && added?.length) {
+      const feedback = addedFailuresFeedback(added);
+      const sendBack = !final && round < limit;
+      if (sendBack) this.reviewRounds.set(key, round + 1);
+      this.reviewOutcomes.set(key, sendBack ? "sent_back" : "not_accepted");
+      await this.tasks.log({ runId, taskId: task.id, type: "coordinator_review", message: sendBack ? "revise" : "not_accepted", data: { feedback, research, byRule: true, final, addedFailures: added.map((a) => ({ command: a.command, added: a.added.length + a.more, before: a.before })) } });
+      this.host.log("info", `"${task.title}": ${added.map((a) => `\`${a.command}\``).join(", ")} report${added.length === 1 ? "s" : ""} failures with its drafts that ${added.length === 1 ? "it does" : "they do"} not report without them; ${sendBack ? "sent back by rule" : "not accepted, by rule"}.`);
+      return sendBack ? { accept: false, feedback, outcome: "sent_back" } : { accept: true, outcome: "not_accepted" };
     }
     // A researcher's quoted source lines are looked up in the files. Lines that are not there are sent back by rule,
     // once; what is still not found after that is said in the answer (sourcesNote), never dropped silently.

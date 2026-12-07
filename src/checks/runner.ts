@@ -46,6 +46,11 @@ export interface CheckResult {
   durationMs: number;
   /** Not run, because the user did not approve it. */
   skipped?: boolean;
+  /**
+   * More of the output than `output` holds, when that is only its end: for comparing two runs of a command line
+   * by line (checks/failures.ts). Never put in a prompt.
+   */
+  compare?: string;
   /** The exit code, when the command ran to the end. */
   code?: number | null;
   timedOut?: boolean;
@@ -143,6 +148,9 @@ export type ApproveCommand = (check: CheckConfig) => Promise<boolean>;
  * project, never in whatever folder a terminal happens to be in. With a
  * `terminal`, the command and its output are shown there as it runs.
  */
+/** Most of a command's output kept for comparing two runs. */
+const COMPARE_CHARS = 400_000;
+
 export async function runCheck(check: CheckConfig, cwd: string, signal?: AbortSignal, maxChars = 4000, terminal?: CommandSink): Promise<CheckResult> {
   const started = Date.now();
   const view = terminal?.start(check.command, cwd);
@@ -181,6 +189,7 @@ export async function runCheck(check: CheckConfig, cwd: string, signal?: AbortSi
       code: res.code,
       timedOut: res.timedOut || undefined,
       output: res.timedOut ? `Timed out.\n${tail(combined, maxChars)}` : tail(combined, maxChars),
+      ...(combined.length > maxChars ? { compare: combined.slice(-COMPARE_CHARS) } : {}),
       durationMs: Date.now() - started,
     };
   } catch (err) {

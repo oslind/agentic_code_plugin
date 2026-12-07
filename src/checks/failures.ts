@@ -1,21 +1,75 @@
 import { toPlainText } from "./terminalText";
 
+/** One failure a command printed: as it is shown, and as it is compared between two runs. */
+interface Finding {
+  shown: string;
+  key: string;
+}
+
+const NOT_A_PATH = /^(https?|file|ftp|wss?):|^\d+$/;
+
 /**
- * The lines of a command's output that report a failure (a failing test, an error), normalized so two runs
- * can be compared: timings and colors are dropped.
+ * A line of a linter, type checker or compiler that points at a place in a file, with the place taken out of what
+ * is compared. Comparison on tomlkit, 2026-12-07: a sub-agent's own `mypy tomlkit` went from 10 errors to 53 with
+ * its draft, and none of the lines ("tomlkit/_types.py:45: error: ...") counted as a failure line, so the
+ * command "failed before too" and the draft was accepted. The line and column are not compared: a draft that adds
+ * one line above moves every finding below it, and each would look new.
+ * Forms: "path:12: error: text" and "path:12:5: E501 text" (mypy, flake8, ruff, pylint, gcc, go vet),
+ * "path(12,5): error TS1: text" and "path:12:5 - error TS1: text" (tsc), "12:5  error  text  rule" under a line
+ * with the file's path (eslint), "error[E0308]: text" and "error: text" (rustc and many tools), and "F401 text"
+ * (ruff's own format, the place on the next line). A "note:" line explains another line and is not a finding.
  */
-export function failureLines(output: string): string[] {
-  return toPlainText(output)
-    .split("\n")
-    .map((l) =>
-      l
-        .replace(/\(\s*\d+(\.\d+)?\s*m?s\s*\)/g, "")
-        .replace(/\s+/g, " ")
-        .trim(),
-    )
+function diagnostic(line: string, file: string | undefined): string | undefined {
+  let m: RegExpExecArray | null;
+  if ((m = /^(\S+?):\d+(?::\d+)?:\s+(\S.*)$/.exec(line)) && /[A-Za-z]/.test(m[1]!) && /[./\\]/.test(m[1]!) && !NOT_A_PATH.test(m[1]!) && !/^note\b/i.test(m[2]!)) return `${m[1]}: ${m[2]}`;
+  if ((m = /^(\S+?)\(\d+,\d+\):\s+(error\b.*)$/i.exec(line))) return `${m[1]}: ${m[2]}`;
+  if ((m = /^(\S+?):\d+:\d+\s+-\s+(error\b.*)$/i.exec(line))) return `${m[1]}: ${m[2]}`;
+  if ((m = /^\d+:\d+\s+(error\s+\S.*)$/.exec(line))) return `${file ?? ""}: ${m[1]}`;
+  if (/^(fatal error|error)(\[[\w-]+\])?:\s+\S/.test(line)) return line;
+  if (/^[A-Z]{1,5}\d{2,5}\s+(\[\*\]\s+)?\S/.test(line)) return line;
+  return undefined;
+}
+
+/**
+ * The failures a command's output reports (a failing test, an error, a finding of a linter or type checker),
+ * normalized so two runs can be compared: timings and colors are dropped. A finding that points at a place in a
+ * file is compared without the place, and counted: the second finding with the same text in the same file is not
+ * the first one again.
+ */
+function findings(output: string): Finding[] {
+  const out: Finding[] = [];
+  const seen = new Map<string, number>();
+  let file: string | undefined;
+  for (const raw of toPlainText(output).split("\n")) {
+    const l = raw
+      .replace(/\(\s*\d+(\.\d+)?\s*m?s\s*\)/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!l) continue;
+    // eslint prints the file's path on a line of its own, above its findings.
+    if (/^\S*[\\/]\S+\.\w+$/.test(l)) file = l;
+    const found = diagnostic(l, file);
+    if (found !== undefined) {
+      const n = (seen.get(found) ?? 0) + 1;
+      seen.set(found, n);
+      out.push({ shown: l, key: n > 1 ? `${found} (#${n})` : found });
+      continue;
+    }
     // "TypeError: x" counts too (run 16: a crash's error line was not seen as a failure line).
-    .filter((l) => /\b(FAIL|FAILED|failing|not ok|AssertionError)\b|(^|\s)\w*Error:|[✗✖×]/.test(l))
-    .filter((l, i, all) => l.length > 0 && all.indexOf(l) === i);
+    if (!/\b(FAIL|FAILED|failing|not ok|AssertionError)\b|(^|\s)\w*Error:|[✗✖×]/.test(l)) continue;
+    if (!seen.has(l)) {
+      seen.set(l, 1);
+      out.push({ shown: l, key: l });
+    }
+  }
+  return out;
+}
+
+/** The lines of a command's output that report a failure, as they are shown. */
+export function failureLines(output: string): string[] {
+  return findings(output)
+    .map((f) => f.shown)
+    .filter((l, i, all) => all.indexOf(l) === i);
 }
 
 /**
@@ -48,12 +102,14 @@ export function withoutFolder(output: string, ...folders: (string | undefined)[]
  * without the drafts, or printed failures there that it did not print before. "unknown": no failure lines
  * to compare.
  */
-export function failedBefore(withDrafts: string, without: { passed: boolean; output: string }): "before" | "new" | "unknown" {
+export function failedBefore(withDrafts: string, without: { passed: boolean; output: string; compare?: string }): "before" | "new" | "unknown" {
   if (without.passed) return "new";
-  const now = failureLines(withDrafts);
+  const now = findings(withDrafts);
   if (!now.length) return "unknown";
-  const base = new Set(failureLines(without.output));
-  return now.every((l) => base.has(l)) ? "before" : "new";
+  // The run without the drafts is read whole where it was kept whole: a failure that scrolled out of the end of
+  // its output was still there before.
+  const base = new Set(findings(without.compare ?? without.output).map((f) => f.key));
+  return now.every((f) => base.has(f.key)) ? "before" : "new";
 }
 
 /**
@@ -61,11 +117,12 @@ export function failedBefore(withDrafts: string, without: { passed: boolean; out
  * before. Run 13, question-then-answer: verification's "still left" named the old "average of three" failure
  * (there before the request) instead of the new one, and a fix-up chased a file outside its task.
  */
-export function splitFailures(withDrafts: string, without: { passed: boolean; output: string }): { added: string[]; before: string[] } {
-  const now = failureLines(withDrafts);
-  if (without.passed) return { added: now, before: [] };
-  const base = new Set(failureLines(without.output));
-  return { added: now.filter((l) => !base.has(l)), before: now.filter((l) => base.has(l)) };
+export function splitFailures(withDrafts: string, without: { passed: boolean; output: string; compare?: string }): { added: string[]; before: string[] } {
+  const now = findings(withDrafts);
+  const lines = (fs: Finding[]) => fs.map((f) => f.shown).filter((l, i, all) => all.indexOf(l) === i);
+  if (without.passed) return { added: lines(now), before: [] };
+  const base = new Set(findings(without.compare ?? without.output).map((f) => f.key));
+  return { added: lines(now.filter((f) => !base.has(f.key))), before: lines(now.filter((f) => base.has(f.key))) };
 }
 
 /**

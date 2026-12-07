@@ -69,6 +69,33 @@ export type ReviewSkip = "out_of_turns" | "limit_reached";
  * when there was no review: `outcome` says which, so callers never mistake a
  * missing review for a passed one.
  */
+/**
+ * What a command the sub-agent ran itself reports with its drafts and not without them, counted by the extension
+ * from two runs of the command (orchestrator.addedFailures). Comparison on tomlkit, 2026-12-07: a sub-agent's
+ * `mypy tomlkit` went from 10 errors to 53 with its draft, its report said the tests passed, and the review
+ * accepted the draft.
+ */
+export interface AddedFailures {
+  command: string;
+  /** Failure lines printed with the drafts and not without them. Command output: untrusted. */
+  added: string[];
+  /** How many more there are than `added` shows. */
+  more: number;
+  /** Failures it printed without the drafts too. */
+  before: number;
+  /** The command passed without the drafts. */
+  passedBefore: boolean;
+}
+
+/** What a sub-agent is told when its drafts add failures to a command it ran. Said as a fact; the lines are fenced as command output. */
+export function addedFailuresFeedback(added: AddedFailures[]): string {
+  const parts = added.map((a) => {
+    const lines = a.added.length ? untrustedSection(`\`${a.command}\` ${a.passedBefore ? "passes without your drafts and fails with them" : `reports ${a.added.length + a.more} failure(s) with your drafts that it does not report without them`}${a.added.length ? `. ${a.more ? "The first of them" : "They are"}:` : "."}`, "command output", a.added.join("\n")) : `\`${a.command}\` passes without your drafts and fails with them.`;
+    return `${lines}${a.before ? `\nIt reports ${a.before} failure(s) without your drafts too: those were there before and are not yours to fix.` : ""}`;
+  });
+  return `Checked by rule, by running ${added.length === 1 ? "the command" : "each command"} once without your drafts and once with them:\n${parts.join("\n")}\nFix what your drafts added, or take that part of your change back. Then run the command again and finish.`;
+}
+
 export interface ReviewVerdict {
   accept: boolean;
   feedback?: string;

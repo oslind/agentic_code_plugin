@@ -75,7 +75,7 @@ export class Approvals {
       wrapProvider: (task, provider) => this.s.agentProvider(provider, runId, task.id),
       inbox: (taskId) => this.s.drainInbox(runId, taskId),
       askCoordinator: (task, question, signal) => this.oversight.consultCoordinator(conversationId, runId, task, question, signal),
-      reviewResult: (task, summary, drafts, signal, skip, changes) => this.oversight.reviewResult(conversationId, runId, task, summary, drafts, signal, skip, changes),
+      reviewResult: (task, summary, drafts, signal, skip, changes, added) => this.oversight.reviewResult(conversationId, runId, task, summary, drafts, signal, skip, changes, added),
       attach: (control) => {
         const s = this.oversight.supervised.get(runId);
         if (s) s.control = control;
