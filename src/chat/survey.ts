@@ -13,7 +13,7 @@
  * It adds one model call per part, so it runs only when the user's own settings turn it on.
  */
 import { z } from "zod";
-import { CUT_PROMPT_RATE, estimateTokens, stepReplyReserve, tokenRate } from "../context/budget";
+import { codeRate, CUT_PROMPT_RATE, estimateTokens, stepReplyReserve, tokenRate } from "../context/budget";
 import { Declaration, FileFacts, isTestPath, measuredLines } from "../context/facts";
 import { escapeRegExp } from "../context/outline";
 import { DATA_REMINDER, DATA_RULE, toolDataBlock } from "../context/untrusted";
@@ -136,7 +136,7 @@ export async function measureCodeRate(provider: ModelProvider, facts: FileFacts[
 
 /** Characters of code as shown that one part may hold: the tokens a reader has for code, by the rate measured on this code, or by a careful guess. */
 export function shareChars(contextWindow: number, promptTokens: number, measured: number | undefined): number {
-  const rate = Math.min(tokenRate(), measured !== undefined ? measured * RATE_MARGIN : CODE_RATE_WHEN_UNKNOWN);
+  const rate = Math.min(tokenRate(), measured !== undefined ? measured * RATE_MARGIN : Math.min(codeRate(), CODE_RATE_WHEN_UNKNOWN));
   return Math.floor(shareTokens(contextWindow, promptTokens) * rate);
 }
 

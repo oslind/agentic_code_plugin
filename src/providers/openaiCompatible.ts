@@ -1,4 +1,4 @@
-import { estimateTokens, recordTokenCount, resetTokenCounts, tokenRate } from "../context/budget";
+import { estimateTokens, recordTokenCount, resetTokenCounts, tokenRate, weighedLength } from "../context/budget";
 import { ChatPhase, ChatProgress, ChatRequest, ChatResponse, ModelProvider, StructuredOutputMode } from "./types";
 
 /** Reports a request's phase to its listener, if it has one. Display only, so a listener's error is ignored. */
@@ -255,12 +255,13 @@ export class OpenAICompatibleProvider implements ModelProvider {
    */
   private countPrompt(request: ChatRequest, res: ChatResponse): void {
     const chars = request.messages.reduce((n, m) => n + m.content.length, 0);
-    if (recordTokenCount(this.key, chars, res.promptTokens) !== "cut") return;
+    const weighed = request.messages.reduce((n, m) => n + weighedLength(m.content), 0);
+    if (recordTokenCount(this.key, chars, res.promptTokens, weighed) !== "cut") return;
     const window = this.contextWindow.toLocaleString("en-US");
     this.notice(
       "cut",
       "warning",
-      `The model server counted ${res.promptTokens!.toLocaleString("en-US")} tokens for a prompt of about ${Math.ceil(chars / tokenRate()).toLocaleString("en-US")}, so it most likely dropped part of it: it runs ${this.config.model} with a smaller context window than the ${window} tokens prompts are sized to. Set agentic.model.contextWindow (user settings) to the server's real context size, or raise the server's. Until then the model answers without seeing all of its instructions.`,
+      `The model server counted ${res.promptTokens!.toLocaleString("en-US")} tokens for a prompt of about ${Math.ceil(weighed / tokenRate()).toLocaleString("en-US")}, so it most likely dropped part of it: it runs ${this.config.model} with a smaller context window than the ${window} tokens prompts are sized to. Set agentic.model.contextWindow (user settings) to the server's real context size, or raise the server's. Until then the model answers without seeing all of its instructions.`,
     );
   }
 

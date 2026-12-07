@@ -11,12 +11,37 @@ const MIN_SAMPLE_CHARS = 4000;
 /** No tokenizer reads code or prose this fast: a count this low means the server read only part of the prompt. */
 export const CUT_PROMPT_RATE = 6;
 
+/**
+ * How many times a character of code shown with its line numbers ("  12| text", as read_file and the survey show
+ * it) counts against a character of other text. Comparison runs of 2026-12-07 (qwen3:8b): ordinary prompts ran at
+ * about 4.2 characters per token, numbered code at 2.45 to 2.77. One rate for both is wrong either way round. In
+ * attempt 4 the 47 survey readers' prompts, which are numbered code, set the rate to 2.59 for every prompt after
+ * them: the first sub-agent's rules and task message were counted as 40% of an 8k window when they were 25%, so
+ * its notes were cut to 1,572 characters, and each sub-agent worked in about half of the window.
+ */
+export const CODE_WEIGHT = 1.6;
+
+const NUMBERED_LINE = /^ {0,8}\d{1,7}\|(?: .*)?$/gm;
+
+/** A text's length as the token estimate counts it: lines shown with their number count CODE_WEIGHT times. */
+export function weighedLength(text: string): number {
+  if (!text.includes("|")) return text.length;
+  let code = 0;
+  for (const m of text.matchAll(NUMBERED_LINE)) code += m[0].length;
+  return text.length + Math.round(code * (CODE_WEIGHT - 1));
+}
+
 const counted = new Map<string, number[]>();
 let charsPerToken = DEFAULT_CHARS_PER_TOKEN;
 
-/** Characters per token as estimateTokens counts them now. */
+/** Characters of ordinary text per token as estimateTokens counts them now. */
 export function tokenRate(): number {
   return charsPerToken;
+}
+
+/** Characters of code shown with its line numbers per token, as estimateTokens counts them now. */
+export function codeRate(): number {
+  return charsPerToken / CODE_WEIGHT;
 }
 
 /**
@@ -26,16 +51,17 @@ export function tokenRate(): number {
  * and the server dropped part of them without a word. The rate is the low tenth of a model's newest counts
  * (most prompts are then estimated a little too large, never too small), and the lowest across the models in
  * use. Returns "cut" when the count is so low for the text that the server cannot have read all of it; such a
- * count is never used.
+ * count is never used. `weighed` is the prompt's length with numbered code counted as estimateTokens counts it
+ * (weighedLength), so a prompt of code and a prompt of prose give the same rate.
  */
-export function recordTokenCount(model: string, chars: number, promptTokens: number | undefined): "cut" | undefined {
+export function recordTokenCount(model: string, chars: number, promptTokens: number | undefined, weighed: number = chars): "cut" | undefined {
   if (!(typeof promptTokens === "number" && promptTokens > 0) || chars < MIN_SAMPLE_CHARS) return undefined;
   const rate = chars / promptTokens;
   if (rate > CUT_PROMPT_RATE) return "cut";
   // Between a plausible rate and a cut prompt nothing is certain, and below one character per token the count is not of this text.
   if (rate > 5 || rate < 1) return undefined;
   const list = counted.get(model) ?? [];
-  list.push(rate);
+  list.push(Math.max(weighed, chars) / promptTokens);
   if (list.length > MAX_SAMPLES) list.shift();
   counted.set(model, list);
   const rates = [...counted.values()].filter((l) => l.length >= MIN_SAMPLES).map((l) => [...l].sort((a, b) => a - b)[Math.floor(l.length * 0.1)]!);
@@ -51,10 +77,11 @@ export function resetTokenCounts(): void {
 
 /**
  * Token estimate. Real tokenizers vary by model: the rate starts at 3.5 characters per token and follows
- * the server's own counts once it has enough of them (recordTokenCount).
+ * the server's own counts once it has enough of them (recordTokenCount). Code shown with its line numbers
+ * takes more tokens per character than other text (CODE_WEIGHT).
  */
 export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / charsPerToken);
+  return Math.ceil(weighedLength(text) / charsPerToken);
 }
 
 /** Share of the context window the fixed start of a sub-agent's conversation (its rules and its task message) may take. */
@@ -142,9 +169,19 @@ export function fitToBudget(sections: ContextSection[], budgetTokens: number): F
 const MARKER = "\n[... truncated to fit the context window]";
 
 export function truncateToTokens(text: string, tokens: number): string | undefined {
-  const maxChars = Math.floor(tokens * charsPerToken) - MARKER.length;
+  const room = Math.floor(tokens * charsPerToken) - MARKER.length;
+  if (room < 80) return undefined;
+  const weighed = weighedLength(text);
+  if (weighed <= room) return text;
+  // Numbered code counts for more than its length, so fewer characters of it fit; the start of a text can be
+  // denser than the whole, so the cut is checked and taken in again.
+  let maxChars = Math.floor((room * text.length) / weighed);
+  for (let i = 0; i < 4; i++) {
+    const over = weighedLength(text.slice(0, maxChars)) / room;
+    if (over <= 1) break;
+    maxChars = Math.floor(maxChars / over);
+  }
   if (maxChars < 80) return undefined;
-  if (text.length <= maxChars) return text;
   const slice = text.slice(0, maxChars);
   const lastLine = slice.lastIndexOf("\n");
   return (lastLine > maxChars / 2 ? slice.slice(0, lastLine) : slice) + MARKER;

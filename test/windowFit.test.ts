@@ -10,7 +10,7 @@ import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { OverlayFiles } from "../src/changes/overlay";
 import { eventToEntry } from "../src/chat/eventFeed";
-import { DEFAULT_CHARS_PER_TOKEN, estimateTokens, HEAD_SHARE, recordTokenCount, resetTokenCounts, RESULT_SHARE, stepReplyReserve, tokenRate } from "../src/context/budget";
+import { CODE_WEIGHT, codeRate, DEFAULT_CHARS_PER_TOKEN, estimateTokens, HEAD_SHARE, recordTokenCount, resetTokenCounts, RESULT_SHARE, stepReplyReserve, tokenRate, truncateToTokens, weighedLength } from "../src/context/budget";
 import { DATA_TAG, untrustedSection } from "../src/context/untrusted";
 import { DEFAULT_CONTEXT_WINDOW, OpenAICompatibleConfig, OpenAICompatibleProvider, serverWindow, WindowNotice } from "../src/providers/openaiCompatible";
 import { ChatMessage, ChatRequest, ModelProvider } from "../src/providers/types";
@@ -118,6 +118,76 @@ describe("token counts follow the server's own", () => {
   });
 });
 
+describe("code shown with its line numbers is counted apart from other text", () => {
+  const numbered = (n: number) => Array.from({ length: n }, (_, i) => `${String(i + 1).padStart(4)}| value_${i} = compute_something(${i}, "x")`).join("\n");
+
+  it("counts a numbered line 1.6 times, and nothing else", () => {
+    const prose = "The parser reads a table | a key | a value.\nIt has 12| in a sentence, and a list:\n- 1| not a numbered line\n";
+    expect(weighedLength(prose)).toBe(prose.length);
+    const code = numbered(100);
+    expect(weighedLength(code)).toBe(code.length + Math.round((code.length - 99) * (CODE_WEIGHT - 1)));
+    expect(weighedLength(`${prose}${code}`)).toBe(prose.length + weighedLength(code));
+    expect(weighedLength(`${code}\n${prose}`)).toBe(prose.length + 1 + weighedLength(code));
+    // An empty numbered line is one too.
+    expect(weighedLength("   7|\n   8| x")).toBeGreaterThan("   7|\n   8| x".length);
+    expect(estimateTokens(code)).toBe(Math.ceil(weighedLength(code) / 3.5));
+    expect(codeRate()).toBeCloseTo(3.5 / CODE_WEIGHT, 5);
+  });
+
+  it("does not let the survey readers' prompts set the rate for every prompt after them (tomlkit comparison, attempt 4)", () => {
+    // That run: 47 readers' prompts of numbered code at about 2.6 characters per token came first. Every prompt after
+    // them was counted at 2.59, ordinary text at 4.2 included, so the first sub-agent's rules and task message were
+    // taken for 40% of the window at 25% of it, and its notes were cut to 1,572 characters.
+    const rules = "You are a reader. ".repeat(80);
+    for (let i = 0; i < 47; i++) {
+      const prompt = `${rules}\n${numbered(420)}`;
+      // The server's count: the rules at 4.2 characters per token, the code at 2.6.
+      const tokens = Math.round(rules.length / 4.2 + (prompt.length - rules.length) / 2.6);
+      expect(recordTokenCount("m", prompt.length, tokens, weighedLength(prompt))).toBeUndefined();
+    }
+    expect(tokenRate()).toBeGreaterThan(4);
+    expect(tokenRate()).toBeLessThanOrEqual(4.5);
+    expect(codeRate()).toBeGreaterThan(2.5);
+    expect(codeRate()).toBeLessThan(2.85);
+    // Without the weighing the same counts give the code's rate for everything.
+    resetTokenCounts();
+    for (let i = 0; i < 47; i++) {
+      const prompt = `${rules}\n${numbered(420)}`;
+      recordTokenCount("m", prompt.length, Math.round(rules.length / 4.2 + (prompt.length - rules.length) / 2.6));
+    }
+    expect(tokenRate()).toBeLessThan(2.8);
+  });
+
+  it("cuts numbered code to the tokens it takes", () => {
+    const code = numbered(400);
+    const cut = truncateToTokens(code, 1000)!;
+    expect(estimateTokens(cut)).toBeLessThanOrEqual(1000);
+    expect(estimateTokens(cut)).toBeGreaterThan(900);
+    const prose = "word ".repeat(4000);
+    expect(truncateToTokens(prose, 1000)!.length).toBeGreaterThan(cut.length * 1.4);
+    // Prose first, code after: the cut is still within the tokens.
+    expect(estimateTokens(truncateToTokens(`${"word ".repeat(300)}\n${code}`, 1000)!)).toBeLessThanOrEqual(1000);
+    expect(estimateTokens(truncateToTokens(`${code}\n${"word ".repeat(3000)}`, 1000)!)).toBeLessThanOrEqual(1000);
+  });
+
+  it("gives a sub-agent that starts right after the readers its notes", async () => {
+    const rules = "You are a reader. ".repeat(80);
+    for (let i = 0; i < 47; i++) {
+      const prompt = `${rules}\n${numbered(420)}`;
+      recordTokenCount("fake", prompt.length, Math.round(rules.length / 4.2 + (prompt.length - rules.length) / 2.6), weighedLength(prompt));
+    }
+    const survey = Array.from({ length: 60 }, (_, i) => `- pkg/file_${i}.py:${i * 7 + 1} name_${i}: this function repeats the same four checks and could be one loop.`).join("\n");
+    const model = scripted([{ tool: "finish", summary: "Wrote it." }], 8192);
+    const { w } = await worker(model, task(["ANALYSIS.md"], "Write ANALYSIS.md."), {}, { context: [{ name: "the survey of the project's code", priority: 65, text: untrustedSection("A survey of the project's code:", "the survey of the project's code", survey) }] });
+    await w.run();
+    const [system, first] = model.requests[0]!.messages;
+    expect(estimateTokens(system!.content) + estimateTokens(first!.content)).toBeLessThanOrEqual(Math.floor(8192 * HEAD_SHARE));
+    // More than 5,000 characters of it, where that run's sub-agent got 1,572.
+    expect(first!.content.length).toBeGreaterThan(5000);
+    expect(first!.content).toContain("name_40:");
+  });
+});
+
 describe("the reply's share of the window", () => {
   it("is a quarter of the window, and the 4096 that 16k and larger windows always had", () => {
     expect(stepReplyReserve(8192)).toBe(2048);
@@ -212,7 +282,7 @@ describe("a file read is sized to the window", () => {
     expect(estimateTokens(out.output)).toBeLessThanOrEqual(max);
     const to = out.read![0]!.to;
     expect(out.read).toEqual([{ path: "src/big.py", from: 1, to, total: 1401, cut: false }]);
-    expect(to).toBeGreaterThan(60);
+    expect(to).toBeGreaterThan(40);
     expect(to).toBeLessThan(300);
     expect(out.output).toContain(`[lines ${to + 1}-1401 not shown; read again with startLine=${to + 1}]`);
     // The next read starts where it was told, and gets the next part.
@@ -224,8 +294,12 @@ describe("a file read is sized to the window", () => {
   it("reads 300 lines as before when the window has room, or when no size is given", async () => {
     const root = await project({ "src/big.py": pyFile(1400) });
     const sandbox = await WorkspaceSandbox.create(root);
-    const wide = await executeTool({ tool: "read_file", path: "src/big.py" }, { sandbox, checks: [], maxResultTokens: Math.floor(32768 * RESULT_SHARE) });
+    // Code with its line numbers is counted as the tokens it takes, so these 300 lines of 50 characters need more than a 32k window's share.
+    const wide = await executeTool({ tool: "read_file", path: "src/big.py" }, { sandbox, checks: [], maxResultTokens: Math.floor(65536 * RESULT_SHARE) });
     expect(wide.read![0]!.to).toBe(300);
+    const mid = await executeTool({ tool: "read_file", path: "src/big.py" }, { sandbox, checks: [], maxResultTokens: Math.floor(32768 * RESULT_SHARE) });
+    expect(mid.read![0]!.to).toBeGreaterThan(200);
+    expect(estimateTokens(mid.output)).toBeLessThanOrEqual(Math.floor(32768 * RESULT_SHARE));
     const unset = await executeTool({ tool: "read_file", path: "src/big.py" }, { sandbox, checks: [] });
     expect(unset.read![0]!.to).toBe(300);
   });

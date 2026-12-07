@@ -6,7 +6,7 @@ import { ProjectFiles, readIfThere } from "../tools/sandbox";
 import { ToolCall } from "../tools/protocol";
 import { isSecretPath } from "../tools/policy";
 import { DATA_REMINDER, neutralize, restoreNeutralized, safeFileName, toolDataBlock } from "../context/untrusted";
-import { tokenRate } from "../context/budget";
+import { codeRate, tokenRate } from "../context/budget";
 import { renameLeftovers } from "../coordinator/review";
 
 const MAX_READ_LINES = 300;
@@ -40,11 +40,14 @@ export interface ToolContext {
   maxResultTokens?: number;
 }
 
-/** Characters a result's project text may take under `maxResultTokens`, or `fixed` when that is smaller or nothing is set. */
-export function resultChars(maxResultTokens: number | undefined, fixed: number): number {
+/**
+ * Characters a result's project text may take under `maxResultTokens`, or `fixed` when that is smaller or nothing
+ * is set. `numbered`: the text is code shown with its line numbers, which takes more tokens per character.
+ */
+export function resultChars(maxResultTokens: number | undefined, fixed: number, numbered = false): number {
   if (!(maxResultTokens && maxResultTokens > 0)) return fixed;
   // The fence, the header line and the note on where to read on take a little of the same room.
-  return Math.max(400, Math.min(fixed, Math.floor(maxResultTokens * tokenRate()) - 300));
+  return Math.max(400, Math.min(fixed, Math.floor(maxResultTokens * (numbered ? codeRate() : tokenRate())) - 300));
 }
 
 /** The lines of a file a read actually showed the model, so coverage counts what was seen, not what was asked for. */
@@ -123,7 +126,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         const start = Math.max(1, call.startLine ?? 1);
         const wanted = Math.min(lines.length, call.endLine ?? start + MAX_READ_LINES - 1, start + MAX_READ_LINES - 1);
         // As many of the lines asked for as fit the result's share of the context, and always the first one.
-        const room = resultChars(ctx.maxResultTokens, Number.MAX_SAFE_INTEGER);
+        const room = resultChars(ctx.maxResultTokens, Number.MAX_SAFE_INTEGER, true);
         const shown: string[] = [];
         let used = 0;
         for (let n = start; n <= wanted; n++) {
@@ -146,7 +149,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         // Benchmark pass 1, find-throwing: a researcher given 15 files spent a model call (about 30 s) on each.
         // One call reads them all, each cut to its share of a fixed budget so the reply stays small.
         const paths = call.paths.map((x) => x.trim()).filter(Boolean);
-        const share = Math.max(400, Math.floor(resultChars(ctx.maxResultTokens, MAX_READ_FILES_CHARS) / Math.max(1, paths.length)));
+        const share = Math.max(400, Math.floor(resultChars(ctx.maxResultTokens, MAX_READ_FILES_CHARS, true) / Math.max(1, paths.length)));
         const parts: Part[] = [];
         const read: FileRead[] = [];
         for (const p of paths) {

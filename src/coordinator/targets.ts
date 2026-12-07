@@ -8,7 +8,7 @@
  * Here that is counted from the files before the work starts: the planner is shown the sizes of what it planned
  * and plans again, and the sub-agent is shown the lines of its target before its first step.
  */
-import { HEAD_SHARE, PREPARE_SHARE, stepReplyReserve, tokenRate } from "../context/budget";
+import { codeRate, HEAD_SHARE, PREPARE_SHARE, stepReplyReserve } from "../context/budget";
 import { CODE_FILE, Declaration, declarationsOf, isTestPath } from "../context/facts";
 import { safeFileName } from "../context/untrusted";
 import { namesNotInFiles } from "../chat/survey";
@@ -61,12 +61,12 @@ export function targetRoom(contextWindow: number): number {
 
 /** Tokens it takes to show lines numbered as read_file shows them ("  12| text"). */
 export function shownTokens(chars: number, lines: number): number {
-  return Math.ceil((chars + 6 * lines) / tokenRate());
+  return Math.ceil((chars + 6 * lines) / codeRate());
 }
 
 /** About how many lines of code fit in `tokens`, at 38 characters a line (tomlkit: 30; this repository: 46). */
 export function roomLines(tokens: number): number {
-  return Math.max(10, Math.floor((tokens * tokenRate()) / 44 / 10) * 10);
+  return Math.max(10, Math.floor((tokens * codeRate()) / 44 / 10) * 10);
 }
 
 interface Mention {

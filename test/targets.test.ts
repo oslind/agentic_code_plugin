@@ -67,8 +67,8 @@ describe("what one sub-agent can have in front of it", () => {
     expect(targetRoom(32768)).toBe(6403);
     // A window the server did not report counts as the default one.
     expect(targetRoom(0)).toBe(targetRoom(32768));
-    expect(roomLines(targetRoom(8192))).toBe(100);
-    expect(roomLines(targetRoom(32768))).toBe(500);
+    expect(roomLines(targetRoom(8192))).toBe(60);
+    expect(roomLines(targetRoom(32768))).toBe(310);
   });
 });
 
@@ -169,14 +169,14 @@ describe("a task that is too large", () => {
   it("tells the planner what was measured and one way out, and the sub-agent how to work on it", () => {
     const found = tooLarge({ id: "split", title: "Split the class", instructions: "Split the Container class." }, files({ "pkg/container.py": CONTAINER }), targetRoom(8192))!;
     const text = sizeFeedback([found], 8192);
-    expect(text).toMatch(/^Checked by rule against the project's files: a sub-agent works in a context window of 8,192 tokens and can have about 100 lines of code in front of it while it changes them\. This task gives it more:\n- split: `Container` in pkg\/container\.py is lines 4-323 \(320 lines\)\. Its functions: /);
+    expect(text).toMatch(/^Checked by rule against the project's files: a sub-agent works in a context window of 8,192 tokens and can have about 60 lines of code in front of it while it changes them\. This task gives it more:\n- split: `Container` in pkg\/container\.py is lines 4-323 \(320 lines\)\. Its functions: /);
     expect(text).toMatch(/\nPlan this task again, and only this one\. Give each one place that fits: one function or method, written as above/);
     expect(text).not.toMatch(/put back by the extension/);
     expect(sizeFeedback([found], 8192, 1)).toMatch(/\nThe plan's other task stays as it is and is put back by the extension: do not write it again\. A new task may wait for it by its id\.$/);
     expect(sizeFeedback([found, found], 8192, 5)).toMatch(/\nPlan these tasks again, and only these\. [\s\S]*\nThe plan's other 5 tasks stay as they are and are put back by the extension: do not write them again\. A new task may wait for one of them by its id\.$/);
     expect(estimateTokens(text)).toBeLessThan(400);
     expect(sizeNote(found, 8192, true)).toBe(
-      "Checked by rule: `Container` in pkg/container.py is lines 4-323 (320 lines). That is more than you can have in front of you at once in this context window (about 100 lines). Do not try to rewrite all of it. Its first lines are shown below your task. Read the part you need with read_file (startLine, endLine), make one small and complete change that the task asks for, and check it. Then finish, and say in your summary which lines you changed and what of the task is still to do.",
+      "Checked by rule: `Container` in pkg/container.py is lines 4-323 (320 lines). That is more than you can have in front of you at once in this context window (about 60 lines). Do not try to rewrite all of it. Its first lines are shown below your task. Read the part you need with read_file (startLine, endLine), make one small and complete change that the task asks for, and check it. Then finish, and say in your summary which lines you changed and what of the task is still to do.",
     );
   });
 });
@@ -442,7 +442,7 @@ describe("a sub-agent and the place its task is about", () => {
     };
     await new Orchestrator({ store, runId: run.id, provider, workspaceRoot: repo, checks: [], retryDelayMs: 1, maxParallel: 1, approveTool: async () => false, askUser: async () => "go on" }).run();
     const [bigTask, bigRead] = firsts.get("big")!;
-    expect(bigTask).toContain("Checked by rule: `Container.append` in pkg/container.py is lines 18-319 (302 lines). That is more than you can have in front of you at once in this context window (about 100 lines). Do not try to rewrite all of it. Its first lines are shown below your task.");
+    expect(bigTask).toContain("Checked by rule: `Container.append` in pkg/container.py is lines 18-319 (302 lines). That is more than you can have in front of you at once in this context window (about 60 lines). Do not try to rewrite all of it. Its first lines are shown below your task.");
     expect(bigRead).toMatch(/Before your first step, the extension read these for you[\s\S]* {2}18\| {5}def append\(self, value\):/);
     expect(bigRead).not.toContain("import os");
     // The task that fits gets its function's lines and no note.
@@ -454,7 +454,7 @@ describe("a sub-agent and the place its task is about", () => {
     const events = log.filter((e) => e.type === "target_size");
     expect(events.map((e) => e.taskId)).toEqual(["big"]);
     expect(eventToEntry(events[0]!, (await store.load(run.id)).tasks)!.text).toBe(
-      "Checked by rule: `Container.append` in pkg/container.py is 302 lines, more than I can have in front of me at once in this context window (about 100 lines). I was told to make one small, complete change there and to say what is left.",
+      "Checked by rule: `Container.append` in pkg/container.py is 302 lines, more than I can have in front of me at once in this context window (about 60 lines). I was told to make one small, complete change there and to say what is left.",
     );
   });
 });

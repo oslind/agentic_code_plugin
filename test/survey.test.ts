@@ -270,7 +270,9 @@ describe("the size of a part, by how the model counts this project's code", () =
   it("sizes a part by the measured rate less a margin, by a careful guess without one, and never above the rate of the prompts so far", () => {
     const tokens = shareTokens(8192, 500);
     expect(shareChars(8192, 500, 2.45)).toBe(Math.floor(tokens * 2.45 * 0.9));
-    expect(shareChars(8192, 500, undefined)).toBe(Math.floor(tokens * CODE_RATE_WHEN_UNKNOWN));
+    // Without a count of its own: the rate numbered code is counted at (3.5 / 1.6 before any prompt was counted), at most 2.5.
+    expect(shareChars(8192, 500, undefined)).toBe(Math.floor(tokens * (3.5 / 1.6)));
+    expect(3.5 / 1.6).toBeLessThan(CODE_RATE_WHEN_UNKNOWN);
     // The prompts so far ran at the default 3.5: a higher count on the sample does not make the parts larger than that.
     expect(shareChars(8192, 500, 5)).toBe(Math.floor(tokens * 3.5));
     // The run's own numbers: a part of that size shown at 2.45 characters per token leaves the reply its room.
