@@ -19,22 +19,30 @@ export const COMMAND_RISK_PLAIN =
 export const COMMAND_RISK =
   "It runs in a copy of the project that has the pending changes, but that copy is not a sandbox: like any command it runs as you, so it can read and change files anywhere your account can, your project included, and use the network. Only allow it if you trust it.";
 
-export function commandLeavesProject(command: string): string | undefined {
+export function commandLeavesProject(command: string, platform: NodeJS.Platform = process.platform): string | undefined {
   const raw = command.trim();
   if (!raw) return "The command is empty.";
   if (raw.length > 500) return "The command is too long.";
   if (/[\r\n]/.test(raw)) return "The command must be one line.";
   // Substitutions and variables can expand to any path, e.g. $HOME, $_, $(pwd)/.. or cmd.exe's %USERPROFILE%.
   // ($1 and the like stay allowed: awk '{print $1}' is common and they are not paths in a one-line command.)
-  if (/`|\$\(|\$\{|\$[A-Za-z_]|%[A-Za-z_][\w()]+%/.test(raw)) return "Variables, `$(...)` and backticks are not allowed, because they can point outside the project.";
+  // Second audit of 0.7.0, F4: cmd.exe also expands %CD:~0,3% and other %...% forms, so on Windows any %...% pair is
+  // refused (elsewhere date +"%Y%m%d" stays allowed).
+  const cmdVariable = platform === "win32" ? /%[^%\s]+%/ : /%[A-Za-z_][\w()]+%|%[A-Za-z_][\w()]*:[^%]*%/;
+  if (/`|\$\(|\$\{|\$[A-Za-z_]/.test(raw) || cmdVariable.test(raw)) return "Variables, `$(...)` and backticks are not allowed, because they can point outside the project.";
   // Gemini audit MED-5: quotes and backslashes join text in a shell (cat .""./x is cat ../x), so the path checks
   // also look at the command with them taken out.
-  const bare = raw.replace(/["'\\]/g, "");
+  // cmd.exe drops a caret before any character (cd ^.^. is cd ..), so on Windows carets are taken out too.
+  const bare = raw.replace(platform === "win32" ? /["'\\^]/g : /["'\\]/g, "");
   for (const c of raw === bare ? [raw] : [raw, bare]) {
     const outside = pathLeaves(c);
     if (outside) return outside;
   }
   if (/(^|[\s;&|(])(sudo|su|doas|ssh|scp|rsync|chroot)(\s|$)/.test(bare)) return "This command can reach outside the project.";
+  // A bare cd (or pushd/chdir) goes to the home folder, or prints the folder on Windows.
+  if (/(^|[;&|(])\s*(cd|pushd|chdir)\s*($|[;&|)])/i.test(bare)) return "`cd` with no folder goes to the home folder, which is outside the project.";
+  // Downloaded text piped into a shell or interpreter runs code nobody has seen.
+  if (/\|\s*(sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cmd|python3?|node|perl|ruby|php)(\.exe)?\b/i.test(bare)) return "Piping text into a shell or interpreter is not allowed, because it runs code nobody has seen.";
   return undefined;
 }
 
@@ -43,7 +51,8 @@ export function commandLeavesProject(command: string): string | undefined {
  * operator, `,` or `{` (brace expansion: {cat,/etc/passwd}) or `@` (curl -d @/etc/passwd).
  */
 function pathLeaves(c: string): string | undefined {
-  if (/(^|[\s=:'"(;&|<>,{@[])\.\.(?=$|[\\/\s'";&|<>),}\]])/.test(c)) return "`..` is not allowed, because it leads out of the project.";
+  // Second audit of 0.7.0, F4: `..` as any path segment, also after a folder (src/../..).
+  if (/(^|[\s=:'"(;&|<>,{@[\\/])\.\.(?=$|[\\/\s'";&|<>),}\]])/.test(c)) return "`..` is not allowed, because it leads out of the project.";
   if (/(^|[\s=:'"(;&|<>,{@[])~(?=$|[\\/\s'";&|<>),}\]])/.test(c) || /(^|[\s=:'"(;&|<>,{@[])~[A-Za-z_]/.test(c)) return "`~` (the home folder) is outside the project.";
   // Absolute paths. /dev/null is the one exception, for discarding output.
   const withoutNull = c.replace(/(^|[\s=:'"(;&|<>,{@[])\/dev\/null(?=$|[\s'";&|<>)])/g, "$1");
