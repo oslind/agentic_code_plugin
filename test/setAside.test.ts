@@ -210,6 +210,21 @@ describe("a fix-up plan does not start an out-of-steps task again", () => {
     expect(repeatsSpentTask([again], run([{ path: "tomlkit/container.py", status: "rejected", setAside: "task_failed" }]))).toEqual([again]);
   });
 
+  it("keeps a fix-up task on another place of the same file (tomlkit comparison, attempt 4)", () => {
+    // That run: "Split Container.append" ran out of steps, and the fix-up plans' tasks on four other functions of
+    // container.py were all left out as the same task again.
+    const append = t("split", ["tomlkit/container.py"], { title: "Split Container.append", instructions: "Refactor tomlkit/container.py Container.append (lines 299-492) into smaller functions.", status: "failed", outOfSteps: true });
+    const r = run([], [append]);
+    const candidate = { id: "validate", title: "Simplify _validate_table_candidate", instructions: "Convert tomlkit/container.py line 494-517 to a single loop with a helper for the four repeated checks.", fileScope: ["tomlkit/container.py"] };
+    const render = { id: "render", title: "Extract line-break checks", instructions: "Move the repeated check in `Container._render_table` of tomlkit/container.py into a helper method.", fileScope: ["tomlkit/container.py"] };
+    expect(repeatsSpentTask([candidate, render], r)).toEqual([]);
+    // The same function again, by its name or by lines inside the same range, is the same task.
+    const sameName = { id: "again", title: "Finish the split", instructions: "Finish splitting `Container.append` in tomlkit/container.py.", fileScope: ["tomlkit/container.py"] };
+    const sameLines = { id: "part", title: "Split the first part", instructions: "Extract lines 303-316 of tomlkit/container.py into a helper.", fileScope: ["tomlkit/container.py"] };
+    const noPlace = { id: "file", title: "Tidy the container", instructions: "Clean up tomlkit/container.py.", fileScope: ["tomlkit/container.py"] };
+    expect(repeatsSpentTask([sameName, sameLines, noPlace, candidate], r)).toEqual([sameName, sameLines, noPlace]);
+  });
+
   it("keeps a fix-up for a file that has a draft, for other files too, and for a task that failed another way", () => {
     const again = { id: "split-again", fileScope: ["tomlkit/container.py"] };
     expect(repeatsSpentTask([again], run([{ path: "tomlkit/container.py", status: "pending" }]))).toEqual([]);

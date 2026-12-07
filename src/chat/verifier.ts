@@ -42,7 +42,7 @@ import * as path from "path";
 import { normalizeWorkspacePath } from "../tools/paths";
 import { DraftsNow, draftsLine, draftsOf, NO_DRAFTS } from "../changes/draftsNow";
 import { COORDINATOR, REMEMBER_NOTE } from "./runApprovals";
-import { digest, digestChars, fittingPlaces } from "./survey";
+import { codeNames, digest, digestChars, fittingPlaces } from "./survey";
 import { roomLines, targetRoom } from "../coordinator/targets";
 
 /** Whether a workspace-relative file exists. Never looks outside the workspace. */
@@ -58,16 +58,44 @@ async function fileExists(root: string, rel: string): Promise<boolean> {
  * run for what is left. After research, a check that the answer covers the
  * question.
  */
+/** The places a task's text names in its files: code names (a path's own words left out) and "lines a-b". */
+function placesOf(t: { title?: string; instructions?: string; fileScope: string[] }): { names: Set<string>; ranges: [number, number][] } {
+  const text = `${t.title ?? ""}\n${t.instructions ?? ""}`;
+  const pathWords = new Set(t.fileScope.flatMap((p) => p.split(/[/.]/)));
+  const ranges = [...text.matchAll(/\blines?\s+(\d+)\s*(?:-|–|to|and)\s*(\d+)/gi)].map((m) => [Number(m[1]), Number(m[2])] as [number, number]).filter(([a, b]) => a <= b);
+  // "Container.append" written plainly is a name too: its last part, as codeNames gives a name in backticks.
+  const dotted = [...text.matchAll(/\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b/g)].map((m) => m[0].split(".").pop()!);
+  return { names: new Set([...codeNames(text), ...dotted].filter((n) => n.length >= 3 && !pathWords.has(n))), ranges };
+}
+
 /**
  * Fix-up tasks that would only repeat a task of the run that failed because its sub-agent ran out of steps (after
- * its automatic retries): every file of the task's scope is a file of such a task, and no draft of it is kept
- * (waiting or accepted). A scope with a pattern, or with any other file, is other work and is not one of these.
+ * its automatic retries): every file of the task's scope is a file of such a task, no draft of it is kept
+ * (waiting or accepted), and it is about the same place. A scope with a pattern, or with any other file, is other
+ * work and is not one of these.
+ *
+ * The same place: the fix-up task names no function, class or lines at all (the file again, from nothing), or it
+ * names one that a spent task of that file names too, or lines that overlap its lines. Comparison attempt 4: after
+ * "Split Container.append" (container.py lines 299-492) ran out of steps, the fix-up plans named four other
+ * functions of container.py, three of them small (lines 494-517, 748-766, 265-322). All were left out as the
+ * same task again, by the file's name alone, and the run ended with nothing changed there.
  */
-export function repeatsSpentTask<T extends { fileScope: string[] }>(planned: T[], run: Pick<Run, "tasks" | "changes">): T[] {
-  const spent = new Set(run.tasks.filter((t) => t.status === "failed" && t.outOfSteps).flatMap((t) => t.fileScope));
+export function repeatsSpentTask<T extends { title?: string; instructions?: string; fileScope: string[] }>(planned: T[], run: Pick<Run, "tasks" | "changes">): T[] {
+  const spentTasks = run.tasks.filter((t) => t.status === "failed" && t.outOfSteps);
+  const spent = new Set(spentTasks.flatMap((t) => t.fileScope));
   if (!spent.size) return [];
   const kept = new Set((run.changes ?? []).filter((c) => c.status === "pending" || c.status === "accepted").map((c) => c.path));
-  return planned.filter((t) => t.fileScope.length > 0 && t.fileScope.every((f) => !/[*?[{]/.test(f) && spent.has(f) && !kept.has(f)));
+  return planned.filter((t) => {
+    if (!(t.fileScope.length > 0 && t.fileScope.every((f) => !/[*?[{]/.test(f) && spent.has(f) && !kept.has(f)))) return false;
+    const mine = placesOf(t);
+    if (!mine.names.size && !mine.ranges.length) return true;
+    return spentTasks
+      .filter((s) => s.fileScope.some((f) => t.fileScope.includes(f)))
+      .some((s) => {
+        const theirs = placesOf(s);
+        return [...mine.names].some((n) => theirs.names.has(n)) || mine.ranges.some(([a, b]) => theirs.ranges.some(([c, d]) => a <= d && c <= b));
+      });
+  });
 }
 
 /** What each file a run changed held before the run's first change to it (new files are left out). */
