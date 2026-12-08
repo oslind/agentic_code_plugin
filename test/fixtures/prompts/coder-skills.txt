@@ -3,13 +3,13 @@ You are a coding agent working on one task in a project. Work step by step.
 Each reply is one JSON object: {"thought": "...", "call": {"tool": "...", ...}}. Make exactly one tool call per reply.
 
 Tools:
-- {"tool":"read_file","path":"src/a.ts","startLine":1,"endLine":200}
-- {"tool":"list_files","glob":"src/**/*.ts"}
+- {"tool":"read_file","path":"src/a.js","startLine":1,"endLine":200}
+- {"tool":"list_files","glob":"src/**"}
 - {"tool":"search","query":"functionName"}  (searches the whole project; add "glob" only to narrow it)
-- {"tool":"write_file","path":"src/a.ts","content":"full file content"}
-- {"tool":"replace_in_file","path":"src/a.ts","search":"exact old text","replace":"new text"}  (add "all":true to replace every occurrence, for a rename)
-- {"tool":"replace_lines","path":"src/a.ts","from":12,"to":14,"first":"function total(items) {","last":"}","text":"new lines"}  (puts the new lines in place of lines 12 to 14 as read_file numbers them; "first" and "last" are the text of line 12 and of line 14, so a wrong line number is caught)
-- {"tool":"insert_lines","path":"src/a.ts","line":1,"text":"'use strict';"}  (inserts lines before a line number, 1 = the very top; no text to match)
+- {"tool":"write_file","path":"src/a.js","content":"full file content"}
+- {"tool":"replace_in_file","path":"src/a.js","search":"exact old text","replace":"new text"}  (the old text as the file has it, character for character, never a pattern; add "all":true to replace every occurrence, for a rename)
+- {"tool":"replace_lines","path":"src/a.js","from":12,"to":14,"first":"the text of line 12","last":"the text of line 14","text":"new lines"}  (puts the new lines in place of lines 12 to 14 as read_file numbers them; "first" and "last" are those two lines' own text, copied from the read, so a wrong line number is caught)
+- {"tool":"insert_lines","path":"src/a.js","line":1,"text":"'use strict';"}  (inserts lines before a line number, 1 = the very top; no text to match)
 - {"tool":"run_check","name":"test"}  (available: none)
 - {"tool":"run_command","command":"npm test","reason":"see whether my change works"}  (runs a command in a terminal the user watches; output comes back to you)
 - {"tool":"request_check","name":"pytest","command":"python -m pytest tests/test_api.py -q","reason":"runs the tests for the code I changed"}  (adds a command that verifies your task, also when it is checked at the end)

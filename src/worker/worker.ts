@@ -20,7 +20,7 @@ export { isConventionSkill };
 import { Skill, SkillRole } from "../skills/skill";
 import { compactHistory } from "./history";
 import { compactSteps, planStepCompaction } from "./stepSummary";
-import { executeTool, realBreaks, replaceLines, resultChars } from "./tools";
+import { executeTool, realBreaks, replaceLines, resultChars, searchAsRead } from "./tools";
 import { prepareContext } from "./prepare";
 import type { Target } from "../coordinator/targets";
 import { AgentRole, isPlainCheckName, isTestCommand, markForgedNotes, notAvailable, offeredTools, offeredTurnSchema, roleAllows, roleOf, UNMET_NOTE } from "./roles";
@@ -276,7 +276,21 @@ Test task rules (every file of this task is a test file):
 - Before you finish, run the tests with run_command or run_check after your last change, and say in your summary how many passed and failed, from that output.
 - Never change a test's expected value or inputs just to make it pass, unless your task asks for that. If a test fails because the code it tests is wrong and that code is not in your files, keep the test, finish, and name the file and the failing test in your summary.`;
 
+/**
+ * The path the tool examples show: the first file of the task itself, when that is a plain path. Comparison
+ * attempt 6 (2026-12-08): the examples said src/a.ts, and the first step of all six attempts on code, and of four
+ * document writers, was a read or a write under src/, which that project does not have. The examples also gave
+ * "}" as a last line, and six replace_lines calls on Python sent "}". An example is copied, so it shows this
+ * task's own file, and says what goes in "first" and "last" instead of a line of some other language.
+ */
+export function examplePath(fileScope: string[]): { path: string; glob: string } {
+  const own = fileScope.find((f) => /^[\w./-]+$/.test(f) && /\.\w+$/.test(f) && !f.split("/").includes(".."));
+  const dir = own?.includes("/") ? own.slice(0, own.lastIndexOf("/")) : undefined;
+  return { path: JSON.stringify(own ?? "path/to/file"), glob: JSON.stringify(dir ? `${dir}/**` : "**") };
+}
+
 export function systemPrompt(task: Task, checks: CheckConfig[], withSkills = false, tools: Set<ToolCall["tool"]> = ALL_CODER_TOOLS, role: AgentRole = "editor", exampleCommand?: string): string {
+  const { path: file, glob } = examplePath(task.fileScope);
   return `You are a coding agent working on one task in a project. Work step by step.
 
 Each reply is one JSON object: {"thought": "...", "call": {"tool": "...", ...}}. Make exactly one tool call per reply.
@@ -284,13 +298,13 @@ Each reply is one JSON object: {"thought": "...", "call": {"tool": "...", ...}}.
 Tools:
 ${toolLines(
   [
-    ["read_file", `- {"tool":"read_file","path":"src/a.ts","startLine":1,"endLine":200}`],
-    ["list_files", `- {"tool":"list_files","glob":"src/**/*.ts"}`],
+    ["read_file", `- {"tool":"read_file","path":${file},"startLine":1,"endLine":200}`],
+    ["list_files", `- {"tool":"list_files","glob":${glob}}`],
     ["search", `- {"tool":"search","query":"functionName"}  (searches the whole project; add "glob" only to narrow it)`],
-    ["write_file", `- {"tool":"write_file","path":"src/a.ts","content":"full file content"}`],
-    ["replace_in_file", `- {"tool":"replace_in_file","path":"src/a.ts","search":"exact old text","replace":"new text"}  (add "all":true to replace every occurrence, for a rename)`],
-    ["replace_lines", `- {"tool":"replace_lines","path":"src/a.ts","from":12,"to":14,"first":"function total(items) {","last":"}","text":"new lines"}  (puts the new lines in place of lines 12 to 14 as read_file numbers them; "first" and "last" are the text of line 12 and of line 14, so a wrong line number is caught)`],
-    ["insert_lines", `- {"tool":"insert_lines","path":"src/a.ts","line":1,"text":"'use strict';"}  (inserts lines before a line number, 1 = the very top; no text to match)`],
+    ["write_file", `- {"tool":"write_file","path":${file},"content":"full file content"}`],
+    ["replace_in_file", `- {"tool":"replace_in_file","path":${file},"search":"exact old text","replace":"new text"}  (the old text as the file has it, character for character, never a pattern; add "all":true to replace every occurrence, for a rename)`],
+    ["replace_lines", `- {"tool":"replace_lines","path":${file},"from":12,"to":14,"first":"the text of line 12","last":"the text of line 14","text":"new lines"}  (puts the new lines in place of lines 12 to 14 as read_file numbers them; "first" and "last" are those two lines' own text, copied from the read, so a wrong line number is caught)`],
+    ["insert_lines", `- {"tool":"insert_lines","path":${file},"line":1,"text":"'use strict';"}  (inserts lines before a line number, 1 = the very top; no text to match)`],
     // Only plain check names reach the prompt: a project's settings can name a check anything (F7).
     ["run_check", `- {"tool":"run_check","name":"${checks.find((c) => isPlainCheckName(c.name))?.name ?? "test"}"}  (available: ${checks.filter((c) => isPlainCheckName(c.name)).map((c) => c.name).join(", ") || "none"})`],
     ["run_command", `- {"tool":"run_command","command":${exampleOf(exampleCommand)},"reason":"see whether my change works"}  (runs a command in a terminal the user watches; output comes back to you)`],
@@ -903,7 +917,11 @@ export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max =
   if (call.tool !== "write_file" && call.tool !== "replace_in_file") return undefined;
   const before = await sandbox.readFile(call.path).catch(() => undefined);
   // The preview shows what will be drafted: tokens put back as the write will (second audit of PR #55, F1).
-  if (call.tool === "replace_in_file") call = { ...call, search: restoreNeutralized(call.search, before), replace: restoreNeutralized(call.replace, before) };
+  // And the two texts read as the tool will read them (line breaks written out, a regular expression's backslashes).
+  if (call.tool === "replace_in_file") {
+    const texts = { search: restoreNeutralized(call.search, before), replace: restoreNeutralized(call.replace, before) };
+    call = { ...call, ...(before === undefined ? texts : (({ search, replace }) => ({ search, replace }))(searchAsRead(before, texts.search, texts.replace, call.all === true))) };
+  }
   else call = { ...call, content: restoreNeutralized(call.content, before) };
   let text: string;
   if (call.tool === "replace_in_file") {

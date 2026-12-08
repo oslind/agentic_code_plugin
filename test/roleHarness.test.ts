@@ -113,7 +113,8 @@ describe("risk 9: prompts tuned over 16 e2e runs stay as they were", () => {
     const { w } = await worker(model, task(["src/a.js", "test.js"].slice(1)), { "test.js": TEST }, { checks: [{ name: "tests", command: "npm test" }], exampleCommand: "npm test", askUser: async () => "", askCoordinator: async () => ({ from: "coordinator", text: "" }) });
     await w.run().catch(() => undefined);
     const system = model.requests[0]!.messages[0]!.content;
-    const old = (await fixture("coder.txt")).replace("src/a.js, test.js", "test.js");
+    // The tool examples show the task's own first file (comparison attempt 6), so they differ with the task too.
+    const old = (await fixture("coder.txt")).replace("src/a.js, test.js", "test.js").replaceAll('"path":"src/a.js"', '"path":"test.js"').replace('"glob":"src/**"', '"glob":"**"');
     expect(system.startsWith(old)).toBe(true);
     expect(system.slice(old.length)).toMatch(/^\n\nTest task rules[\s\S]*Never change a test's expected value/);
   });

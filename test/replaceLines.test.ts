@@ -14,8 +14,8 @@ import { checkToolCall, isAutoApproved } from "../src/tools/policy";
 import { toolCallSchema, WRITE_TOOLS } from "../src/tools/protocol";
 import { WorkspaceSandbox } from "../src/tools/sandbox";
 import { offeredTools, offeredTurnSchema, roleAllows } from "../src/worker/roles";
-import { executeTool, replaceLines } from "../src/worker/tools";
-import { previewChange, systemPrompt } from "../src/worker/worker";
+import { executeTool, patternEscapes, patternHint, replaceLines, withoutPatternEscapes } from "../src/worker/tools";
+import { examplePath, previewChange, systemPrompt } from "../src/worker/worker";
 
 const PY = `class Box:
     def __init__(self):
@@ -196,7 +196,7 @@ describe("replace_lines as a sub-agent's tool", () => {
   });
   it("is in the coding prompt with one example, and a missed search of several lines points to it", async () => {
     const prompt = systemPrompt({ id: "t", title: "T", instructions: "x", dependsOn: [], fileScope: ["box.py"], status: "pending", attempts: 0 } as never, []);
-    expect(prompt).toContain('- {"tool":"replace_lines","path":"src/a.ts","from":12,"to":14,"first":"function total(items) {","last":"}","text":"new lines"}');
+    expect(prompt).toContain('- {"tool":"replace_lines","path":"box.py","from":12,"to":14,"first":"the text of line 12","last":"the text of line 14","text":"new lines"}');
     expect(prompt).toContain("For a change of several lines (a function's body, a block), use replace_lines with the line numbers read_file showed");
     const sandbox = await WorkspaceSandbox.create(root);
     const miss = await executeTool(toolCallSchema.parse({ tool: "replace_in_file", path: "box.py", search: "    if key in self.items:\n        raise KeyError(key)", replace: "pass" }), { sandbox, checks: [] });
@@ -204,5 +204,118 @@ describe("replace_lines as a sub-agent's tool", () => {
     expect(miss.output).toContain("replace_lines needs no exact copy of them: it takes their line numbers and the text of the first and the last line.");
     const oneLine = await executeTool(toolCallSchema.parse({ tool: "replace_in_file", path: "box.py", search: "raise KeyErr(key)", replace: "pass" }), { sandbox, checks: [] });
     expect(oneLine.output).not.toContain("replace_lines");
+  });
+});
+
+/**
+ * Comparison attempt 6 (2026-12-08, tomlkit, qwen3-8b at 8k): no file of the project was changed. Of 119 edit
+ * calls 80 were refused: 20 searches were written as a regular expression of the text they meant, replace_lines
+ * calls ended on the empty line after the last line they gave, six gave "}" as a last line (the prompt's own
+ * example), and every sub-agent's first step went to a path under src/ (the prompt's example path).
+ */
+describe("edits a small model sends nearly right (comparison attempt 6)", () => {
+  let root: string;
+  const ARRAY = "class Array:\n    def _group_values(self, value: list[Item]) -> list[_ArrayItemGroup]:\n        groups = []\n        return groups\n\n    def unwrap(self) -> list[Any]:\n        return [v.value for v in self]\n";
+  beforeEach(async () => {
+    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "nearly-right-")));
+    await fs.writeFile(path.join(root, "items.py"), ARRAY);
+  });
+  afterEach(() => fs.rm(root, { recursive: true, force: true }));
+  const inFile = (search: string, replace: string, over: Record<string, unknown> = {}) => toolCallSchema.parse({ tool: "replace_in_file", path: "items.py", search, replace, ...over });
+
+  it("reads a search written with a regular expression's backslashes as the text it means, and says so", async () => {
+    const sandbox = await WorkspaceSandbox.create(root);
+    // The search of that run, sent twelve times in a row.
+    const res = await executeTool(inFile("def _group_values\\(self, value: list\\[Item\\]\\) -> list\\[_ArrayItemGroup\\]:", "def _group_values\\(self, value: list\\[Item\\]\\) -> list\\[_ArrayItemGroup\\]:\n        \"\"\"Groups the values.\"\"\""), { sandbox, checks: [] });
+    expect(res).toMatchObject({ ok: true, wrote: "items.py" });
+    expect(res.output).toContain("replace_in_file takes the text itself, never a pattern, so both of your texts were read without those backslashes.");
+    expect(await sandbox.readFile("items.py")).toBe(ARRAY.replace("_ArrayItemGroup]:\n", '_ArrayItemGroup]:\n        """Groups the values."""\n'));
+    // An approval is shown the same two texts, so that it matches the draft.
+    await fs.writeFile(path.join(root, "items.py"), ARRAY);
+    expect(await previewChange(inFile("return \\[v.value for v in self\\]", "return list\\(self\\)"), await WorkspaceSandbox.create(root))).toBe("- return [v.value for v in self]\n+ return list(self)");
+    expect(withoutPatternEscapes("return super\\(\\).__new__\\(cls, year\\.month\\)")).toBe("return super().__new__(cls, year.month)");
+    // A backslash before a letter is not one of these: a line break written out, or a class of characters.
+    expect(patternEscapes("a\\nb")).toBe(false);
+    expect(withoutPatternEscapes("a\\nb\\tc \\d")).toBe("a\\nb\\tc \\d");
+  });
+
+  it("leaves a text the file has with its backslashes exactly as it is", async () => {
+    await fs.writeFile(path.join(root, "items.py"), 'PAT = re.compile(r"\\[(\\d+)\\]")\nNAME = "x"\n');
+    const sandbox = await WorkspaceSandbox.create(root);
+    const res = await executeTool(inFile('re.compile(r"\\[(\\d+)\\]")', 're.compile(r"\\[(\\d+)\\]$")'), { sandbox, checks: [] });
+    expect(res.ok).toBe(true);
+    expect(res.output).not.toContain("never a pattern");
+    expect(await sandbox.readFile("items.py")).toBe('PAT = re.compile(r"\\[(\\d+)\\]$")\nNAME = "x"\n');
+  });
+
+  it("does not guess when the text without the backslashes is there twice, or not at all", async () => {
+    await fs.writeFile(path.join(root, "items.py"), "a = f(x)\nb = f(x)\n");
+    const sandbox = await WorkspaceSandbox.create(root);
+    const twice = await executeTool(inFile("f\\(x\\)", "g(x)"), { sandbox, checks: [] });
+    expect(twice.ok).toBe(false);
+    expect(await sandbox.readFile("items.py")).toBe("a = f(x)\nb = f(x)\n");
+    // With "all" it is a rename of every occurrence, as for a plain text.
+    const all = await executeTool(inFile("f\\(x\\)", "g\\(x\\)", { all: true }), { sandbox, checks: [] });
+    expect(all.ok).toBe(true);
+    expect(await sandbox.readFile("items.py")).toBe("a = g(x)\nb = g(x)\n");
+    const none = await executeTool(inFile("h\\(x\\)", "g(x)"), { sandbox, checks: [] });
+    expect(none.ok).toBe(false);
+    expect(none.output).toContain("Your search text is written as a pattern (it has \\(): replace_in_file takes the text itself, character for character as the file has it, never a pattern.");
+  });
+
+  it("says that a search with wildcards is a pattern, which the tool does not take", async () => {
+    const sandbox = await WorkspaceSandbox.create(root);
+    const res = await executeTool(inFile("return \\[v.value(.*?)\\]", "return list(self)"), { sandbox, checks: [] });
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain("Your search text is written as a pattern (it has .*?)");
+    expect(res.output).toContain("replace_lines takes line numbers and the text of the first and the last line.");
+    expect(patternHint("return key, result")).toBe("");
+    expect(patternHint("x = a.b + c")).toBe("");
+    expect(patternHint("\\s+def")).toContain("it has \\s+");
+    expect(await sandbox.readFile("items.py")).toBe(ARRAY);
+  });
+
+  it("takes a range that ends on the empty line after the line whose text was given", () => {
+    // That run: lines 1010-1067 with the text of line 1066; line 1067 is the empty line after the function.
+    const r = replaceLines(ARRAY, { from: 2, to: 5, first: "def _group_values(self, value: list[Item]) -> list[_ArrayItemGroup]:", last: "return groups", text: "    def _group_values(self, value):\n        return []" });
+    expect(r).toMatchObject({ ok: true, from: 2, to: 4, blank: true, moved: false });
+    expect(r.ok && r.edited).toBe("class Array:\n    def _group_values(self, value):\n        return []\n\n    def unwrap(self) -> list[Any]:\n        return [v.value for v in self]\n");
+    // And one that starts on the empty line before it.
+    const s = replaceLines(ARRAY, { from: 5, to: 7, first: "def unwrap(self) -> list[Any]:", last: "return [v.value for v in self]", text: "    def unwrap(self):\n        return list(self)" });
+    expect(s).toMatchObject({ ok: true, from: 6, to: 7, blank: true });
+    expect(s.ok && s.edited).toBe(ARRAY.replace("    def unwrap(self) -> list[Any]:\n        return [v.value for v in self]", "    def unwrap(self):\n        return list(self)"));
+  });
+
+  it("still refuses when a line with other text lies between the number and the text", () => {
+    // Line 4 has text and is not the last line given: the number and the text name different lines.
+    const r = replaceLines(ARRAY, { from: 2, to: 4, first: "def _group_values(self, value: list[Item]) -> list[_ArrayItemGroup]:", last: "groups = []", text: "    pass" });
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.why).toBe('Line 4 does not read as your "last". Your "first" is at line 2 of the file, your "last" at line 3.');
+    // A "}" for a last line, where the range ends on an empty line and no line near it reads so.
+    expect(replaceLines(ARRAY, { from: 2, to: 5, first: "def _group_values(self, value: list[Item]) -> list[_ArrayItemGroup]:", last: "}", text: "    pass" }).ok).toBe(false);
+  });
+
+  it("says in the result which lines were replaced when a number was on an empty line", async () => {
+    const sandbox = await WorkspaceSandbox.create(root);
+    const res = await executeTool(toolCallSchema.parse({ tool: "replace_lines", path: "items.py", from: 2, to: 5, first: "def _group_values(self, value: list[Item]) -> list[_ArrayItemGroup]:", last: "return groups", text: "    def _group_values(self, value):\n        return []" }), { sandbox, checks: [] });
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('Line 5 of the file is empty: the lines that read as your "first" and "last" are 2 and 4, so lines 2-4 were replaced.');
+  });
+
+  it("shows the tools on the task's own file, never on a path of another project", () => {
+    const of = (fileScope: string[]) => systemPrompt({ id: "t", title: "T", instructions: "x", dependsOn: [], fileScope, status: "pending", attempts: 0 } as never, []);
+    const py = of(["tomlkit/items.py"]);
+    expect(py).toContain('- {"tool":"read_file","path":"tomlkit/items.py","startLine":1,"endLine":200}');
+    expect(py).toContain('- {"tool":"list_files","glob":"tomlkit/**"}');
+    expect(py).toContain('- {"tool":"write_file","path":"tomlkit/items.py","content":"full file content"}');
+    expect(py).toContain('"first":"the text of line 12","last":"the text of line 14"');
+    expect(py).toContain("(the old text as the file has it, character for character, never a pattern;");
+    expect(py).not.toContain("src/a.ts");
+    expect(py).not.toContain('"last":"}"');
+    expect(of(["ANALYSIS.md"])).toContain('- {"tool":"write_file","path":"ANALYSIS.md","content":"full file content"}');
+    expect(of(["ANALYSIS.md"])).toContain('- {"tool":"list_files","glob":"**"}');
+    // A glob, or a path that is not plain, is not shown as a file to read: the example then names no project's file.
+    expect(examplePath(["src/auth/**", "docs/*.md"])).toEqual({ path: '"path/to/file"', glob: '"**"' });
+    expect(examplePath(['a"}.py', "../x.py", "lib/core.py"])).toEqual({ path: '"lib/core.py"', glob: '"lib/**"' });
   });
 });

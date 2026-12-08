@@ -262,7 +262,9 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
           ? ` Your "first" held the whole block of old lines, and the file has them at ${r.from}-${r.to}, not at ${call.from}-${call.to}: those lines were replaced.`
           : r.moved
             ? ` Your line numbers were from before an earlier change: the lines that read as your "first" and "last" are at ${r.from}-${r.to} now, and were replaced there.`
-            : "";
+            : r.blank
+              ? ` Line ${r.to !== call.to ? call.to : call.from} of the file is empty: the lines that read as your "first" and "last" are ${r.from} and ${r.to}, so lines ${r.from}-${r.to} were replaced.`
+              : "";
         const delta = r.added - (r.to - r.from + 1);
         const shift = delta && r.to < r.total ? ` The lines that were after line ${r.to} are now ${Math.abs(delta)} line(s) further ${delta > 0 ? "down" : "up"}: read them again before you use their line numbers.` : "";
         return { ok: true, output: draftNote(call.path, what) + moved + shift + note + (await writeWarning(ctx, call.path, text, r.edited)), wrote: call.path };
@@ -270,24 +272,9 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
       case "replace_in_file": {
         const text = await ctx.sandbox.readFile(call.path);
         // Text the model copied from a neutralized read gets the file's own tokens back, so it still matches.
-        let search = restoreNeutralized(call.search, text);
-        let replace = restoreNeutralized(call.replace, text);
-        let count = occurrences(text, search);
-        let note = "";
         // A rename: every occurrence at once (run 10: a rename cost 9 minutes of exact-match retries).
         const every = call.all === true;
-        // Without structured output, qwen3:8b wrote "\\n" in its JSON, so the search had the two characters
-        // backslash and n where the file has line breaks, and never matched (e2e run 5: 30 minutes of retries).
-        if (count === 0 && writtenOutBreaks(search)) {
-          const unescaped = unescapeBreaks(search);
-          const found = occurrences(text, unescaped);
-          if (found === 1 || (every && found > 0)) {
-            search = unescaped;
-            replace = unescapeBreaks(replace);
-            count = found;
-            note = " Your search and replace text had \\n written out instead of line breaks; they were read as line breaks.";
-          }
-        }
+        const { search, replace, count, note } = searchAsRead(text, restoreNeutralized(call.search, text), restoreNeutralized(call.replace, text), every);
         if (count === 0 || (count > 1 && !every)) {
           // Run 10: the hint about written-out \n came three times although the text with real line breaks did
           // not match either; the hint now only comes when real line breaks would have matched.
@@ -297,7 +284,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
             ok: false,
             output:
               count === 0
-                ? `The search text was not found in ${call.path}.${breaksHint}${nearestMatch(text, unescaped ?? search) ?? " Read the file again and copy the text exactly, including indentation."}${
+                ? `The search text was not found in ${call.path}.${breaksHint}${patternHint(search)}${nearestMatch(text, unescaped ?? withoutPatternEscapes(search)) ??" Read the file again and copy the text exactly, including indentation."}${
                     // Final rerun of the 2026-12-07 comparison: 20 of one sub-agent's 30 edit calls were refused here,
                     // on blocks of 10 to 40 lines copied nearly right, until its steps ran out.
                     search.includes("\n") ? ` For a change of several lines, replace_lines needs no exact copy of them: it takes their line numbers and the text of the first and the last line.` : ""
@@ -404,7 +391,19 @@ export interface LineEdit {
 }
 
 export type LineEditResult =
-  | { ok: true; edited: string; from: number; to: number; added: number; total: number; moved: boolean; /** The whole old block stood in "first", and it is these lines, not the range of the call. */ block?: boolean }
+  | {
+      ok: true;
+      edited: string;
+      from: number;
+      to: number;
+      added: number;
+      total: number;
+      moved: boolean;
+      /** The whole old block stood in "first", and it is these lines, not the range of the call. */
+      block?: boolean;
+      /** A number of the call was on an empty line beside the line whose text it gave: these are the lines with text. */
+      blank?: boolean;
+    }
   | { ok: false; why: string; show?: string };
 
 /** Lines `from`-`to` as a read shows them, with one line either side; of a long range only its two ends. */
@@ -500,6 +499,17 @@ export function replaceLines(text: string, edit: LineEdit): LineEditResult {
   let moved = false;
   if (!fits(from)) {
     const places = lines.map((_, i) => i + 1).filter(fits);
+    // An end of the range given on an empty line next to the line whose text was given (attempt 6: lines
+    // 1010-1067 with the text of line 1066, where 1067 is the empty line after the function). Only empty lines
+    // lie between the number and the text, so the two say the same lines: the ones with text are replaced.
+    if (places.length !== 1) {
+      const start = acrossBlank(lines, from, (n) => reads(n, first), 1);
+      const end = acrossBlank(lines, to, (n) => reads(n, last), -1);
+      if (start !== undefined && end !== undefined && start <= end && (start !== from || end !== to)) {
+        const r = replace(start, end, false);
+        return r.ok ? { ...r, blank: true } : r;
+      }
+    }
     if (places.length !== 1) {
       const where = (want: string) => {
         const found = lines.map((_, i) => i + 1).filter((n) => reads(n, want));
@@ -513,6 +523,21 @@ export function replaceLines(text: string, edit: LineEdit): LineEditResult {
     moved = true;
   }
   return replace(at, at + span, moved);
+}
+
+/**
+ * The line that `is` true of, reached from line `n` over empty lines only: line `n` itself, or the first line
+ * with text in direction `dir`, or else in the other direction. Undefined when a line with other text is nearer.
+ */
+function acrossBlank(lines: string[], n: number, is: (n: number) => boolean, dir: 1 | -1): number | undefined {
+  if (is(n)) return n;
+  if (lines[n - 1] === undefined || lines[n - 1]!.trim()) return undefined;
+  for (const d of [dir, -dir]) {
+    let at = n + d;
+    while (at >= 1 && at <= lines.length && !lines[at - 1]!.trim()) at += d;
+    if (at >= 1 && at <= lines.length && is(at)) return at;
+  }
+  return undefined;
 }
 
 /**
@@ -548,6 +573,70 @@ export function nearestMatch(text: string, search: string): string | undefined {
       ? ` Line ${differs + 1} of your search differs: you wrote ${JSON.stringify(want[differs]!.slice(0, 160))}, the file has ${lines[start + differs] === undefined ? "nothing (the file ends)" : JSON.stringify(lines[start + differs]!.slice(0, 160))}.`
       : "";
   return `${diff} The file has these lines there (line ${Math.max(0, start) + 1} on); copy them exactly:\n${shown.join("\n").slice(0, 2000)}`;
+}
+
+/**
+ * The two texts of a replace_in_file call as the tool takes them, and how often the search is in the file. A
+ * search that is in the file as written is taken as written. One that is not is read two ways, each only when
+ * the file then has it exactly once (or at all, for "all"), and the model is told:
+ * - Line breaks written out. Without structured output, qwen3:8b wrote "\\n" in its JSON, so the search had the
+ *   two characters backslash and n where the file has line breaks, and never matched (e2e run 5: 30 minutes of
+ *   retries).
+ * - A regular expression's backslashes. Comparison attempt 6 (2026-12-08): 20 of the 28 searches that were not
+ *   found were written as a regular expression of the text (`def _group_values\(self, value: list\[Item\]\)`),
+ *   one of them twelve times in a row. The tool takes text, never a pattern; a search with wildcards in it
+ *   cannot be read so, and is told (patternHint).
+ * The approval's preview reads a call the same way, so that it shows what will be drafted.
+ */
+export function searchAsRead(text: string, search: string, replace: string, every: boolean): { search: string; replace: string; count: number; note: string } {
+  const count = occurrences(text, search);
+  if (count > 0) return { search, replace, count, note: "" };
+  const fits = (found: number) => found === 1 || (every && found > 0);
+  if (writtenOutBreaks(search)) {
+    const unescaped = unescapeBreaks(search);
+    const found = occurrences(text, unescaped);
+    if (fits(found)) return { search: unescaped, replace: unescapeBreaks(replace), count: found, note: " Your search and replace text had \\n written out instead of line breaks; they were read as line breaks." };
+  }
+  if (patternEscapes(search)) {
+    // With its line breaks written out as well, it is read without both.
+    const bare = withoutPatternEscapes(search);
+    const breaks = writtenOutBreaks(bare) && occurrences(text, bare) === 0;
+    const plain = breaks ? unescapeBreaks(bare) : bare;
+    const found = occurrences(text, plain);
+    if (fits(found)) {
+      return {
+        search: plain,
+        replace: breaks ? unescapeBreaks(withoutPatternEscapes(replace)) : withoutPatternEscapes(replace),
+        count: found,
+        note: " Your search text had a backslash before characters such as ( ) [ ] and . as a regular expression has, and the file has the text without them. replace_in_file takes the text itself, never a pattern, so both of your texts were read without those backslashes.",
+      };
+    }
+  }
+  return { search, replace, count, note: "" };
+}
+
+/** A backslash before a character that only a regular expression escapes. Never before a letter: \n and \t are not these. */
+const PATTERN_ESCAPE = /\\([()[\]{}.*+?|^$])/;
+
+/** True when a text has such escapes: a search written as a regular expression of the text it means. */
+export function patternEscapes(text: string): boolean {
+  return PATTERN_ESCAPE.test(text);
+}
+
+/** The text without the backslashes a regular expression would need: `list\[Item\]` is `list[Item]`. */
+export function withoutPatternEscapes(text: string): string {
+  return text.replace(new RegExp(PATTERN_ESCAPE.source, "g"), "$1");
+}
+
+/**
+ * Said when a search that was not found reads as a pattern: wildcards, or the escapes of one. Only a few
+ * unmistakable forms are looked for (`.*`, `.+`, `\s`, `\d`, `\w`, an escaped bracket or dot). The search was
+ * not in the file as written, which is what makes them a pattern and not code.
+ */
+export function patternHint(search: string): string {
+  const sign = search.match(/\.[*+]\??|\\[sdwSDW][*+]?/)?.[0] ?? search.match(PATTERN_ESCAPE)?.[0];
+  if (!sign) return "";
+  return ` Your search text is written as a pattern (it has ${sign}): replace_in_file takes the text itself, character for character as the file has it, never a pattern.${search.includes("\n") ? "" : " Where you cannot copy a line exactly, replace_lines takes line numbers and the text of the first and the last line."}`;
 }
 
 /** True when a text has line breaks written out as backslash-n and no real ones. */
