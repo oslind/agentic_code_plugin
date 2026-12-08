@@ -23,7 +23,7 @@ import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { normalizeWorkspacePath } from "../tools/paths";
-import { hasFacts, measureRun, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly } from "./runFacts";
+import { documentPurpose, hasFacts, measureRun, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly } from "./runFacts";
 import { commandEventData, ContextNote, CoordinatorReply, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
 import { DraftsNow, draftsOf } from "../changes/draftsNow";
 
@@ -294,6 +294,9 @@ export class Orchestrator {
     // A task that writes a document gets the work so far as the extension measured it (below). While there is none,
     // and it waits for no other task, it can only be about the project as it is: it is written from the survey.
     const documents = writesDocumentsOnly(task.fileScope);
+    // What the document must hold is in the user's message, and a sub-agent sees only the planner's task for it.
+    const asked = documents ? documentPurpose(`${task.title}\n${task.instructions}`, run.userRequest, digestChars(this.o.provider.contextWindow, HEAD_SHARE * 0.25)) : "";
+    if (asked) parts.unshift({ name: "the user's own message", priority: 95, text: asked });
     const facts = documents ? measureRun(run, await this.o.store.readLog(this.o.runId).catch(() => []), task.id) : undefined;
     const fromSurvey = !!run.survey && documents && task.dependsOn.length === 0 && !hasFacts(facts!);
     // The survey of the code the run was planned from: what bears on this task's files first, sized to the window.
@@ -305,9 +308,14 @@ export class Orchestrator {
     if (run.survey) {
       const survey = run.survey;
       const focus = documents ? { pointsFirst: true } : { files: task.fileScope };
+      // A document on the project as it is has most of its first message for the survey and little room left to read
+      // files in: it is told what it can state from the survey, where a task on code is told to read the lines first.
+      const use = fromSurvey
+        ? "Your document is about the project as it is, and this is what you write it from. What the extension counted is measured: state it as it is. A reader's note is what one reader saw on the lines it names: say it of that file and that name, and no more than the note says. What is not here you have not seen: read the file before you state it, or leave it out:"
+        : "Use it to find your way; read the lines themselves before you change them or state something about them:";
       const section = (chars: number) =>
         untrustedSection(
-          "A survey of the project's code, made before this work was planned: facts the extension counted, and readers' notes on the lines they read. Use it to find your way; read the lines themselves before you change them or state something about them:",
+          `A survey of the project's code, made before this work was planned: facts the extension counted, and readers' notes on the lines they read. ${use}`,
           "the survey of the project's code",
           digest(survey, chars, focus),
         );

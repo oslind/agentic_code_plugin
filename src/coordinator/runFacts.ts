@@ -368,6 +368,35 @@ export function writesDocumentsOnly(fileScope: string[]): boolean {
   return fileScope.length > 0 && fileScope.every((p) => /\.(md|markdown|rst|txt|adoc)$/i.test(p) || /(^|\/)[A-Z][A-Z_-]+$/.test(p));
 }
 
+/** Shown where the user's message is longer than the room a document's writer has for it. */
+export const MESSAGE_CUT = "\n[… the rest of the message is not shown: no room in the context window]";
+
+/**
+ * What a sub-agent that writes a document is told the document is for: the user's own message, word for word.
+ * Comparison on tomlkit, attempt 5: the user's message said what each of the report's four sections holds ("its
+ * public API in brief", "how they depend on each other", and for each opportunity where it is, the problem, the
+ * proposed change, the expected benefit and the risk). The planner's task for it was one sentence, and a sub-agent
+ * sees its task and nothing of the message. With the survey and 3,600 tokens of room for its reply, the writer
+ * wrote 235 words: three opportunities of one line each, no risk, no public API. A researcher has been given the
+ * user's message since run 55 (researchPurpose, chat/coordinatorChat.ts); a task on code is not, because its
+ * files do not keep it to its own part of the request the way one document's path does. Empty when there are no
+ * words of the user's to give, or when the task already holds them. At most `maxChars` of the message.
+ */
+export function documentPurpose(task: string, asked: string | undefined, maxChars = 3000): string {
+  const words = asked?.trim();
+  if (!words) return "";
+  const flat = (t: string) => t.replace(/\s+/g, " ").trim();
+  if (flat(task).includes(flat(words).slice(0, 600))) return "";
+  const room = Math.max(400, maxChars);
+  const given = words.length > room ? `${words.slice(0, room - MESSAGE_CUT.length).trimEnd()}${MESSAGE_CUT}` : words;
+  return [
+    "What your document is for. The user's own message, word for word:",
+    given,
+    "",
+    "Your task above says which part of this message is yours: the files of your task, and nothing else. Where the message says what such a file must hold (its sections, what each item in it gives, how it ends), that is what the user asked for: what you write holds all of it, as the message says it. Your task's text is the planner's shorter note of the same thing; where the two differ on what the file holds, the user's message is right. Everything else in the message is other sub-agents' work: do not do it, and never write of it as done.",
+  ].join("\n");
+}
+
 /** A relative file path as it stands in prose: at least one folder and a file name with an extension. */
 const PATH = /(?<![\w./~@:-])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,5})(?![\w/-])/g;
 
