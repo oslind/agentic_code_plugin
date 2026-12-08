@@ -1,3 +1,5 @@
+import { BRIEF_HOLDS } from "../coordinator/brief";
+import { TASK_KINDS } from "../coordinator/plan";
 import { RunEvent, Task } from "../state/types";
 import { ChatEntry } from "./types";
 
@@ -319,6 +321,15 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       // The harness read these before the first step (src/worker/prepare.ts), so no model step was spent on them.
       const files = Array.isArray(data.files) ? data.files.filter((f): f is string => typeof f === "string") : [];
       return agent({ text: files.length ? `Started with ${files.join(", ")} already read.` : "Started with the project's file list.", tag: "read ahead" });
+    }
+    case "brief": {
+      // Which fixed brief the extension put after the task (coordinator/brief.ts). The kind is one of the menu's own
+      // names, checked here, never a model's text; "planned" is the planner's choice where it was another.
+      const kind = TASK_KINDS.find((k) => k === data.kind);
+      if (!kind) return undefined;
+      const planned = TASK_KINDS.find((k) => k === data.planned);
+      const why = planned && planned !== kind ? ` The plan called it ${planned}, which its files do not allow, so the files decided.` : planned ? "" : " The plan gave no kind, so the files decided.";
+      return agent({ text: `My task is of the kind ${kind}. After the task I was given the extension's fixed brief for that kind: ${BRIEF_HOLDS[kind]}.${why}`, tag: "brief" });
     }
     case "context_fitted": {
       // Its first message was made smaller to fit the model's context window (worker.ts, firstMessage). Built

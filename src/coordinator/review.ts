@@ -156,7 +156,7 @@ Reply with JSON only. Examples:
 const REPLY_RESERVE = 1024;
 
 /** A sub-agent's drafts as compact diffs for the reviewer, longest files cut first. */
-export function draftsForReview(changes: Pick<PendingChange, "path" | "original" | "proposed">[], maxChars = 6000, style?: ModuleStyle, tests?: string, said?: string, extra: string[] = [], noted: string[] = [], asked: string[] = []): string {
+export function draftsForReview(changes: Pick<PendingChange, "path" | "original" | "proposed">[], maxChars = 6000, style?: ModuleStyle, tests?: string, said?: string, extra: string[] = [], noted: string[] = [], asked: string[] = [], ruled: string[] = []): string {
   if (changes.length === 0) return "";
   const per = Math.max(600, Math.floor(maxChars / changes.length));
   const parts = changes.map((c) => {
@@ -187,7 +187,8 @@ export function draftsForReview(changes: Pick<PendingChange, "path" | "original"
   ];
   const withHints = hints.length ? `${text}\n\nChecked by rule, look at these before you accept:\n${hints.map((h) => `- ${h}`).join("\n")}` : text;
   // What the task was to add, and did (`asked`, from addedAsAsked): a fact in the drafts' favour, like the next one.
-  const added = asked.length ? `${withHints}\n\n${addedAsAskedFact(asked)}` : withHints;
+  // And what the extension's own brief told the sub-agent to leave for later (`ruled`, such as oneExtractionFact).
+  const added = [withHints, ...(asked.length ? [addedAsAskedFact(asked)] : []), ...ruled].join("\n\n");
   const facts = keepsOriginalLines(changes) ? `${added}\n\n${KEEPS_ORIGINAL_FACT}` : added;
   return problems.length ? `${facts}\n\n${DRAFT_PROBLEMS_HEADING}\n${problems.map((p) => `- ${p}`).join("\n")}` : facts;
 }
@@ -206,6 +207,16 @@ export function addedAsAsked(taskText: string, changes: Pick<PendingChange, "pat
   return namesNotInFiles(taskText, new Map(changes.map((c) => [c.path, c.original ?? ""])))
     .filter((n) => new RegExp(`(^|[^\\w$])${escapeRegExp(n)}(?![\\w$])`).test(after))
     .slice(0, 8);
+}
+
+/**
+ * Said under the drafts of a task of the kind extract-function whose text names more new functions than its drafts
+ * add. The brief of that kind (coordinator/brief.ts) has the sub-agent make one new function and name the others
+ * as left out: the review is told that this is the rule, so that it does not send the drafts back for it.
+ */
+export function oneExtractionFact(left: string[]): string {
+  const they = left.length === 1 ? "it is" : "they are";
+  return `Checked by rule: this task is one extraction, and the extension told the sub-agent to make one new function in it. Its text also names ${left.join(", ")}, which the drafts do not add: ${they} left for a later task by that rule, and ${they} not a reason to send these drafts back.`;
 }
 
 /** Said under the drafts for the names of addedAsAsked(). Checked by rule. */

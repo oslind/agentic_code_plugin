@@ -4,6 +4,7 @@ import { ApproveCommand, CheckConfig, CheckResult, runCheck } from "../checks/ru
 import { toPlainText } from "../checks/terminalText";
 import { ContextSection, estimateTokens, fitToBudget, HEAD_SHARE, RESULT_SHARE, stepReplyReserve } from "../context/budget";
 import { DATA_REMINDER, neutralize, restoreNeutralized, toolDataBlock } from "../context/untrusted";
+import { givesUp } from "../coordinator/brief";
 import { answerForSubAgent, coordinatorNote, MAX_COORDINATOR_QUESTIONS } from "../coordinator/consult";
 import { MAX_REVIEW_ROUNDS, reviewFeedback, ReviewSkip, ReviewVerdict } from "../coordinator/review";
 import { callStructured } from "../llm/structured";
@@ -176,6 +177,19 @@ export class WorkerError extends Error {
 
 /** The sub-agent used every step it had without finishing. */
 export class OutOfStepsError extends WorkerError {}
+
+/**
+ * The sub-agent gave its task up: its finish summary began with NOT DONE:, as the brief of a task that changes
+ * files allows (coordinator/brief.ts). The task ends as failed, its drafts are taken back, and it is not started
+ * again: the same task ends the same way. Comparison attempt 6: a task that could not be done as planned kept
+ * trying for 60 steps with 17 tests failing every time. The message is the extension's own text; what the
+ * sub-agent wrote is `summary`, model-written.
+ */
+export class GaveUpError extends WorkerError {
+  constructor(readonly summary: string) {
+    super("The sub-agent gave the task up: it reported that it could not do it without breaking the project. Its drafts were taken back");
+  }
+}
 
 /** A report that says something was changed. */
 /** Commands that change files: sed -i, perl -i, redirects into a file, mv, cp, rm, tee, patch, git apply. */
@@ -698,6 +712,12 @@ export class Worker {
       }
 
       if (turn.call.tool === "finish") {
+        // A task that changes files may give itself up, in the words its brief gives for that. Nothing is reviewed
+        // and nothing is kept: the orchestrator takes its drafts back and ends the task as failed, honestly.
+        if (!this.opts.readOnly && !this.opts.followUp && givesUp(turn.call.summary)) {
+          this.opts.log("gave_up", "It gave the task up, as its brief allows", { summary: clip(turn.call.summary) });
+          throw new GaveUpError(turn.call.summary);
+        }
         // Run 10: qwen thought "I added the toKelvin function", ran the tests and finished, without any write.
         // Once per task, a change task that wrote nothing but reports a change is told so before it can finish.
         if (!this.opts.readOnly && !this.opts.followUp && this.changed.size === 0 && !this.toldNoWrites && CLAIMS_CHANGE.test(turn.call.summary)) {

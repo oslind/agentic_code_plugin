@@ -8,7 +8,7 @@ import { combineDrafts } from "../changes/combine";
 import { AcceptanceCheck, PendingChange, Run, RunEvent, SetAsideReason, Task, TaskCheckpoint, TaskStatus, TRANSITIONS } from "./types";
 
 export type NewTask = Pick<Task, "title" | "instructions"> &
-  Partial<Pick<Task, "id" | "parentId" | "dependsOn" | "fileScope" | "skills">>;
+  Partial<Pick<Task, "id" | "parentId" | "dependsOn" | "fileScope" | "skills" | "kind">>;
 
 /**
  * Saves runs as JSON on disk so they survive restarts and can be resumed.
@@ -167,6 +167,7 @@ export class TaskStore {
       dependsOn: t.dependsOn ?? [],
       fileScope: t.fileScope ?? [],
       ...(t.skills?.length ? { skills: [...t.skills] } : {}),
+      ...(t.kind ? { kind: t.kind } : {}),
       status: "pending",
       attempts: 0,
       createdAt: time,
@@ -209,7 +210,7 @@ export class TaskStore {
   }
 
   /** Records results on a task without changing its status. */
-  updateTask(runId: string, taskId: string, patch: Partial<Pick<Task, "changedFiles" | "summary" | "unfinished" | "autoRetries" | "outOfSteps">>): Promise<Task> {
+  updateTask(runId: string, taskId: string, patch: Partial<Pick<Task, "changedFiles" | "summary" | "unfinished" | "autoRetries" | "outOfSteps" | "gaveUp">>): Promise<Task> {
     return this.lock.run(async () => {
       const run = await this.load(runId);
       const task = run.tasks.find((t) => t.id === taskId);
@@ -363,7 +364,7 @@ export class TaskStore {
   async retryTask(runId: string, taskId: string): Promise<Task> {
     await this.setStatus(runId, taskId, "pending");
     // Retried by hand: it gets its automatic retries again.
-    const task = await this.updateTask(runId, taskId, { autoRetries: undefined, outOfSteps: undefined });
+    const task = await this.updateTask(runId, taskId, { autoRetries: undefined, outOfSteps: undefined, gaveUp: undefined });
     await this.log({ runId, taskId, type: "retry_requested", message: task.title });
     return task;
   }

@@ -1,5 +1,6 @@
 import { escapeRegExp } from "../context/outline";
 import { changeFact, keptDrafts, pathsNamed } from "../coordinator/runFacts";
+import { BRIEF_NOTE, briefOf } from "../coordinator/brief";
 import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
 import { planRequest, planSizedMessage } from "../coordinator/planner";
@@ -654,6 +655,9 @@ export class RunLoop {
             // The user's question stays whole; what earlier researchers found gives way first in a small context window.
             context: [
               { name: "the user's question", priority: 95, text: researchPurpose(task.instructions, asked) },
+              // The form of the report, the same for every researcher (coordinator/brief.ts). Not for one that answers
+              // per file: its form is its own.
+              ...(batchFilesOf(task.instructions) ? [] : [{ name: BRIEF_NOTE, priority: 93, text: briefOf("find-out") }]),
               ...(learned ? [{ name: "what earlier researchers found", priority: 40, text: untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) }] : []),
             ],
             exampleCommand,

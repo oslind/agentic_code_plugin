@@ -6,6 +6,14 @@ export const MAX_TASKS = 30;
 /** Used when no limit is passed. */
 export const DEFAULT_MAX_TASKS = 12;
 
+/**
+ * The kinds of task a plan can hold. Each kind has one fixed brief that the extension writes (coordinator/brief.ts):
+ * how such a task is done, how it is checked, when to give up and the form of the report. The planner picks the
+ * kind and writes the goal; it does not write the method. "change-code" is every change that is none of the others.
+ */
+export const TASK_KINDS = ["extract-function", "change-code", "write-section", "write-document", "find-out"] as const;
+export type TaskKind = (typeof TASK_KINDS)[number];
+
 const taskSchema = z.object({
   id: z
     .string()
@@ -28,6 +36,9 @@ const taskSchema = z.object({
     .boolean()
     .optional()
     .describe("false if the task only reads files and reports back; true if it creates or edits files"),
+  // A value that is not on the menu is read as none given (the kind then follows from the task's files), never
+  // as a reason to plan again.
+  kind: z.enum(TASK_KINDS).optional().catch(undefined).describe("The kind of task: one of the menu in the rules; change-code when no other fits"),
   skills: z
     .array(z.string().max(60))
     .max(6)

@@ -81,7 +81,8 @@ function placesOf(t: { title?: string; instructions?: string; fileScope: string[
  * same task again, by the file's name alone, and the run ended with nothing changed there.
  */
 export function repeatsSpentTask<T extends { title?: string; instructions?: string; fileScope: string[] }>(planned: T[], run: Pick<Run, "tasks" | "changes">): T[] {
-  const spentTasks = run.tasks.filter((t) => t.status === "failed" && t.outOfSteps);
+  // A task its sub-agent gave up is spent like one out of steps: the same task again ends the same way.
+  const spentTasks = run.tasks.filter((t) => t.status === "failed" && (t.outOfSteps || t.gaveUp));
   const spent = new Set(spentTasks.flatMap((t) => t.fileScope));
   if (!spent.size) return [];
   const kept = new Set((run.changes ?? []).filter((c) => c.status === "pending" || c.status === "accepted").map((c) => c.path));
@@ -1727,7 +1728,7 @@ export class Verifier {
         author: "system",
         runId,
         tone: "warning",
-        text: `I left out ${again.length} fix-up task(s) that would only start again a task whose sub-agent already ran out of steps without finishing: ${again.map((t) => `"${t.title}"`).join(", ")}. That part of your request is not done.`,
+        text: `I left out ${again.length} fix-up task(s) that would only start again a task whose sub-agent already ran out of steps or gave the task up: ${again.map((t) => `"${t.title}"`).join(", ")}. That part of your request is not done.`,
       });
     }
     const offTarget = new Set([...invented, ...oldWork.map((t) => t.id), ...again.map((t) => t.id), ...offTargetTasks(result.plan.tasks, v.missing).map((t) => t.id)]);

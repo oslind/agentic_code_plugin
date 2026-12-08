@@ -8,7 +8,7 @@ import { OverlayFiles, pendingBase } from "../changes/overlay";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { CommandSink } from "../checks/commandTerminal";
 import { safeFileName, untrustedSection } from "../context/untrusted";
-import { addedAsAsked, AddedFailures, draftsForReview, ReviewSkip, ReviewVerdict } from "./review";
+import { addedAsAsked, AddedFailures, draftsForReview, oneExtractionFact, ReviewSkip, ReviewVerdict } from "./review";
 import { acceptanceNote, ACCEPTANCE_TIMEOUT_MS, checkOutput, checksForTask, passes, unmetNote, uselessAfter } from "./acceptance";
 import { CheckConfig, CheckResult, runAllChecks } from "../checks/runner";
 import { asksToFixFailures, failedBefore, missingNames, pinsOldValue, splitFailures, withAssertNotes } from "../checks/failures";
@@ -18,13 +18,14 @@ import { ProviderError } from "../providers/openaiCompatible";
 import { ModelProvider } from "../providers/types";
 import { needsWhatFailed, NotAdded, readyTasks, TaskStore } from "../state/taskStore";
 import { PendingChange, Run, Task } from "../state/types";
+import { BRIEF_NOTE, briefOf, kindOf } from "./brief";
 import { roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
 import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { normalizeWorkspacePath } from "../tools/paths";
 import { documentPurpose, hasFacts, measureRun, onlyDocumentsSoFar, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly } from "./runFacts";
-import { commandEventData, ContextNote, CoordinatorReply, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
+import { commandEventData, ContextNote, CoordinatorReply, GaveUpError, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
 import { DraftsNow, draftsOf } from "../changes/draftsNow";
 
 
@@ -586,6 +587,15 @@ export class Orchestrator {
       if (missing) note!.push(missing);
       const shared = texts && prose ? writtenByOthers(fresh, texts, run.changes) : undefined;
       if (shared) note!.push(shared);
+      // The brief of its kind of task (coordinator/brief.ts): the extension's own fixed text, right after the task.
+      // It outranks the survey and the reports: how to do the work is the last thing to leave a small window.
+      if (note) {
+        const kind = kindOf(fresh);
+        await this.log("brief", `Brief for a task of the kind ${kind}${fresh.kind && fresh.kind !== kind ? ` (planned as ${fresh.kind}, which its files do not allow)` : fresh.kind ? "" : " (no kind planned: by its files)"}`, task.id, { kind, planned: fresh.kind });
+        // Right after the task, or after the user's own message where a document's writer is given that.
+        const at = note.findIndex((n) => n.name === "the user's own message") + 1;
+        note.splice(at, 0, { name: BRIEF_NOTE, priority: 93, text: briefOf(kind, { check: await this.testCommand(), roomLines: roomLines(targetRoom(this.o.provider.contextWindow)) }) });
+      }
       // A document that has text already is read to its writer before the first step: that much less of the
       // window is the first message's, so that the reply keeps its room.
       const written = texts ? [...texts.values()].reduce((n, t) => n + estimateTokens(t), 0) : 0;
@@ -667,7 +677,11 @@ export class Orchestrator {
             const mine = overlay.pending(task.id);
             // A drafted document's file paths, looked up in the project with every draft in it.
             const noted = mine.some((c) => writesDocumentsOnly([c.path])) ? pathHints(pathsNotThere(mine, await overlay.listFiles("**", 5000).catch(() => []))) : [];
-            return this.o.reviewResult!(task, summary, draftsForReview(mine, undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(mine, (p) => overlay.readFile(p)), noted, addedAsAsked(`${task.title}\n${task.instructions}`, mine)), signal, skip, mine, added);
+            const words = `${task.title}\n${task.instructions}`;
+            const asked = addedAsAsked(words, mine);
+            // One extraction makes one new function (its brief): the others its text names are left by rule.
+            const left = kindOf(task) === "extract-function" && asked.length ? namesNotInFiles(words, new Map(mine.map((c) => [c.path, c.proposed]))).slice(0, 8) : [];
+            return this.o.reviewResult!(task, summary, draftsForReview(mine, undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(mine, (p) => overlay.readFile(p)), noted, asked, left.length ? [oneExtractionFact(left)] : []), signal, skip, mine, added);
           }),
         doneWhen: mine.length ? doneWhen : undefined,
         draftsNow: () => overlay.pending(task.id),
@@ -925,6 +939,8 @@ export class Orchestrator {
       return;
     }
     if (!cancelled && err instanceof OutOfStepsError) await this.o.store.updateTask(this.o.runId, task.id, { outOfSteps: true }).catch(() => undefined);
+    // What it wrote of why is its report: model-written, kept as the task's summary and fenced wherever that goes.
+    if (!cancelled && err instanceof GaveUpError) await this.o.store.updateTask(this.o.runId, task.id, { gaveUp: true, summary: err.summary.slice(0, 2000) }).catch(() => undefined);
     await this.log(cancelled ? "cancelled" : "task_failed", message, task.id, cancelled && kept.length ? { kept } : undefined);
     await this.setStatus(task, cancelled ? "cancelled" : "failed", message);
   }
@@ -981,7 +997,7 @@ function isTransient(err: unknown): boolean {
  * whole run (checked by name, so this module does not depend on the chat).
  */
 function isRetryableFailure(err: unknown): boolean {
-  if (err instanceof ProviderError || err instanceof CoordinatorStopError) return false;
+  if (err instanceof ProviderError || err instanceof CoordinatorStopError || err instanceof GaveUpError) return false;
   return !(err instanceof Error && err.name === "ModelCallBudgetError");
 }
 
