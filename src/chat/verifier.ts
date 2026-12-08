@@ -42,7 +42,7 @@ import * as path from "path";
 import { normalizeWorkspacePath } from "../tools/paths";
 import { DraftsNow, draftsLine, draftsOf, NO_DRAFTS } from "../changes/draftsNow";
 import { COORDINATOR, REMEMBER_NOTE } from "./runApprovals";
-import { codeNames, digest, digestChars, fittingPlaces } from "./survey";
+import { codeNames, countedBySurvey, digest, digestChars, fittingPlaces } from "./survey";
 import { roomLines, targetRoom } from "../coordinator/targets";
 
 /** Whether a workspace-relative file exists. Never looks outside the workspace. */
@@ -1366,7 +1366,8 @@ export class Verifier {
       // Without the project's texts the lookup has only the user's words and the originals: it says more, never less.
     }
     for (const c of drafted) if (c.original !== null) texts.push(c.original);
-    const unsourced = unsourcedNumbers(drafted, [said, ...texts, ...printed]);
+    // And what the run's survey counted: a report written from it states a function's counted length as it is.
+    const unsourced = unsourcedNumbers(drafted, [said, ...texts, ...printed, ...(run.survey ? [countedBySurvey(run.survey)] : [])]);
     // The checks written from the user's words call the code with the inputs the user named (targetTemp('away')): those
     // calls are probed too, so a program's change for that input has the call's change behind it (explainedBy).
     const sources = [...texts, ...drafted.map((c) => c.proposed), ...(run.acceptance ?? []).flatMap((a) => (a.script?.code ? [a.script.code] : []))];

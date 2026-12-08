@@ -556,6 +556,28 @@ export interface DigestFocus {
 }
 
 /**
+ * What the survey counted, as text to look a number up in: how many files and lines, the lines of every file,
+ * the places and lengths of the longest functions and classes, and of what each point names. A document written
+ * from the survey states these as they are (comparison attempt 6: verification called 170 and 194, the counted
+ * lengths of two functions, numbers that are "found in neither the request, the project before the work, nor
+ * the output of a command"). Only what the extension counted: a number in a reader's note is the reader's.
+ */
+export function countedBySurvey(s: SurveyRecord): string {
+  // As a document writes a large number, with and without the separator.
+  const n = (x: number) => (x >= 1000 ? `${x} ${count(x)}` : String(x));
+  const lines = (files: { lines: number }[]) => files.reduce((sum, f) => sum + f.lines, 0);
+  const tests = s.files.filter((f) => isTestPath(f.path));
+  const code = s.files.filter((f) => !tests.includes(f));
+  return [
+    `${n(s.files.length)} files, ${n(lines(s.files))} lines. ${n(code.length)} code files, ${n(lines(code))} lines. ${n(tests.length)} test files, ${n(lines(tests))} lines.`,
+    `${n(s.readers)} readers, ${n(s.points.length)} points, ${n(s.read.reduce((sum, p) => sum + span(p), 0))} lines read.`,
+    ...s.files.map((f) => `${f.path}: ${n(f.lines)} lines, uses ${f.uses.length}`),
+    ...s.measured.map((l) => `${l} ${l.replace(/(\d),(?=\d{3})/g, "$1")}`),
+    ...s.points.map((p) => `${p.path}:${n(p.line)}${p.end !== undefined ? ` to ${n(p.end)}, ${n(p.end - p.line + 1)} lines` : ""}`),
+  ].join("\n");
+}
+
+/**
  * The survey as text for a prompt, at most `maxChars`: how much was read, what each file does, what was counted,
  * and the readers' points, each reader's first point before anyone's second. Put together by rule, with no model
  * call; what does not fit is said, not dropped silently. Model-written notes: fence it wherever it goes.

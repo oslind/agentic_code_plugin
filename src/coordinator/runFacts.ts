@@ -267,6 +267,8 @@ export interface RunFacts {
   /** Files whose drafts were taken back because the project's tests failed with the fix-up rounds' drafts; left out when there are none. */
   testsFailed?: string[];
   commands: CommandFact[];
+  /** How many command lines are left out because only a failed task ran them, with drafts that were taken back; left out when none. */
+  staleCommands?: number;
   tasks: { title: string; how: string }[];
 }
 
@@ -289,6 +291,13 @@ export function measureRun(run: Pick<Run, "tasks" | "changes">, events: Pick<Run
   const aside = (why: NonNullable<PendingChange["setAside"]>) => [...new Set(changes.filter((c) => c.setAside === why && !live.has(c.path)).map((c) => c.path))];
   const setAside = aside("task_failed");
   const testsFailed = aside("tests_failed").filter((p) => !setAside.includes(p));
+  // A command a failed task ran with drafts that were then taken back says nothing about the project as it is.
+  // Comparison attempt 6: the writer of CHANGES.md was given "11 errors" as how the tests last ran. That was a
+  // failed task's own run, on a draft that was set aside; the project's tests passed. Such a run is left out,
+  // and an earlier run of the same line by another task stands.
+  const tookBack = new Set(changes.filter((c) => c.setAside === "task_failed").map((c) => c.taskId));
+  const stale = new Set(run.tasks.filter((t) => t.status === "failed" && tookBack.has(t.id)).map((t) => t.id));
+  const left = new Set<string>();
   // The last run of each command line is what counts, in the order they last ran.
   const last = new Map<string, CommandFact>();
   const review = new Map<string, string>();
@@ -303,6 +312,10 @@ export function measureRun(run: Pick<Run, "tasks" | "changes">, events: Pick<Run
     const d = e.data ?? {};
     const line = String(d.command ?? e.message ?? "").replace(/\s+/g, " ").trim();
     if (!line) continue;
+    if (e.taskId && stale.has(e.taskId)) {
+      left.add(line);
+      continue;
+    }
     last.delete(line);
     last.set(line, {
       line: line.slice(0, 160),
@@ -317,7 +330,8 @@ export function measureRun(run: Pick<Run, "tasks" | "changes">, events: Pick<Run
       title: t.title.replace(/\s+/g, " ").slice(0, 100),
       how: t.status === "failed" ? `failed${t.error ? `: ${t.error.replace(/\s+/g, " ").slice(0, 120)}` : ""}. Its work was not done` : `${t.status.replace("_", " ")}${review.has(t.id) ? `, ${review.get(t.id)}` : ""}`,
     }));
-  return { files, setAside, ...(testsFailed.length ? { testsFailed } : {}), commands: [...last.values()], tasks };
+  const staleCommands = [...left].filter((line) => !last.has(line)).length;
+  return { files, setAside, ...(testsFailed.length ? { testsFailed } : {}), commands: [...last.values()], ...(staleCommands ? { staleCommands } : {}), tasks };
 }
 
 /** True when the facts hold something to write about or to check a document against. */
@@ -363,6 +377,12 @@ export function runFactsText(f: RunFacts, maxChars = 2400): string {
     if (cmds.length) {
       out.push(`Commands, as each last ran in this request${cmds.length < f.commands.length ? ` (the last ${cmds.length} of ${f.commands.length})` : ""}:`);
       for (const c of cmds) out.push(`- \`${c.line}\`${c.check ? ` (the "${c.check}" check)` : ""}: ${c.how}.${c.last ? ` Its last line: ${c.last}` : ""}`);
+    }
+    // Said even when no room is left for the commands: without it, "no command" would read as "none was run".
+    if (f.staleCommands) {
+      out.push(
+        `${f.staleCommands === 1 ? "One command was" : `${f.staleCommands} commands were`} run only by a task that failed, with drafts that were taken back: ${f.staleCommands === 1 ? "its result is" : "their results are"} not given, because ${f.staleCommands === 1 ? "it says" : "they say"} nothing about the project as it is now.${f.commands.length ? "" : " No command of this request has run on the project as it is now: a result is known only from a command run now."}`,
+      );
     }
     return out.join("\n");
   };

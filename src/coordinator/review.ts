@@ -1,13 +1,15 @@
 import { z } from "zod";
 import { lineDiff } from "../changes/lineDiff";
 import { estimateTokens, truncateToTokens } from "../context/budget";
-import { docInsideBody, droppedCalls, duplicateFunctions, unusedImports, unaskedFunctionChanges, DRAFT_PROBLEMS_HEADING, exportStyleHints, halfIndexHints, ModuleStyle, moduleStyleProblems, unexportedProblems, untestedFunctions } from "../changes/moduleStyle";
+import { calledInDrafts, docInsideBody, droppedCalls, duplicateFunctions, unusedImports, unaskedFunctionChanges, DRAFT_PROBLEMS_HEADING, exportStyleHints, halfIndexHints, ModuleStyle, moduleStyleProblems, unexportedProblems, untestedFunctions } from "../changes/moduleStyle";
 import { dataBlock, DATA_REMINDER, DATA_RULE, untrustedSection } from "../context/untrusted";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { assignmentBlock } from "./assignment";
 import { matchesAny, normalizeWorkspacePath } from "../tools/paths";
 import { ChatMessage, ModelProvider } from "../providers/types";
 import { hollowHints } from "./runFacts";
+import { namesNotInFiles } from "../chat/survey";
+import { escapeRegExp } from "../context/outline";
 import { PendingChange } from "../state/types";
 
 /**
@@ -154,7 +156,7 @@ Reply with JSON only. Examples:
 const REPLY_RESERVE = 1024;
 
 /** A sub-agent's drafts as compact diffs for the reviewer, longest files cut first. */
-export function draftsForReview(changes: Pick<PendingChange, "path" | "original" | "proposed">[], maxChars = 6000, style?: ModuleStyle, tests?: string, said?: string, extra: string[] = [], noted: string[] = []): string {
+export function draftsForReview(changes: Pick<PendingChange, "path" | "original" | "proposed">[], maxChars = 6000, style?: ModuleStyle, tests?: string, said?: string, extra: string[] = [], noted: string[] = [], asked: string[] = []): string {
   if (changes.length === 0) return "";
   const per = Math.max(600, Math.floor(maxChars / changes.length));
   const parts = changes.map((c) => {
@@ -181,11 +183,51 @@ export function draftsForReview(changes: Pick<PendingChange, "path" | "original"
     ...hollowHints(changes),
     // And what the caller looked up, such as a file path a drafted document names that the project does not have.
     ...noted,
-    ...(untested.length ? [`No test file mentions ${untested.join(", ")}, so a passing test command says nothing about ${untested.length === 1 ? "it" : "them"}. Only a command that called ${untested.length === 1 ? "it" : "them"} (for example node -e) shows ${untested.length === 1 ? "it" : "them"} working; never say the tests checked ${untested.length === 1 ? "it" : "them"}.`] : []),
+    ...untestedHints(untested, changes),
   ];
   const withHints = hints.length ? `${text}\n\nChecked by rule, look at these before you accept:\n${hints.map((h) => `- ${h}`).join("\n")}` : text;
-  const facts = keepsOriginalLines(changes) ? `${withHints}\n\n${KEEPS_ORIGINAL_FACT}` : withHints;
+  // What the task was to add, and did (`asked`, from addedAsAsked): a fact in the drafts' favour, like the next one.
+  const added = asked.length ? `${withHints}\n\n${addedAsAskedFact(asked)}` : withHints;
+  const facts = keepsOriginalLines(changes) ? `${added}\n\n${KEEPS_ORIGINAL_FACT}` : added;
   return problems.length ? `${facts}\n\n${DRAFT_PROBLEMS_HEADING}\n${problems.map((p) => `- ${p}`).join("\n")}` : facts;
+}
+
+/**
+ * The code names a task's own text gives that its files did not have before and its drafts have now: what the
+ * task was to add. Comparison attempt 6 (2026-12-08): a task to split `Array._group_values` into the helpers
+ * `_handle_comment` and `_format_value` was done after nine steps with the tests passing. Its review said the
+ * task "did not ask to introduce new methods like _handle_comment or _format_value" and sent it back to remove
+ * them; the sub-agent's steps ran out, and the one finished change of the run was set aside. Whether a name is
+ * in the task's text and new in the drafts is looked up, not read: the review is given it as a fact.
+ */
+export function addedAsAsked(taskText: string, changes: Pick<PendingChange, "path" | "original" | "proposed">[]): string[] {
+  if (!changes.length) return [];
+  const after = changes.map((c) => c.proposed).join("\n");
+  return namesNotInFiles(taskText, new Map(changes.map((c) => [c.path, c.original ?? ""])))
+    .filter((n) => new RegExp(`(^|[^\\w$])${escapeRegExp(n)}(?![\\w$])`).test(after))
+    .slice(0, 8);
+}
+
+/** Said under the drafts for the names of addedAsAsked(). Checked by rule. */
+export function addedAsAskedFact(names: string[]): string {
+  const them = names.length === 1 ? "it" : "them";
+  return `Checked by rule: the task's own text names ${names.join(", ")}. The files did not have ${them} before, and the drafts add ${them}. Adding ${them} is what the task asked for: it is never an unrequested change, and never a reason to send the drafts back.`;
+}
+
+/**
+ * What the review is told of new functions that no test file names. One that nothing in the drafts calls is
+ * shown working only by a command that called it. One that the drafts' own code calls (a helper split out of a
+ * function) is reached by the tests through that code, which is all that can be said of it by rule.
+ */
+export function untestedHints(untested: string[], changes: Pick<PendingChange, "path" | "proposed">[]): string[] {
+  const called = untested.filter((n) => calledInDrafts(changes, n));
+  const alone = untested.filter((n) => !called.includes(n));
+  const it = (names: string[]) => (names.length === 1 ? "it" : "them");
+  const command = changes.length && changes.every((c) => /\.py$/i.test(c.path)) ? "python -c" : "node -e";
+  return [
+    ...(alone.length ? [`No test file mentions ${alone.join(", ")}, so a passing test command says nothing about ${it(alone)}. Only a command that called ${it(alone)} (for example ${command}) shows ${it(alone)} working; never say the tests checked ${it(alone)}.`] : []),
+    ...(called.length ? [`No test file mentions ${called.join(", ")} by name. The drafts' own code calls ${it(called)}, so the tests reach ${it(called)} through that code and only there: a passing test command covers ${it(called)} as far as it covers the code that calls ${it(called)}.`] : []),
+  ];
 }
 
 /** Said under the drafts when they only add lines. Checked by rule. */
