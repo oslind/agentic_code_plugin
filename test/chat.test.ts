@@ -1130,6 +1130,20 @@ describe("ChatController", () => {
       await expect(fs.access(path.join(ws, ".agentic"))).rejects.toThrow();
     });
 
+    it("starts the final reply with a file it names that is neither in the project nor drafted (comparison attempt 5)", async () => {
+      const ws = path.join(dir, "ws");
+      await fs.mkdir(path.join(ws, "tests"), { recursive: true });
+      await fs.writeFile(path.join(ws, "tests", "test_api.py"), "def test_ok():\n    pass\n");
+      const reply = "Both tasks are done: src/model.ts and src/api.ts are drafted, tests/test_api.py still passes, and I created tests/test_container.py with basic tests.";
+      const { controller } = setup([...planReplies(), verdict("done", "Both files are drafted."), reply], "act", { workspace: ws, saved: [], verify: true, verifyRounds: 0, during: finishAll });
+      await controller.send("add users");
+      const last = (await controller.state()).current!.entries.find((e) => e.tag === "final reply")!;
+      expect(last.text).toContain("`tests/test_container.py` is not in your project, and no draft of this run creates it: where the reply below says it was created or changed, that did not happen.");
+      // The drafted files and the file that is there are not named.
+      expect(last.text).not.toMatch(/`src\/(?:model|api)\.ts`[^\n]*not in your project|`tests\/test_api\.py`[^\n]*not in your project/);
+      expect(last.text.endsWith(reply)).toBe(true);
+    });
+
     it("takes back a last fix-up round's draft that the project's tests fail with, and verifies what is left (comparison attempt 5)", async () => {
       const ws = path.join(dir, "ws");
       await fs.mkdir(ws, { recursive: true });

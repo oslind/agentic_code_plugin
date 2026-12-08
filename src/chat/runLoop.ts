@@ -1,5 +1,5 @@
 import { escapeRegExp } from "../context/outline";
-import { changeFact, keptDrafts } from "../coordinator/runFacts";
+import { changeFact, keptDrafts, pathsNamed } from "../coordinator/runFacts";
 import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
 import { planRequest, planSizedMessage } from "../coordinator/planner";
@@ -1086,13 +1086,21 @@ export class RunLoop {
       });
     }
     if (result.cutOff) await this.s.append(conversationId, { author: "system", tone: "warning", runId: run.id, text: describeCutOff(result.cutOff, "The final reply below") });
+    // The paths the reply itself names (not the notices added below), looked up in the project and the run's drafts.
+    const said = withoutModelWarnings(result.text);
+    const project = result.cutOff ? undefined : await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined);
+    const listed = await project?.listFiles("**", 5000).catch(() => undefined);
+    const notThere =
+      project && listed
+        ? await filesNotThere(said, changes.map((ch) => ch.path), listed, (p) => project.resolveExisting(p).then(() => false, (err: { missing?: boolean }) => err?.missing === true)).catch(() => [])
+        : [];
     await this.s.append(conversationId, {
       author: "coordinator",
       kind: "answer",
       tag: "final reply",
       ...(result.cutOff ? { tone: "warning" as const, cutOff: true } : {}),
       runId: run.id,
-      text: result.cutOff ? `${result.text}\n\n… (cut off here)` : withNotVerifiedNotice(withRejectedNotice(withNoChangeNotice(withFailedCommandsNotice(withDeniedNotice(withoutModelWarnings(result.text), [...this.s.deniedFor(run.id)].filter((d) => question.includes(d))), failed), changes), changes), verification),
+      text: result.cutOff ? `${result.text}\n\n… (cut off here)` : withNotVerifiedNotice(withRejectedNotice(withMissingFilesNotice(withNoChangeNotice(withFailedCommandsNotice(withDeniedNotice(said, [...this.s.deniedFor(run.id)].filter((d) => question.includes(d))), failed), changes), notThere), changes), verification),
       thinking: clip(result.thinking),
     });
     return result.cutOff;
@@ -1346,6 +1354,38 @@ export function withRejectedNotice(text: string, changes: { path: string; status
     broke.length ? `The draft of ${list(broke)} was set aside because the project's tests failed with it, so ${notMade(broke.length)}` : "",
   ].filter(Boolean);
   return lines.length ? `${lines.join("\n")}\n\n${text}` : text;
+}
+
+/**
+ * The files a final reply names by a path that are not there: not a file of the project, and not a draft of the
+ * run in any state (a rejected or set-aside draft has its own notice). A lookup, never a reading. A path counts as
+ * there when the project or the drafts have it by another letter case, with folders above it left out
+ * ("tomlkit/parser.py" for "src/tomlkit/parser.py"), or with a folder in front of the project's own path. Only a
+ * path that `missing` says is not on disk is named: one that cannot be looked up is left alone.
+ */
+export async function filesNotThere(text: string, drafted: string[], listed: string[], missing: (path: string) => Promise<boolean>): Promise<string[]> {
+  const known = [...drafted, ...listed].map((p) => p.toLowerCase());
+  const out: string[] = [];
+  for (const p of pathsNamed(text).slice(0, 12)) {
+    const low = p.toLowerCase();
+    if (known.some((k) => k === low || k.endsWith(`/${low}`) || (k.includes("/") && low.endsWith(`/${k}`)))) continue;
+    // Named once, as the reply first wrote it ("Tests/x.py" at the start of a sentence is "tests/x.py" again).
+    if (out.some((o) => o.toLowerCase() === low)) continue;
+    if (await missing(p).catch(() => false)) out.push(p);
+  }
+  return out.slice(0, 4);
+}
+
+/**
+ * A final reply that names a file which is neither in the project nor drafted starts with that fact, by rule.
+ * Comparison attempt 5: "Created tests/test_container.py (basic imports/tests)" stood in the final reply, taken from
+ * a sub-agent's report; no such file existed and no draft of it was ever made. The reply is not read for what it
+ * claims: the notice says what was looked up, and what follows from it if the reply says the file was made.
+ */
+export function withMissingFilesNotice(text: string, missing: string[]): string {
+  if (!missing.length) return text;
+  const one = missing.length === 1;
+  return `${missing.map((p) => `\`${p}\``).join(", ")} ${one ? "is" : "are"} not in your project, and no draft of this run creates ${one ? "it" : "them"}: where the reply below says ${one ? "it was" : "they were"} created or changed, that did not happen.\n\n${text}`;
 }
 
 /**

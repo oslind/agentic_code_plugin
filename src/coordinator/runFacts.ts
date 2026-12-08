@@ -371,6 +371,16 @@ export function writesDocumentsOnly(fileScope: string[]): boolean {
 /** A relative file path as it stands in prose: at least one folder and a file name with an extension. */
 const PATH = /(?<![\w./~@:-])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,5})(?![\w/-])/g;
 
+/** The file paths a text names with a folder in front ("tests/test_api.py"), in order, each once. An address is not one, and neither is a path that leads out of the project. */
+export function pathsNamed(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " ").matchAll(PATH)) {
+    const path = m[1]!.replace(/^\.\//, "");
+    if (!path.startsWith("../") && !out.includes(path)) out.push(path);
+  }
+  return out;
+}
+
 export interface PathNotThere {
   /** The document that names it. */
   in: string;
