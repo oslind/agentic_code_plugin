@@ -11,8 +11,9 @@ import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { digest, EVERY_FILE, surveyRecord } from "../src/chat/survey";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, resetTokenCounts } from "../src/context/budget";
-import { Orchestrator } from "../src/coordinator/orchestrator";
-import { documentPurpose, MESSAGE_CUT } from "../src/coordinator/runFacts";
+import { Orchestrator, writtenByOthers } from "../src/coordinator/orchestrator";
+import { documentPurpose, MESSAGE_CUT, onlyDocumentsSoFar, RunFacts } from "../src/coordinator/runFacts";
+import { PendingChange } from "../src/state/types";
 import { ModelProvider } from "../src/providers/types";
 import { NewTask, TaskStore } from "../src/state/taskStore";
 
@@ -275,5 +276,132 @@ describe("a sub-agent that writes a document", () => {
     expect(given).toContain("4. Plan: which 3 to 5 items from section 3 you will carry out in part 2, and why those.");
     expect(estimateTokens(system) + estimateTokens(first)).toBeLessThanOrEqual(Math.floor(8192 * DOCUMENT_HEAD_SHARE));
     expect((first.match(/^- pkg\/mod_\d\d\.py:\d+ Thing\d+\.method_\d: /gm) ?? []).length).toBeGreaterThan(10);
+  });
+
+  /**
+   * Attempt 6: the planner made the report four tasks on ANALYSIS.md, one per section. Only the first counted as
+   * written from the survey. The others got the usual share, a block of measured facts about ANALYSIS.md itself
+   * and, after the user's message, almost nothing of the survey (section 2: no function, one point, no file).
+   * Each sent the whole file again, and the second lost the first one's public API.
+   */
+  describe("when the report is planned as one task per section", () => {
+    const first = "# Project Analysis\n\n## 1. What the project does\nIt parses TOML and keeps the formatting.\n";
+    const s1: NewTask = { id: "s1", title: "Project Purpose Analysis", instructions: "Write section 1 of ANALYSIS.md: purpose, features and public API.", fileScope: ["ANALYSIS.md"], dependsOn: [] };
+    const s2: NewTask = { id: "s2", title: "Architecture Analysis", instructions: "Write section 2 of ANALYSIS.md: modules like api.py, parser.py and _utils.py, and what `Thing3.method_0` does. Show dependencies between modules.", fileScope: ["ANALYSIS.md"], dependsOn: ["s1"] };
+    const work: NewTask = { id: "work", title: "Shorten the parser", instructions: "Shorten `parse` in pkg/parser.py.", fileScope: ["pkg/parser.py"], dependsOn: ["s2"] };
+    const results: NewTask = { id: "results", title: "Write CHANGES.md", instructions: "Create CHANGES.md with what was changed.", fileScope: ["CHANGES.md"], dependsOn: ["work"] };
+
+    async function run() {
+      const store = new TaskStore(path.join(base, "state"));
+      const repo = path.join(base, "project");
+      const created = await store.createRun("Analyse the project, write the report, refactor, write the results", repo, undefined, undefined, ASKED);
+      await store.addTasks(created.id, [s1, s2, work, results]);
+      await bigSurvey(store, created.id, 8192);
+      const seen = new Map<string, { system: string; first: string }>();
+      let wrote = false;
+      const provider: ModelProvider = {
+        model: "fake",
+        contextWindow: 8192,
+        async chat(req) {
+          const title = /^Task: (.*)$/m.exec(req.messages[1]!.content)?.[1] ?? "";
+          if (!seen.has(title)) seen.set(title, { system: req.messages[0]!.content, first: req.messages[1]!.content });
+          if (title === s1.title && !wrote) {
+            wrote = true;
+            return { content: JSON.stringify({ thought: "write it", call: { tool: "write_file", path: "ANALYSIS.md", content: first } }) };
+          }
+          return { content: JSON.stringify({ thought: "done", call: { tool: "finish", summary: "Ready for review." } }) };
+        },
+      };
+      await new Orchestrator({ store, runId: created.id, provider, workspaceRoot: repo, checks: [], retryDelayMs: 1, maxParallel: 1, approveTool: async () => false, askUser: async () => "go on" }).run();
+      return { seen, store, runId: created.id };
+    }
+
+    it("writes every section from the survey, in the room the document's own text leaves", async () => {
+      const { seen, store, runId } = await run();
+      expect((await store.load(runId)).changes?.map((c) => [c.path, c.taskId, c.status])).toEqual([["ANALYSIS.md", "s1", "pending"]]);
+      const { system, first: message } = seen.get(s2.title)!;
+      // As the first section's writer: the user's words, then the survey for a document about the whole project.
+      expect(message.startsWith(`Task: ${s2.title}\n\n${s2.instructions}\n\nWhat your document is for. The user's own message, word for word:\n${ASKED}\n\n`)).toBe(true);
+      expect(message).toContain("Your document is about the project as it is, and this is what you write it from.");
+      expect(message).toContain(EVERY_FILE);
+      expect((message.match(/^- pkg\/mod_\d\d\.py \(400 lines\)/gm) ?? []).length).toBe(27);
+      expect((message.match(/^- pkg\/mod_\d\d\.py:\d+ Thing\d+\.method_\d: /gm) ?? []).length).toBeGreaterThan(15);
+      expect((message.match(/^- pkg\/mod_\d\d\.py Thing\d+\.method_0, lines 10-203 \(194 lines\)$/gm) ?? []).length).toBe(12);
+      expect(message).toContain("The other tasks this request was planned into");
+      // Nothing measured about the document itself, and no search for code names in a document.
+      expect(message).not.toContain("What this request has changed so far, measured");
+      expect(message).not.toContain("Checked by rule: your task names");
+      expect((await store.readLog(runId)).some((e) => e.type === "names_not_found")).toBe(false);
+      // What the first section's writer wrote is there to stay.
+      const lines = first.split("\n").length;
+      expect(message).toContain(`ANALYSIS.md already has ${lines} lines that other tasks of this request wrote (insert_lines with "line": ${lines + 1} puts new lines after the last one). Your task adds its own part: it does not write those lines again.`);
+      expect(message).toContain("Do not send the whole file again with write_file");
+      // More than the usual share, and less than a first section's by what the document's text takes.
+      const head = estimateTokens(system) + estimateTokens(message);
+      expect(head).toBeGreaterThan(Math.floor(8192 * HEAD_SHARE));
+      expect(head).toBeLessThanOrEqual(Math.floor(8192 * DOCUMENT_HEAD_SHARE) - estimateTokens(first) + 1);
+      // The first section's writer has no such note: the file was not there yet.
+      const one = seen.get(s1.title)!.first;
+      expect(one).not.toContain("already has");
+      expect(one).toContain(EVERY_FILE);
+    });
+
+    it("keeps a document about the work as it was: the measured facts, the usual share, the usual heading", async () => {
+      const { seen } = await run();
+      const { system, first: message } = seen.get(results.title)!;
+      expect(message).toContain("What this request has changed so far, measured");
+      expect(message).toContain("- ANALYSIS.md (waiting for review): new file, 4 lines.");
+      expect(message).not.toContain("this is what you write it from");
+      expect(message).not.toContain(EVERY_FILE);
+      expect(message).not.toContain("already has");
+      expect(estimateTokens(system) + estimateTokens(message)).toBeLessThanOrEqual(Math.floor(8192 * HEAD_SHARE));
+      // A task on code is still told when its file does not have a name its task gives.
+      expect(seen.get(work.title)!.first).not.toContain("already has");
+    });
+  });
+});
+
+describe("onlyDocumentsSoFar", () => {
+  const facts = (over: Partial<RunFacts> = {}): RunFacts => ({ files: [], setAside: [], commands: [], tasks: [], ...over });
+  const file = (p: string) => ({ path: p, state: "waiting for review", text: "new file, 3 lines.", detail: "" }) as RunFacts["files"][number];
+
+  it("is true while nothing or only documents were written and nothing failed", () => {
+    expect(onlyDocumentsSoFar(facts())).toBe(true);
+    expect(onlyDocumentsSoFar(facts({ files: [file("ANALYSIS.md"), file("docs/notes.rst")], tasks: [{ title: "Section 1", how: "done, its review accepted it" }] }))).toBe(true);
+  });
+
+  it("is false once code was drafted, a draft was set aside, or a task failed", () => {
+    expect(onlyDocumentsSoFar(facts({ files: [file("ANALYSIS.md"), file("pkg/parser.py")] }))).toBe(false);
+    expect(onlyDocumentsSoFar(facts({ setAside: ["pkg/parser.py"] }))).toBe(false);
+    expect(onlyDocumentsSoFar(facts({ testsFailed: ["pkg/parser.py"] }))).toBe(false);
+    expect(onlyDocumentsSoFar(facts({ tasks: [{ title: "Split the parser", how: "failed: did not finish within 30 turns. Its work was not done" }] }))).toBe(false);
+  });
+});
+
+describe("writtenByOthers", () => {
+  const draft = (over: Partial<PendingChange>): PendingChange => ({ id: "c1", path: "ANALYSIS.md", taskId: "s1", original: null, proposed: "x", status: "pending", createdAt: "", ...over }) as PendingChange;
+  const texts = new Map([["ANALYSIS.md", "# Report\n\nOne.\n"]]);
+
+  it("says how many lines other tasks wrote and where new lines go", () => {
+    const note = writtenByOthers({ id: "s2" }, texts, [draft({})])!;
+    expect(note.priority).toBe(92);
+    expect(note.text).toBe(
+      'ANALYSIS.md already has 4 lines that other tasks of this request wrote (insert_lines with "line": 5 puts new lines after the last one). Your task adds its own part: it does not write those lines again. Leave them as they are, word for word, and add your part with insert_lines. Change a line that is already there only where your task asks for that, with replace_lines. Do not send the whole file again with write_file: what you copy differently or leave out is lost from the other tasks\' work.',
+    );
+  });
+
+  it("counts a draft this task wrote on top of another task's, or was combined with", () => {
+    expect(writtenByOthers({ id: "s2" }, texts, [draft({ taskId: "s2", under: draft({ taskId: "s1" }) })])).toBeDefined();
+    expect(writtenByOthers({ id: "s2" }, texts, [draft({ taskId: "s2", combinedWith: ["s1"] })])).toBeDefined();
+    expect(writtenByOthers({ id: "s2" }, texts, [draft({ taskId: "s1", status: "accepted" })])).toBeDefined();
+  });
+
+  it("says nothing for the task's own draft, a file from before the request, an empty file or a draft that was taken back", () => {
+    expect(writtenByOthers({ id: "s1" }, texts, [draft({})])).toBeUndefined();
+    expect(writtenByOthers({ id: "s2" }, texts, [])).toBeUndefined();
+    expect(writtenByOthers({ id: "s2" }, texts, undefined)).toBeUndefined();
+    expect(writtenByOthers({ id: "s2" }, new Map([["ANALYSIS.md", "\n"]]), [draft({})])).toBeUndefined();
+    expect(writtenByOthers({ id: "s2" }, texts, [draft({ status: "rejected" })])).toBeUndefined();
+    expect(writtenByOthers({ id: "s2" }, texts, [draft({ path: "OTHER.md" })])).toBeUndefined();
   });
 });

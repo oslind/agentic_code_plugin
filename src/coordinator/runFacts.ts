@@ -326,6 +326,17 @@ export function hasFacts(f: RunFacts): boolean {
 }
 
 /**
+ * True when all the request has changed so far is documents and nothing failed: the code is as it was before the
+ * request. A document written now is still about the project as it is. Comparison on tomlkit, attempt 6: the
+ * report was planned as four tasks on ANALYSIS.md, one per section. The first section's draft counted as "what
+ * the request has changed", so the writers of the other three were given a block of measured facts about
+ * ANALYSIS.md itself in place of the survey: one got no function, one point and no file of it.
+ */
+export function onlyDocumentsSoFar(f: RunFacts): boolean {
+  return f.files.every((x) => writesDocumentsOnly([x.path])) && f.setAside.length === 0 && !f.testsFailed?.length && !f.tasks.some((t) => t.how.startsWith("failed"));
+}
+
+/**
  * The facts as text, at most `maxChars` long: the changed lines themselves are left out first, then the tasks that
  * simply ended well and the older commands, then every command.
  */

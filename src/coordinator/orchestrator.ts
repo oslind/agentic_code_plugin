@@ -1,5 +1,5 @@
 import { digest, digestChars, namesNotInFiles } from "../chat/survey";
-import { DOCUMENT_HEAD_SHARE, HEAD_SHARE, tokenRate } from "../context/budget";
+import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, tokenRate } from "../context/budget";
 import { userRulesOf } from "../context/userRules";
 import { SkillCatalog } from "../skills/catalog";
 import { promises as fs } from "fs";
@@ -7,7 +7,7 @@ import { importProblems, isTestPath, moduleStyleOf, moduleStyleProblems, project
 import { OverlayFiles, pendingBase } from "../changes/overlay";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { CommandSink } from "../checks/commandTerminal";
-import { untrustedSection } from "../context/untrusted";
+import { safeFileName, untrustedSection } from "../context/untrusted";
 import { AddedFailures, draftsForReview, ReviewSkip, ReviewVerdict } from "./review";
 import { acceptanceNote, ACCEPTANCE_TIMEOUT_MS, checkOutput, checksForTask, passes, unmetNote, uselessAfter } from "./acceptance";
 import { CheckConfig, CheckResult, runAllChecks } from "../checks/runner";
@@ -23,7 +23,7 @@ import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { normalizeWorkspacePath } from "../tools/paths";
-import { documentPurpose, hasFacts, measureRun, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly } from "./runFacts";
+import { documentPurpose, hasFacts, measureRun, onlyDocumentsSoFar, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly } from "./runFacts";
 import { commandEventData, ContextNote, CoordinatorReply, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
 import { DraftsNow, draftsOf } from "../changes/draftsNow";
 
@@ -122,6 +122,29 @@ export interface RunOutcome {
   failed: string[];
   /** Pending tasks that could not start because a dependency failed. */
   blocked: string[];
+}
+
+/**
+ * For a task on a document that other tasks of the run have written into already: how many lines are there, that
+ * they stay as they are, and how to add to them. Comparison on tomlkit, attempt 6: the report was four tasks on
+ * ANALYSIS.md, one per section. Each sent the whole file again with write_file. The second wrote the first one's
+ * section in its own words, without the public API the user had asked for, and the fourth turned "extensibility"
+ * into "ext,ensibility". Said as a fact with a way to work; no tool refuses anything because of it.
+ */
+export function writtenByOthers(task: Pick<Task, "id">, texts: ReadonlyMap<string, string>, changes: PendingChange[] | undefined): ContextNote | undefined {
+  const tasksOf = (c: PendingChange | undefined): string[] => (c ? [c.taskId, ...(c.combinedWith ?? []), ...tasksOf(c.under)] : []);
+  const files = [...texts].filter(([path, text]) => text.trim() && (changes ?? []).some((c) => c.path === path && (c.status === "pending" || c.status === "accepted") && tasksOf(c).some((id) => id !== task.id)));
+  if (!files.length) return undefined;
+  const said = files.map(([path, text]) => {
+    // Counted as read_file counts, so the number is the one the sub-agent sees.
+    const lines = text.split("\n").length;
+    return `${safeFileName(path)} already has ${lines} line${lines === 1 ? "" : "s"} that other tasks of this request wrote (insert_lines with "line": ${lines + 1} puts new lines after the last one)`;
+  });
+  return {
+    name: "what other tasks wrote in its document",
+    priority: 92,
+    text: `${said.join("; ")}. Your task adds its own part: it does not write those lines again. Leave them as they are, word for word, and add your part with insert_lines. Change a line that is already there only where your task asks for that, with replace_lines. Do not send the whole file again with write_file: what you copy differently or leave out is lost from the other tasks' work.`,
+  };
 }
 
 export class OrchestratorError extends Error {
@@ -291,14 +314,17 @@ export class Orchestrator {
     const parts: ContextNote[] = [];
     // Briefings and reports were written by models that read project files: data, never instructions.
     if (run.briefing) parts.push({ name: "what the coordinator knows about the project", priority: 40, text: untrustedSection("What the coordinator knows about this project:", "earlier research and sub-agent reports", run.briefing) });
-    // A task that writes a document gets the work so far as the extension measured it (below). While there is none,
-    // and it waits for no other task, it can only be about the project as it is: it is written from the survey.
+    // A task that writes a document gets the work so far as the extension measured it (below). While there is none
+    // but documents, and it waits for nothing but documents, it can only be about the project as it is: it is
+    // written from the survey.
     const documents = writesDocumentsOnly(task.fileScope);
     // What the document must hold is in the user's message, and a sub-agent sees only the planner's task for it.
     const asked = documents ? documentPurpose(`${task.title}\n${task.instructions}`, run.userRequest, digestChars(this.o.provider.contextWindow, HEAD_SHARE * 0.25)) : "";
     if (asked) parts.unshift({ name: "the user's own message", priority: 95, text: asked });
     const facts = documents ? measureRun(run, await this.o.store.readLog(this.o.runId).catch(() => []), task.id) : undefined;
-    const fromSurvey = !!run.survey && documents && task.dependsOn.length === 0 && !hasFacts(facts!);
+    // The code is as it was and this task waits for documents only (a report planned as one task per section, attempt 6).
+    const asItIs = documents && onlyDocumentsSoFar(facts!) && task.dependsOn.every((id) => writesDocumentsOnly(run.tasks.find((t) => t.id === id)?.fileScope ?? []));
+    const fromSurvey = !!run.survey && asItIs;
     // The survey of the code the run was planned from: what bears on this task's files first, sized to the window.
     // Comparison on tomlkit: the report on the whole project was written from four research reports cut to 600
     // characters each, by a sub-agent that had read none of the code. Attempt 4: the survey was there, and the
@@ -333,7 +359,7 @@ export class Orchestrator {
     }
     // A document written before any work is often about the plan itself (a report that ends with what will be
     // changed). Attempt 4: the report's plan was made up by its writer, and the tasks that ran were other ones.
-    const planned = documents && !hasFacts(facts!) ? run.tasks.filter((t) => t.id !== task.id && !["done", "failed", "cancelled"].includes(t.status) && t.fileScope.some((f) => !writesDocumentsOnly([f]))).slice(0, 10) : [];
+    const planned = documents && (asItIs || !hasFacts(facts!)) ? run.tasks.filter((t) => t.id !== task.id && !["done", "failed", "cancelled"].includes(t.status) && t.fileScope.some((f) => !writesDocumentsOnly([f]))).slice(0, 10) : [];
     if (planned.length) {
       parts.push({
         name: "the other tasks of the plan",
@@ -370,7 +396,8 @@ export class Orchestrator {
     // A task that writes a document gets the work so far as the extension measured it, not only as the reports tell
     // it (coordinator/runFacts.ts): what each draft changes, how each command last ended, which tasks failed.
     if (facts) {
-      if (hasFacts(facts)) {
+      // Not while all of it is documents: the document itself is read to its writer, and the room is the survey's.
+      if (hasFacts(facts) && !asItIs) {
         parts.push({
           name: "what the request has changed so far, measured",
           priority: 75,
@@ -552,8 +579,18 @@ export class Orchestrator {
       const overlay = files;
       // The task's own files as they are now, read once: for the names it gives and for the size of what it is to change.
       const texts = note ? await scopeTexts(fresh, overlay) : undefined;
-      const missing = texts ? await this.namesNotThere(fresh, texts) : undefined;
+      // Not for a document: the code names its task gives are the code's, and nobody expects them in the document
+      // (attempt 6: "your task names _utils, and ANALYSIS.md does not have that name" sent a writer searching).
+      const prose = writesDocumentsOnly(fresh.fileScope);
+      const missing = texts && !prose ? await this.namesNotThere(fresh, texts) : undefined;
       if (missing) note!.push(missing);
+      const shared = texts && prose ? writtenByOthers(fresh, texts, run.changes) : undefined;
+      if (shared) note!.push(shared);
+      // A document that has text already is read to its writer before the first step: that much less of the
+      // window is the first message's, so that the reply keeps its room.
+      const written = texts ? [...texts.values()].reduce((n, t) => n + estimateTokens(t), 0) : 0;
+      const window = this.o.provider.contextWindow;
+      const headShare = briefing?.headShare !== undefined && window > 0 ? Math.max(HEAD_SHARE, briefing.headShare - written / window) : briefing?.headShare;
       const place = texts ? await this.placeFor(fresh, texts) : undefined;
       if (place?.note) note!.push(place.note);
       if (checkpoint) {
@@ -603,7 +640,7 @@ export class Orchestrator {
         terminal: this.o.terminal,
         task,
         context: note,
-        headShare: briefing?.headShare,
+        headShare,
         targets: place?.targets,
         checks: this.o.checks,
         // From the user's own words only: the plan and the task text are model-written.
