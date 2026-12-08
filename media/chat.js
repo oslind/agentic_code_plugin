@@ -651,7 +651,7 @@
     const changes = ((state.plans[entry.runId] || {}).changes || []);
     const n = (st) => changes.filter((c) => c.state === st).length;
     const now = changes.length
-      ? [n("draft") ? `${n("draft")} awaiting review` : "", n("applied") ? `${n("applied")} accepted and written` : "", n("discarded") ? `${n("discarded")} rejected` : "", n("set_aside") ? `${n("set_aside")} set aside (task failed)` : "", n("reverted") ? `${n("reverted")} reverted` : ""].filter(Boolean).join(" · ")
+      ? [n("draft") ? `${n("draft")} awaiting review` : "", n("applied") ? `${n("applied")} accepted and written` : "", n("discarded") ? `${n("discarded")} rejected` : "", n("set_aside") ? `${n("set_aside")} set aside by the run` : "", n("reverted") ? `${n("reverted")} reverted` : ""].filter(Boolean).join(" · ")
       : "";
     return el(
       "div",
@@ -1182,7 +1182,7 @@
       group("To review", "attention", pending, pending.length ? el("span", { class: "row" }, el("button", { class: "ghost danger small", onclick: () => all("reject") }, "Reject all"), ready ? el("button", { class: "primary small", title: conflicts ? "Drafts with a conflict wait until you pick what to keep" : undefined, onclick: () => all("accept") }, ready === pending.length ? "Accept all" : `Accept ${ready}`) : null) : null),
       group("Written to your project", "success", accepted),
       rejected.length ? details("decided", `Rejected · ${rejected.length}`, list(rejected), "fold decided-group") : null,
-      setAside.length ? details("setaside", `Set aside, because the task failed · ${setAside.length}`, list(setAside), "fold decided-group") : null,
+      setAside.length ? details("setaside", `Set aside by the run (its task failed, or the tests failed with it) · ${setAside.length}`, list(setAside), "fold decided-group") : null,
       reverted.length ? details("reverted", `Reverted · ${reverted.length}`, list(reverted), "fold decided-group") : null,
     ];
   }

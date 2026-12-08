@@ -6,7 +6,7 @@ import { planRequest, planSizedMessage } from "../coordinator/planner";
 import { RunOutcome } from "../coordinator/orchestrator";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
-import { Run, Task } from "../state/types";
+import { PendingChange, Run, Task } from "../state/types";
 import { ConversationStore } from "./conversationStore";
 import { untrustedSection } from "../context/untrusted";
 import { CutOff, describeCutOff, failedCommandsOf, ResearchReport, summarizeRun, synthesizeFindings, withDeniedNotice, withFailedCommandsNotice, withoutModelWarnings } from "./synthesis";
@@ -1049,7 +1049,7 @@ export class RunLoop {
     const c = await this.conversations.load(conversationId);
     const question = [...runScope(c.entries, run.id)].reverse().find((e) => e.author === "user" && e.kind !== "direct")?.text ?? run.request;
     const changes = run.changes ?? [];
-    const of = (status: string, aside = false) => [...new Set(changes.filter((ch) => ch.status === status && !!ch.setAside === aside).map((ch) => ch.path))];
+    const of = (status: string, aside?: PendingChange["setAside"]) => [...new Set(changes.filter((ch) => ch.status === status && ch.setAside === aside).map((ch) => ch.path))];
     // The commands whose latest run in this request failed: given to the model, and named by rule if it leaves one out.
     const failed = failedCommandsOf(runScope(c.entries, run.id));
     // What each task's kept drafts change, measured: the reply is written from the reports, and a report can say more.
@@ -1070,7 +1070,7 @@ export class RunLoop {
           files: [...new Set(changes.filter((ch) => ch.taskId === t.id && ch.status !== "rejected").map((ch) => ch.path))],
           ...(measured.has(t.id) ? { measured: measured.get(t.id)!.slice(0, 6) } : {}),
         })),
-        drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected"), setAside: of("rejected", true) },
+        drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected"), setAside: of("rejected", "task_failed"), testsFailed: of("rejected", "tests_failed") },
         failedCommands: failed,
         verification: verification && { verified: verification.verified, verdict: claimOf(verification).verdict, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
       },
@@ -1314,9 +1314,10 @@ export class RunLoop {
  */
 export function withNoChangeNotice(text: string, changes: { status: string; setAside?: string }[]): string {
   if (changes.some((c) => c.status !== "rejected") || !claimsChangeMade(text)) return text;
-  // Drafts the run set aside itself (their task failed) were never the user's to keep.
+  // Drafts the run set aside itself (their task failed, or the tests failed with them) were never the user's to keep.
   const yours = changes.some((c) => !c.setAside);
-  return `Nothing in your project was changed in this run: no sub-agent left a draft${yours ? " you kept" : changes.length ? " (what was drafted was set aside when its task failed)" : ""}, so where the reply below says something was changed, that did not happen.\n\n${text}`;
+  const why = changes.every((c) => c.setAside === "tests_failed") ? "when the project's tests failed with it" : changes.some((c) => c.setAside === "tests_failed") ? "when its task failed, or when the project's tests failed with it" : "when its task failed";
+  return `Nothing in your project was changed in this run: no sub-agent left a draft${yours ? " you kept" : changes.length ? ` (what was drafted was set aside ${why})` : ""}, so where the reply below says something was changed, that did not happen.\n\n${text}`;
 }
 
 /**
@@ -1334,10 +1335,15 @@ export function withRejectedNotice(text: string, changes: { path: string; status
   const yours = new Set(gone.filter((c) => !c.setAside).map((c) => c.path));
   const rejected = /\breject/i.test(text) ? [] : [...yours].filter(isNamed);
   // Comparison run of 2026-12-07: the reply and CHANGES.md described a container.py change whose task had failed.
-  const aside = /\bset aside\b/i.test(text) ? [] : [...new Set(gone.filter((c) => c.setAside && !yours.has(c.path)).map((c) => c.path))].filter(isNamed);
+  const said = /\bset aside\b/i.test(text);
+  const asideFor = (why: string) => (said ? [] : [...new Set(gone.filter((c) => c.setAside === why && !yours.has(c.path)).map((c) => c.path))].filter(isNamed));
+  const aside = asideFor("task_failed");
+  // Taken back where the run ended, because the tests failed with the fix-up rounds' drafts (verifier.ts).
+  const broke = asideFor("tests_failed").filter((p) => !aside.includes(p));
   const lines = [
     rejected.length ? `You rejected the draft of ${list(rejected)}, so ${notMade(rejected.length)}` : "",
     aside.length ? `The draft of ${list(aside)} was set aside because its task failed, so ${notMade(aside.length)}` : "",
+    broke.length ? `The draft of ${list(broke)} was set aside because the project's tests failed with it, so ${notMade(broke.length)}` : "",
   ].filter(Boolean);
   return lines.length ? `${lines.join("\n")}\n\n${text}` : text;
 }

@@ -32,9 +32,11 @@ export function describeOutcome(run: Run, outcome: RunOutcome, stopped = false):
   const waiting = changes.filter((c) => c.status === "pending").length;
   const accepted = changes.filter((c) => c.status === "accepted").length;
   const rejected = changes.filter((c) => c.status === "rejected" && !c.setAside).length;
-  // Drafts of a task that failed, taken back by the run: said apart, because the user did not reject them.
-  const setAside = changes.filter((c) => c.status === "rejected" && c.setAside).length;
-  const aside = setAside ? ` ${setAside} draft(s) of a task that failed were set aside and are not part of this.` : "";
+  // Drafts of a task that failed, taken back by the run: said apart, because the user did not reject them. And
+  // drafts taken back where the run ended, because the project's tests failed with the fix-up rounds' drafts.
+  const setAside = changes.filter((c) => c.status === "rejected" && c.setAside === "task_failed").length;
+  const broke = changes.filter((c) => c.status === "rejected" && c.setAside === "tests_failed").length;
+  const aside = `${setAside ? ` ${setAside} draft(s) of a task that failed were set aside and are not part of this.` : ""}${broke ? ` ${broke} draft(s) were set aside because the project's tests failed with them, and are not part of this.` : ""}`;
   const next = files.length
     ? [
         `Files with drafts: ${files.join(", ")}.`,

@@ -5,7 +5,7 @@ import { randomUUID } from "crypto";
 import { Mutex } from "../util/mutex";
 import { ChatMessage } from "../providers/types";
 import { combineDrafts } from "../changes/combine";
-import { AcceptanceCheck, PendingChange, Run, RunEvent, Task, TaskCheckpoint, TaskStatus, TRANSITIONS } from "./types";
+import { AcceptanceCheck, PendingChange, Run, RunEvent, SetAsideReason, Task, TaskCheckpoint, TaskStatus, TRANSITIONS } from "./types";
 
 export type NewTask = Pick<Task, "title" | "instructions"> &
   Partial<Pick<Task, "id" | "parentId" | "dependsOn" | "fileScope" | "skills">>;
@@ -316,8 +316,11 @@ export class TaskStore {
    * stay in the copy later tasks and checks work in, or under "Accept all". Their text is kept in the run's record.
    * A draft of another sub-agent that already took this task's draft in (combinedWith) is left as it is: the
    * auto-approve switches hold it, because this task never passed a review. Resolves the paths set aside.
+   *
+   * `why` "tests_failed": the task did not fail, but the project's tests fail with the fix-up rounds' drafts in ways
+   * they did not before them, and no round is left (the verifier decides that, and says so in the chat).
    */
-  setAsideDrafts(runId: string, taskId: string): Promise<string[]> {
+  setAsideDrafts(runId: string, taskId: string, why: SetAsideReason = "task_failed"): Promise<string[]> {
     return this.lock.run(async () => {
       const run = await this.load(runId);
       const list = run.changes ?? [];
@@ -326,14 +329,14 @@ export class TaskStore {
         const under = change.under;
         delete change.under;
         change.status = "rejected";
-        change.setAside = "task_failed";
+        change.setAside = why;
         paths.push(change.path);
         if (under) list.push({ ...under, status: "pending" });
       }
       if (!paths.length) return paths;
       run.updatedAt = this.now().toISOString();
       await this.save(run);
-      await this.log({ runId, taskId, type: "drafts_set_aside", message: paths.join(", "), data: { files: paths } });
+      await this.log({ runId, taskId, type: "drafts_set_aside", message: paths.join(", "), data: { files: paths, ...(why === "task_failed" ? {} : { why }) } });
       return paths;
     });
   }

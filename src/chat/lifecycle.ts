@@ -11,7 +11,8 @@ import { PendingChange, TaskStatus } from "../state/types";
  *
  *   proposed → draft → applied   (the user, or an auto-approve switch, accepted it)
  *                    → discarded (the user rejected it)
- *                    → set_aside (its sub-agent's task failed, so the run took the draft back; nothing checked it)
+ *                    → set_aside (the run took the draft back: its sub-agent's task failed and nothing checked it,
+ *                      or the project's tests failed with the fix-up rounds' drafts where the run ended)
  *   applied → reverted  (the user undid the accept: the file is back as before)
  *
  * "proposed" is a change a sub-agent is still working on: it is in the

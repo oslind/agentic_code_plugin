@@ -3,7 +3,7 @@ import { planRequest } from "../coordinator/planner";
 import { RunOutcome } from "../coordinator/orchestrator";
 import { changedExportShape, droppedImports, importProblems, isTestPath, lostExports, moduleStyleOf, projectTestText } from "../changes/moduleStyle";
 import { escapeRegExp } from "../context/outline";
-import { OverlayFiles, pendingBase } from "../changes/overlay";
+import { OverlayFiles, pendingBase, pendingWithout } from "../changes/overlay";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { citedCode } from "../context/citations";
 import { ScratchCopy } from "../changes/scratch";
@@ -35,7 +35,7 @@ import { ChatHost, RunHooks } from "./host";
 import { ChatSession } from "./session";
 import { clip } from "./helpers";
 import { FailedCommand, failedCommandsOf } from "./synthesis";
-import { asksToFixFailures, failedBefore, failureLines, splitFailures, withAssertNotes, withoutFolder } from "../checks/failures";
+import { asksToFixFailures, failedBefore, failureLines, passedCount, splitFailures, withAssertNotes, withoutFolder } from "../checks/failures";
 import { researchEntries, researchFindings, runScope, userMessagesOf, userRequestOf } from "./scope";
 import { promises as fs } from "fs";
 import * as path from "path";
@@ -110,6 +110,75 @@ export function beforeTheRun(changes: Pick<PendingChange, "path" | "original">[]
   return out;
 }
 
+/** A command that fails on one state of the drafts in ways it did not on another: the failure lines that are new, and the tests that passed (then, now) where both are counted. */
+export interface FailsMore {
+  name: string;
+  lines: string[];
+  passed?: [before: number, now: number];
+}
+
+/**
+ * Which commands clearly fail more on one state of the drafts than on another (`ref`). A command does when it
+ * passed there and fails here. When it failed there too: when fewer tests pass here than there (passedCount; a run
+ * that prints no count where the other printed one got as far as none), or, with as many passing or nothing
+ * counted, when every failure it printed there is still printed here and new ones are. A run that fixed one failure
+ * and brought another is not clearly worse, and neither is one that got further than the other (it counts passing
+ * tests where the other printed no count): comparison attempt 5 shows why the lines alone cannot say (passedCount).
+ *
+ * Undefined when nothing can be said: a command that did not run to an end in either state (not approved, timed
+ * out, its program missing) gives no answer, and nothing is decided on part of the commands.
+ */
+export function failsMoreThan(now: CheckResult[], ref: CheckResult[]): FailsMore[] | undefined {
+  const ended = (r: CheckResult | undefined): r is CheckResult => !!r && !r.skipped && !r.timedOut && !r.notFound;
+  if (!now.length) return undefined;
+  const out: FailsMore[] = [];
+  for (const n of now) {
+    const r = ref.find((x) => x.name === n.name);
+    if (!ended(n) || !ended(r)) return undefined;
+    if (n.passed) continue;
+    const text = n.compare ?? n.output;
+    const added = splitFailures(text, r).added;
+    if (r.passed) {
+      out.push({ name: n.name, lines: added });
+      continue;
+    }
+    // Every failure of the other run is still here, and there are new ones.
+    const strictlyMore = added.length > 0 && splitFailures(r.compare ?? r.output, { passed: false, output: text }).added.length === 0;
+    const then = passedCount(r.compare ?? r.output);
+    const here = passedCount(text);
+    if (then !== undefined ? (here ?? 0) < then || ((here ?? 0) === then && strictlyMore) : here === undefined && strictlyMore) {
+      out.push({ name: n.name, lines: added, ...(then !== undefined ? { passed: [then, here ?? 0] as [number, number] } : {}) });
+    }
+  }
+  return out;
+}
+
+/**
+ * The sets of tasks whose waiting drafts are tried without, one after the other, each holding the ones before it:
+ * from the newest fix-up round back to the first, and within a round first the tasks whose review did not accept
+ * their result (`refused`), then all of its tasks. Only tasks with a draft that waits, or one under a draft that
+ * waits. The last set is every such task of the fix-up rounds: the drafts as they were before those rounds.
+ */
+export function takeBackSteps(changes: PendingChange[] | undefined, fixUps: ReadonlySet<string>[], refused: ReadonlySet<string>): Set<string>[] {
+  const drafted = new Set<string>();
+  for (const c of changes ?? []) {
+    if (c.status !== "pending") continue;
+    for (let d: PendingChange | undefined = c; d; d = d.under) drafted.add(d.taskId);
+  }
+  const steps: Set<string>[] = [];
+  const gone = new Set<string>();
+  for (const round of [...fixUps].reverse()) {
+    const mine = [...round].filter((id) => drafted.has(id));
+    const first = mine.filter((id) => refused.has(id));
+    for (const part of first.length && first.length < mine.length ? [first, mine] : [mine]) {
+      if (!part.length) continue;
+      for (const id of part) gone.add(id);
+      steps.push(new Set(gone));
+    }
+  }
+  return steps;
+}
+
 /**
  * Run 41, new-module-used: src/index.js printed "21.0 °C °C", verification said in all three rounds that "Use it in
  * src/index.js to print the target" was not met, and three fix-ups ("Fix extra space in temperature output") never
@@ -179,7 +248,9 @@ export function misusedCommand(output: string): boolean {
 export async function runOnCopy(checks: CheckConfig[], copy: () => Promise<string>, signal?: AbortSignal, approve?: ApproveCommand, terminal?: CommandSink): Promise<CheckResult[]> {
   let folder: string | undefined;
   const results = await runAllChecks(checks, async () => (folder = await copy()), signal, approve, terminal);
-  return folder ? results.map((r) => ({ ...r, output: withoutFolder(r.output, folder) })) : results;
+  // What two runs are compared by (`compare`, the longer end of a long output) reads the same way, or a finding with
+  // a path in it would look new in every copy.
+  return folder ? results.map((r) => ({ ...r, output: withoutFolder(r.output, folder), ...(r.compare !== undefined ? { compare: withoutFolder(r.compare, folder) } : {}) })) : results;
 }
 
 /** The sub-agents' failed commands, plus each program the drafts are part of that is not among them (run 16). */
@@ -317,6 +388,8 @@ export class Verifier {
     let verification: Verification | undefined;
     // Tasks of the latest round: one of them not finishing means the request is not done.
     let latest = new Set((await this.tasks.load(runId)).tasks.map((t) => t.id));
+    // The tasks of each round so far: the plan's own first, then each fix-up round's.
+    const rounds: Set<string>[] = [latest];
     let unmetBefore = "";
     for (let round = 0; ; round++) {
       if (this.s.stopping) return { outcome, verification };
@@ -324,10 +397,29 @@ export class Verifier {
       this.s.abort = abort;
       this.s.runningRunId = undefined;
       try {
+        // A run must not end on fix-up drafts that leave the project's tests failing in ways they did not before the
+        // fix-up rounds (takeBackWhatBrokeTheTests). When no round can follow this verification, that is looked at
+        // first, so the verification reads what is left. Where the run turns out to end here for another reason,
+        // it is looked at then, and if drafts were taken back the work is verified once more, so that what is said
+        // last is about the drafts that are left.
+        let compared = false;
+        const takeBack = () => {
+          compared = true;
+          return this.takeBackWhatBrokeTheTests(conversationId, workspaceRoot, runId, hooks.checks, rounds, abort.signal);
+        };
+        const endsOnFewerDrafts = async (): Promise<boolean> => {
+          if (round === 0 || compared || !(await takeBack())) return false;
+          verification = await this.verifyOnce(conversationId, workspaceRoot, runId, hooks.checks, latest, round, abort.signal);
+          return true;
+        };
+        if (round > 0 && (round >= maxRounds || this.s.budget.exhausted(runId))) await takeBack();
         verification = await this.verifyOnce(conversationId, workspaceRoot, runId, hooks.checks, latest, round, abort.signal);
         if (verification.verified) return { outcome, verification };
         // Nothing specific to fix: no fix-up tasks are invented, the user reviews the work.
-        if (verification.manualReview && verification.missing.length === 0) return { outcome, verification };
+        if (verification.manualReview && verification.missing.length === 0) {
+          await endsOnFewerDrafts();
+          return { outcome, verification };
+        }
         // Runs 51 and 53: a check that no right code could pass (assert.property, a pattern no UUID matches) took
         // the sub-agent's fix rounds, then a fix-up task and its fix rounds, until the scenario's hour was gone, and
         // the code was bent toward the check on the way. Over runs 49 to 51, whenever a review accepted the drafts
@@ -335,6 +427,7 @@ export class Verifier {
         // sub-agents already spent their fix rounds on, and a review accepted the drafts, nobody is sent back for it
         // again. Not verified, and it says so.
         if (verification.onlySpentChecks) {
+          if (await endsOnFewerDrafts()) return { outcome, verification };
           const unmet = (verification.acceptance ?? []).filter((a) => !a.passed);
           const still = `${unmet.map((a) => `check ${a.id}`).join(" and ")} still fail${unmet.length === 1 ? "s" : ""}`;
           await this.s.append(conversationId, {
@@ -350,6 +443,7 @@ export class Verifier {
         // before the last fix-up round, no further round is started: the drafts stay, and the user judges the check.
         const unmetNow = unmetSignature(verification);
         if (round > 0 && unmetNow && unmetNow === unmetBefore) {
+          if (await endsOnFewerDrafts()) return { outcome, verification };
           const unmet = (verification.acceptance ?? []).filter((a) => !a.passed);
           const still = `${unmet.map((a) => `check ${a.id}`).join(" and ")} still fail${unmet.length === 1 ? "s" : ""}`;
           await this.s.append(conversationId, {
@@ -374,8 +468,12 @@ export class Verifier {
           });
           return { outcome, verification };
         }
-        if (verification.missing.length === 0) return { outcome, verification };
+        if (verification.missing.length === 0) {
+          await endsOnFewerDrafts();
+          return { outcome, verification };
+        }
         if (this.s.budget.exhausted(runId)) {
+          if (await endsOnFewerDrafts()) return { outcome, verification };
           await this.s.append(conversationId, {
             author: "coordinator",
             runId,
@@ -386,8 +484,12 @@ export class Verifier {
           return { outcome, verification };
         }
         const added = await this.planFixUp(conversationId, workspaceRoot, runId, verification, round + 1, abort.signal);
-        if (added.length === 0) return { outcome, verification };
+        if (added.length === 0) {
+          await endsOnFewerDrafts();
+          return { outcome, verification };
+        }
         latest = new Set(added.map((t) => t.id));
+        rounds.push(latest);
         await this.s.append(conversationId, {
           author: "coordinator",
           runId,
@@ -447,6 +549,9 @@ export class Verifier {
       if (e.message === "accept") accepted.add(e.taskId);
       else accepted.delete(e.taskId);
     }
+    // Tasks none of whose drafts is left because the tests failed with the fix-up rounds' drafts (takeBackWhatBrokeTheTests).
+    const kept = new Set((run.changes ?? []).filter((ch) => ch.status !== "rejected" && ch.status !== "reverted").flatMap((ch) => [ch.taskId, ...(ch.combinedWith ?? [])]));
+    const takenBack = new Set((run.changes ?? []).filter((ch) => ch.setAside === "tests_failed" && !kept.has(ch.taskId)).map((ch) => ch.taskId));
     const tasks: VerifyTask[] = run.tasks.map((t) => {
       const notStarted = t.status === "pending";
       return {
@@ -454,7 +559,14 @@ export class Verifier {
         status: notStarted ? "did not start" : t.status.replace("_", " "),
         summary: t.summary ?? (t.error ? `No report: ${t.error}` : ""),
         facts: taskFacts(t.id, run.changes ?? [], events),
-        unfinished: latest.has(t.id) && t.status !== "done" ? (notStarted ? "a task it depends on did not finish" : (t.error ?? t.status)) : undefined,
+        unfinished:
+          latest.has(t.id) && t.status !== "done"
+            ? notStarted
+              ? "a task it depends on did not finish"
+              : (t.error ?? t.status)
+            : takenBack.has(t.id)
+              ? "its drafts were taken back, because with the fix-up rounds' drafts the project's tests failed in ways they did not before those rounds"
+              : undefined,
         ...(t.fileScope.length ? { scope: t.fileScope } : {}),
         // Run 8 left this out for tasks that changed nothing (a fix-up for a file that did not exist); such
         // fix-ups are now dropped before they run. Run 10: the only task never wrote its file, its review said
@@ -744,6 +856,125 @@ export class Verifier {
       return out;
     } finally {
       await scratch.remove().catch(() => undefined);
+    }
+  }
+
+  /**
+   * A fix-up round must not be what leaves the project's tests failing. Before a run ends without "verified", the
+   * project's checks (with none saved, its own test command) run on all waiting drafts together and on the drafts
+   * as they were before the fix-up rounds. When they fail with the fix-up rounds' drafts in ways they did not before
+   * them, drafts of those rounds are taken back: from the newest round back to the first, and within a round first
+   * the drafts whose review did not accept them, until the commands fail no more than before the fix-up rounds.
+   * Counted from the commands' own output (failsMoreThan); no model call. Nothing is taken back where the two could
+   * not be compared (a command not approved, timed out, or not there).
+   *
+   * Comparison attempt 5 (tomlkit, 2026-12-08): after the plan's own tasks, 801 of 802 tests passed. The second
+   * fix-up round left a container.py draft that did not parse, which its review had refused three times by rule,
+   * and a parser.py draft that broke 114 tests and was accepted by reading, because with the first one in the
+   * shared copy its own test run "failed the way it failed before". No round was left; the run ended "not verified"
+   * with both drafts waiting, and with them nothing of the project could be imported.
+   *
+   * Only where the run ends: while a round is left, a failure the drafts cause is diagnosed and repaired on top of
+   * them, and a test that fails because it pins a value the user asked to change is the next round's to update
+   * (runs 16 and 17, old-test-pins-value). Only drafts that wait: an accepted draft is in the project already.
+   * Resolves true when drafts were taken back.
+   */
+  async takeBackWhatBrokeTheTests(conversationId: string, workspaceRoot: string, runId: string, checks: CheckConfig[], rounds: ReadonlySet<string>[], signal: AbortSignal): Promise<boolean> {
+    if (rounds.length < 2) return false;
+    try {
+      const run = await this.tasks.load(runId);
+      // The tasks whose latest review did not accept their result.
+      const refused = new Set<string>();
+      for (const e of await this.tasks.readLog(runId).catch(() => [])) {
+        if (e.type !== "coordinator_review" || !e.taskId) continue;
+        if (e.message === "not_accepted") refused.add(e.taskId);
+        else refused.delete(e.taskId);
+      }
+      const steps = takeBackSteps(run.changes, rounds.slice(1), refused);
+      if (!steps.length) return false;
+      const root = await this.host.openFolder(workspaceRoot);
+      if (!root) return false;
+      const test = checks.length ? undefined : await this.testCommand(workspaceRoot);
+      const commands: CheckConfig[] = checks.length ? checks : test ? [{ name: "tests", command: test }] : [];
+      if (!commands.length) return false;
+      const all = pendingBase(run.changes);
+      const trusted = new Set(checks.map((c) => c.command));
+      // Each copy is asked about with the drafts it holds: an approval for a command holds only for the drafts it was
+      // given for (second audit of 0.7.0, F2), and a copy here can hold a draft that waited before a fix-up round's
+      // draft took its place. A yes for all drafts together holds for the verification that follows too, which runs
+      // the same command on the same drafts (compareWithProject).
+      const earlier = this.comparedApproved.get(runId) ?? new Map<string, string>();
+      this.comparedApproved.set(runId, earlier);
+      let copies = 0;
+      const measure = async (state: Map<string, string>, where: string): Promise<CheckResult[]> => {
+        const drafts = draftsOf(state);
+        const whole = state === all;
+        const approve = async (check: CheckConfig) => {
+          if (whole && earlier.get(check.command) === drafts.fingerprint) return true;
+          const ok = await this.approveVerifyCheck(conversationId, runId, check, trusted, drafts, { where });
+          if (ok && whole) earlier.set(check.command, drafts.fingerprint);
+          return ok;
+        };
+        const scratch = new ScratchCopy(root, [`rounds-${++copies}-${runId.slice(0, 8)}`], this.host.scratchLinkDirs?.(workspaceRoot) ?? []);
+        try {
+          const results = await runOnCopy(commands, () => scratch.sync(state), signal, approve, this.host.terminal?.(workspaceRoot));
+          signal.throwIfAborted();
+          return results;
+        } finally {
+          await scratch.remove().catch(() => undefined);
+        }
+      };
+      const WHY = "to see whether the fix-up rounds left it failing in ways it did not fail before them";
+      this.s.busy = "Coordinator is comparing the tests with and without the fix-up rounds' drafts…";
+      this.s.changed();
+      const now = await measure(all, `on all drafts together, ${WHY}`);
+      // Nothing fails with all drafts (or nothing was allowed to run): there is nothing to compare.
+      if (now.every((r) => r.passed)) return false;
+      const before = await measure(pendingWithout(run.changes, steps.at(-1)!), `on the drafts as they were before the fix-up rounds, ${WHY}`);
+      if (!failsMoreThan(now, before)?.length) return false;
+      // Measured twice before anything is taken back: a test that fails now and then must not cost a round's work.
+      const worse = failsMoreThan(await measure(all, `on all drafts together, ${WHY}`), before);
+      if (!worse?.length) return false;
+      // The fewest drafts to take back: the first set without which the commands fail no more than before the rounds.
+      let gone = steps.at(-1)!;
+      for (const step of steps.slice(0, -1)) {
+        const still = failsMoreThan(await measure(pendingWithout(run.changes, step), `on the drafts without part of the fix-up rounds' drafts, ${WHY}`), before);
+        if (still && !still.length) {
+          gone = step;
+          break;
+        }
+      }
+      // A draft under one that is taken back waits again, and is taken back too when it is one of these tasks'.
+      const taken = new Map<string, string[]>();
+      for (let pass = 0; pass < 50; pass++) {
+        const waiting = ((await this.tasks.load(runId)).changes ?? []).filter((c) => c.status === "pending" && gone.has(c.taskId));
+        if (!waiting.length) break;
+        for (const id of new Set(waiting.map((c) => c.taskId))) taken.set(id, [...new Set([...(taken.get(id) ?? []), ...(await this.tasks.setAsideDrafts(runId, id, "tests_failed"))])]);
+      }
+      if (!taken.size) return false;
+      const title = (id: string) => run.tasks.find((t) => t.id === id)?.title ?? id;
+      const files = [...taken.values()].flat();
+      const lines = worse.flatMap((w) => w.lines);
+      const names = worse.map((w) => `\`${commands.find((k) => k.name === w.name)?.command ?? w.name}\``).join(" and ");
+      const one = worse.length === 1;
+      const fixUps = rounds.length > 2 ? "the fix-up rounds" : "the fix-up round";
+      // What was measured, in the commands' own numbers and words.
+      const counted = worse.flatMap((w) => (w.passed ? [`${w.passed[1]} test${w.passed[1] === 1 ? "" : "s"} pass${w.passed[1] === 1 ? "es" : ""}, ${w.passed[0]} did before`] : []));
+      const shown = [...counted.slice(0, 2), ...(lines.length ? [`${lines.length} new failure line${lines.length === 1 ? "" : "s"}, the first: ${toPlainText(lines[0]!).replace(/\s+/g, " ").trim().slice(0, 200)}`] : [])].join("; ");
+      await this.tasks.log({ runId, type: "fixups_taken_back", message: files.join(", "), data: { tasks: [...taken.keys()], files, commands: worse.map((w) => ({ name: w.name, added: w.lines.length, ...(w.passed ? { passed: w.passed } : {}) })), copies } }).catch(() => undefined);
+      this.host.log("info", `${names} fail${one ? "s" : ""} more with the drafts of ${fixUps} than before${shown ? ` (${shown})` : ""}. Taken back: ${[...taken].map(([id, f]) => `"${title(id)}" (${f.join(", ")})`).join("; ")}.`);
+      await this.s.append(conversationId, {
+        author: "coordinator",
+        runId,
+        tone: "warning",
+        tag: "set aside",
+        text: `With the drafts of ${fixUps}, ${names} fail${one ? "s" : ""} in ways ${one ? "it" : "they"} did not before ${rounds.length > 2 ? "those rounds" : "that round"}${shown ? ` (${shown})` : ""}. No further fix-up round follows, so I took back ${files.length === 1 ? "this draft" : "these drafts"}: ${[...taken].map(([id, f]) => `"${title(id)}" (${f.map(safeFileName).join(", ")})`).join("; ")}. Without ${files.length === 1 ? "it" : "them"}, ${one ? "the command fails" : "the commands fail"} no more than before ${fixUps}${gone !== steps.at(-1) ? `; the other drafts of ${fixUps} are kept` : ""}. Nothing was written to your project. What I took back is under Changes as set aside, and that part of the work is not done.`,
+      });
+      return true;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.host.log("warn", `Could not compare the tests with and without the fix-up rounds' drafts: ${(err as Error).message}`);
+      return false;
     }
   }
 
@@ -1198,7 +1429,7 @@ export class Verifier {
   }
 
   /** Same rule as a sub-agent's checks: approved checks run when "Run commands" is on or allowed for this run, otherwise the user is asked. */
-  async approveVerifyCheck(conversationId: string, runId: string, check: CheckConfig, trusted: ReadonlySet<string>, drafts: DraftsNow, purpose?: string): Promise<boolean> {
+  async approveVerifyCheck(conversationId: string, runId: string, check: CheckConfig, trusted: ReadonlySet<string>, drafts: DraftsNow, purpose?: string | { where: string }): Promise<boolean> {
     const approvals = this.s.allowedFor(runId);
     const commands = this.host.permissions().commands;
     if (isCheckAutoApproved(commands, trusted, check.command) || approvals.allowsBySwitch(commands, check.command) || approvals.allows(COORDINATOR, check.command, drafts)) return true;
@@ -1209,7 +1440,7 @@ export class Verifier {
       rememberable: true,
       rememberLabel: "Allow for the rest of this run",
       draftCount: drafts.count,
-      text: `I'd like to run \`${check.command}\` ${purpose ? `on the project without the drafts, ${purpose}` : `(check "${check.name}") to verify the work with all drafts together`}. ${draftsLine(drafts, approvals.stale(COORDINATOR, check.command, drafts))}${COMMAND_RISK} ${REMEMBER_NOTE} Turn on "Run commands" to stop being asked.`,
+      text: `I'd like to run \`${check.command}\` ${typeof purpose === "object" ? purpose.where : purpose ? `on the project without the drafts, ${purpose}` : `(check "${check.name}") to verify the work with all drafts together`}. ${draftsLine(drafts, approvals.stale(COORDINATOR, check.command, drafts))}${COMMAND_RISK} ${REMEMBER_NOTE} Turn on "Run commands" to stop being asked.`,
     });
     if (decision?.kind !== "allow") return false;
     if (decision.remember) approvals.remember(COORDINATOR, check.command, drafts);

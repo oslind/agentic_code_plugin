@@ -126,6 +126,32 @@ export function splitFailures(withDrafts: string, without: { passed: boolean; ou
 }
 
 /**
+ * How many tests a test run says passed, from the summary its runner prints last: pytest and cargo ("801 passed"),
+ * jest and vitest ("12 passed"), mocha ("12 passing"), node:test ("# pass 12", "ℹ pass 12"), and unittest ("Ran 13
+ * tests" less the failures and errors it counts). Undefined when the output has no such summary: the runner prints
+ * none, or the run never got as far as running tests.
+ *
+ * Two runs of one command cannot always be told apart by their failure lines. Comparison attempt 5: with 801 of 802
+ * tests passing, the one old failure was a line of the output; with a draft that could not be imported no test
+ * ran, so that line was gone and only new ones were there, which reads the same as a round that repaired the old
+ * failure and broke something else. The count of passing tests tells the two apart.
+ */
+export function passedCount(output: string): number | undefined {
+  const plain = toPlainText(output);
+  let found: { at: number; n: number } | undefined;
+  const take = (at: number, n: number) => {
+    if (Number.isFinite(n) && (!found || at >= found.at)) found = { at, n };
+  };
+  for (const m of plain.matchAll(/(?<![\w.])(\d+)\s+(?:tests?\s+)?(?:passed|passing)\b/gi)) take(m.index, Number(m[1]));
+  for (const m of plain.matchAll(/^\s*(?:#|ℹ)\s*pass\s+(\d+)\s*$/gim)) take(m.index, Number(m[1]));
+  for (const m of plain.matchAll(/^Ran (\d+) tests? in [\d.]+s\s*\n\s*\n?\s*(OK|FAILED)\b[^\n]*/gm)) {
+    const not = [...m[0].matchAll(/\b(?:failures|errors)=(\d+)/g)].reduce((sum, x) => sum + Number(x[1]), 0);
+    take(m.index, Math.max(0, Number(m[1]) - not));
+  }
+  return found?.n;
+}
+
+/**
  * Node's assert output says "17 !== 18": the value the code gave first, the value the test expects second. Run 15,
  * question-then-answer: the coordinator read it the other way round and told a fix-up to make the test "expect 18
  * instead of 17". Each such line after "Expected values to be ..." is labelled by rule.

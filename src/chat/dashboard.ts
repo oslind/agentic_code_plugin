@@ -72,7 +72,7 @@ export interface DashboardView {
   /** For the current prompt's runs (or the latest run if the prompt made none). */
   counts: { total: number; completed: number; running: number; queued: number; failed: number; stopped: number; checksRun: number };
   /** Changes across the whole conversation. */
-  /** `setAside`: drafts the run took back because their task failed; left out when there are none. */
+  /** `setAside`: drafts the run took back itself (their task failed, or the tests failed with them); left out when there are none. */
   drafts: { awaiting: number; accepted: number; rejected: number; reverted: number; setAside?: number };
   /** Cards waiting for the user, so they are never hidden in another tab. */
   attention: { id: string; kind: string; tab: "overview" | "drafts" | "checks"; who: string; text: string }[];
@@ -280,7 +280,7 @@ export function buildDashboard(input: DashboardInput): DashboardView {
       plural(drafts.awaiting, "draft") + " awaiting review",
       drafts.accepted ? `${drafts.accepted} accepted` : "",
       drafts.rejected ? `${drafts.rejected} rejected` : "",
-      drafts.setAside ? `${drafts.setAside} set aside (task failed)` : "",
+      drafts.setAside ? `${drafts.setAside} set aside by the run` : "",
       drafts.reverted ? `${drafts.reverted} reverted` : "",
       plural(checksRun, "check") + " run",
     ]

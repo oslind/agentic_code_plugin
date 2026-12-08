@@ -49,7 +49,7 @@ export interface ChangeView {
   agentName: string;
   kind: "new" | "edit";
   status: PendingChange["status"];
-  /** Where the change is in its lifecycle: draft (waiting for review), applied, discarded, or set aside by the run when its task failed. */
+  /** Where the change is in its lifecycle: draft (waiting for review), applied, discarded, or set aside by the run (its task failed, or the tests failed with it). */
   state: DraftState;
   /** Lines added and removed compared with the file the sub-agent started from. */
   added: number;

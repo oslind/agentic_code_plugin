@@ -264,6 +264,8 @@ export interface RunFacts {
   files: (ChangeFact & { state: string })[];
   /** Files whose drafts were taken back because their task failed. */
   setAside: string[];
+  /** Files whose drafts were taken back because the project's tests failed with the fix-up rounds' drafts; left out when there are none. */
+  testsFailed?: string[];
   commands: CommandFact[];
   tasks: { title: string; how: string }[];
 }
@@ -284,7 +286,9 @@ export function measureRun(run: Pick<Run, "tasks" | "changes">, events: Pick<Run
   const all = keptDrafts(changes);
   const files = all.filter((c) => c.taskId !== except).map((c) => ({ ...changeFact(c), state: c.status === "accepted" ? "accepted and written" : "waiting for review" }));
   const live = new Set(all.map((c) => c.path));
-  const setAside = [...new Set(changes.filter((c) => c.setAside && !live.has(c.path)).map((c) => c.path))];
+  const aside = (why: NonNullable<PendingChange["setAside"]>) => [...new Set(changes.filter((c) => c.setAside === why && !live.has(c.path)).map((c) => c.path))];
+  const setAside = aside("task_failed");
+  const testsFailed = aside("tests_failed").filter((p) => !setAside.includes(p));
   // The last run of each command line is what counts, in the order they last ran.
   const last = new Map<string, CommandFact>();
   const review = new Map<string, string>();
@@ -313,12 +317,12 @@ export function measureRun(run: Pick<Run, "tasks" | "changes">, events: Pick<Run
       title: t.title.replace(/\s+/g, " ").slice(0, 100),
       how: t.status === "failed" ? `failed${t.error ? `: ${t.error.replace(/\s+/g, " ").slice(0, 120)}` : ""}. Its work was not done` : `${t.status.replace("_", " ")}${review.has(t.id) ? `, ${review.get(t.id)}` : ""}`,
     }));
-  return { files, setAside, commands: [...last.values()], tasks };
+  return { files, setAside, ...(testsFailed.length ? { testsFailed } : {}), commands: [...last.values()], tasks };
 }
 
 /** True when the facts hold something to write about or to check a document against. */
 export function hasFacts(f: RunFacts): boolean {
-  return f.files.length > 0 || f.setAside.length > 0 || f.tasks.some((t) => t.how.startsWith("failed"));
+  return f.files.length > 0 || f.setAside.length > 0 || !!f.testsFailed?.length || f.tasks.some((t) => t.how.startsWith("failed"));
 }
 
 /**
@@ -337,6 +341,7 @@ export function runFactsText(f: RunFacts, maxChars = 2400): string {
       out.push("No other file of the project was changed.");
     } else out.push("This request has changed no file so far.");
     if (f.setAside.length) out.push(`Drafts taken back because their task failed (not in the project; that work was not done): ${f.setAside.slice(0, 8).join(", ")}`);
+    if (f.testsFailed?.length) out.push(`Drafts taken back because the project's tests failed with them (not in the project; that work was not done): ${f.testsFailed.slice(0, 8).join(", ")}`);
     // How the tasks ended comes before the commands: when room runs out, the end is what is lost.
     const tasks = allTasks ? f.tasks : f.tasks.filter((t) => t.how.startsWith("failed") || t.how.includes("NOT") || t.how.includes("not reviewed"));
     if (tasks.length) {

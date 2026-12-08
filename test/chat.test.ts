@@ -1130,6 +1130,54 @@ describe("ChatController", () => {
       await expect(fs.access(path.join(ws, ".agentic"))).rejects.toThrow();
     });
 
+    it("takes back a last fix-up round's draft that the project's tests fail with, and verifies what is left (comparison attempt 5)", async () => {
+      const ws = path.join(dir, "ws");
+      await fs.mkdir(ws, { recursive: true });
+      // Fails only on an API file that cannot be loaded.
+      await fs.writeFile(path.join(ws, "check.js"), "const fs = require('fs');\nif (fs.existsSync('src/api.ts') && fs.readFileSync('src/api.ts', 'utf8').includes('broken')) { console.log('FAIL the API cannot be loaded'); process.exit(1); }\n");
+      let round = 0;
+      const { controller, started, tasks, provider } = setup(
+        [...planReplies(), verdict("not_done", "The model is drafted, but src/api.ts has no route.", ["Add GET /users/:id to src/api.ts."]), fixPlan, verdict("done", "Looks complete."), finalReply],
+        "act",
+        {
+          workspace: ws,
+          saved: [{ name: "tests", command: "node check.js" }],
+          permissions: { commands: true },
+          verify: true,
+          verifyRounds: 1,
+          during: async (_hooks, runId, store) => {
+            // The plan's own round drafts the model; the fix-up round drafts an API that breaks the tests.
+            for (const t of (await store.load(runId)).tasks.filter((x) => x.status === "pending")) {
+              await store.setStatus(runId, t.id, "running");
+              if (round === 0 ? t.id === "add-model" : true) await store.addChanges(runId, [{ path: t.fileScope[0]!, taskId: t.id, original: null, proposed: round === 0 ? "x\n" : "broken\n", status: "pending" }]);
+              await store.updateTask(runId, t.id, { summary: "Done." });
+              await store.setStatus(runId, t.id, "done");
+            }
+            round++;
+          },
+        },
+      );
+      await controller.send("add users");
+      expect(started).toHaveLength(2);
+      const run = await tasks.load(started[0]!);
+      expect(run.changes!.map((c) => `${c.path}:${c.status}:${c.setAside ?? ""}`)).toEqual(["src/model.ts:pending:", "src/api.ts:rejected:tests_failed"]);
+      const state = await controller.state();
+      const entries = state.current!.entries;
+      const said = entries.find((e) => e.author === "coordinator" && e.tag === "set aside")!;
+      expect(said.text).toMatch(/^With the drafts of the fix-up round, `node check\.js` fails in ways it did not before that round \(1 new failure line, the first: FAIL the API cannot be loaded\)\. No further fix-up round follows, so I took back this draft: "Finish API" \(src\/api\.ts\)\./);
+      // It is said before the last verification, which then runs the check on what is left and names the task as unfinished.
+      const order = entries.map((e) => e.tag).filter((t) => t === "set aside" || t === "verifying" || t === "fix-up 1 of 1");
+      expect(order.slice(0, 2)).toEqual(["verifying", "fix-up 1 of 1"]);
+      expect(order.indexOf("set aside")).toBeLessThan(order.lastIndexOf("verifying"));
+      expect(entries.filter((e) => e.kind === "command" && e.tag === "check tests").map((e) => e.tone)).toEqual(["success", "success"]);
+      expect(entries.filter((e) => e.tag === "not verified").map((e) => e.text).join("\n")).toMatch(/Finish "Finish API"[^\n]*its drafts were taken back, because with the fix-up rounds' drafts the project's tests failed in ways they did not before those rounds/);
+      expect(state.done).not.toMatchObject({ status: "verified" });
+      // The final reply is told the draft is not in the project and why.
+      const last = provider.requests.at(-1)!.messages.map((m) => m.content).join("\n");
+      expect(last).toMatch(/Drafts set aside because the project's tests failed with them and no fix-up round was left \(not in the project, and not waiting for review; that work was not done\): src\/api\.ts/);
+      expect(last).toMatch(/Drafts waiting for the user's review \(not written yet\): src\/model\.ts/);
+    });
+
     it("asks before running a verification check when Run commands is off, and says when one was skipped", async () => {
       const ws = path.join(dir, "ws");
       await fs.mkdir(ws, { recursive: true });
