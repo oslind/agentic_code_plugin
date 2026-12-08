@@ -39,7 +39,9 @@ describe("documentPurpose", () => {
     const purpose = documentPurpose("Write ANALYSIS.md report\nCreate ANALYSIS.md with four sections.", `  ${ASKED}\n`);
     expect(purpose.startsWith(`What your document is for. The user's own message, word for word:\n${ASKED}\n\nYour task above says which part of this message is yours: the files of your task, and nothing else.`)).toBe(true);
     expect(purpose).toContain("where the two differ on what the file holds, the user's message is right");
-    expect(purpose).toContain("Everything else in the message is other sub-agents' work: do not do it, and never write of it as done.");
+    // A document about the work says what was done, from the measured facts: the note does not forbid that.
+    expect(purpose.endsWith("Everything else in the message is other sub-agents' work, not yours to do: you write the document.")).toBe(true);
+    expect(purpose).not.toMatch(/as done/);
   });
 
   it("is empty when there are no words of the user's, or when the task already holds them", () => {

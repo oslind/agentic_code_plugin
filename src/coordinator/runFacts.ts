@@ -393,7 +393,7 @@ export function documentPurpose(task: string, asked: string | undefined, maxChar
     "What your document is for. The user's own message, word for word:",
     given,
     "",
-    "Your task above says which part of this message is yours: the files of your task, and nothing else. Where the message says what such a file must hold (its sections, what each item in it gives, how it ends), that is what the user asked for: what you write holds all of it, as the message says it. Your task's text is the planner's shorter note of the same thing; where the two differ on what the file holds, the user's message is right. Everything else in the message is other sub-agents' work: do not do it, and never write of it as done.",
+    "Your task above says which part of this message is yours: the files of your task, and nothing else. Where the message says what such a file must hold (its sections, what each item in it gives, how it ends), that is what the user asked for: what you write holds all of it, as the message says it. Your task's text is the planner's shorter note of the same thing; where the two differ on what the file holds, the user's message is right. Everything else in the message is other sub-agents' work, not yours to do: you write the document.",
   ].join("\n");
 }
 
