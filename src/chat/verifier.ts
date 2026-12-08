@@ -155,9 +155,10 @@ export function failsMoreThan(now: CheckResult[], ref: CheckResult[]): FailsMore
 
 /**
  * The sets of tasks whose waiting drafts are tried without, one after the other, each holding the ones before it:
- * from the newest fix-up round back to the first, and within a round first the tasks whose review did not accept
- * their result (`refused`), then all of its tasks. Only tasks with a draft that waits, or one under a draft that
- * waits. The last set is every such task of the fix-up rounds: the drafts as they were before those rounds.
+ * first the tasks of the fix-up rounds whose review did not accept their result (`refused`), then round by round
+ * from the newest back to the first. A refused draft of an older round is tried before a newer round's accepted
+ * drafts, which worked in the copy it was in. Only tasks with a draft that waits, or one under a draft that waits.
+ * The last set is every such task of the fix-up rounds: the drafts as they were before those rounds.
  */
 export function takeBackSteps(changes: PendingChange[] | undefined, fixUps: ReadonlySet<string>[], refused: ReadonlySet<string>): Set<string>[] {
   const drafted = new Set<string>();
@@ -165,16 +166,14 @@ export function takeBackSteps(changes: PendingChange[] | undefined, fixUps: Read
     if (c.status !== "pending") continue;
     for (let d: PendingChange | undefined = c; d; d = d.under) drafted.add(d.taskId);
   }
+  const rounds = [...fixUps].reverse().map((round) => [...round].filter((id) => drafted.has(id)));
   const steps: Set<string>[] = [];
   const gone = new Set<string>();
-  for (const round of [...fixUps].reverse()) {
-    const mine = [...round].filter((id) => drafted.has(id));
-    const first = mine.filter((id) => refused.has(id));
-    for (const part of first.length && first.length < mine.length ? [first, mine] : [mine]) {
-      if (!part.length) continue;
-      for (const id of part) gone.add(id);
-      steps.push(new Set(gone));
-    }
+  for (const part of [rounds.flat().filter((id) => refused.has(id)), ...rounds]) {
+    const more = part.filter((id) => !gone.has(id));
+    if (!more.length) continue;
+    for (const id of more) gone.add(id);
+    steps.push(new Set(gone));
   }
   return steps;
 }
@@ -862,11 +861,11 @@ export class Verifier {
   /**
    * A fix-up round must not be what leaves the project's tests failing. Before a run ends without "verified", the
    * project's checks (with none saved, its own test command) run on all waiting drafts together and on the drafts
-   * as they were before the fix-up rounds. When they fail with the fix-up rounds' drafts in ways they did not before
-   * them, drafts of those rounds are taken back: from the newest round back to the first, and within a round first
-   * the drafts whose review did not accept them, until the commands fail no more than before the fix-up rounds.
-   * Counted from the commands' own output (failsMoreThan); no model call. Nothing is taken back where the two could
-   * not be compared (a command not approved, timed out, or not there).
+   * as they were before the fix-up rounds. When they clearly fail more with the fix-up rounds' drafts than before
+   * them, drafts of those rounds are taken back: first the drafts whose review did not accept them, then round by
+   * round from the newest back to the first, until the commands fail no more than before the fix-up rounds.
+   * Counted from the commands' own output (failsMoreThan) and measured twice; no model call. Nothing is taken back
+   * where the two could not be compared (a command not approved, timed out, or not there).
    *
    * Comparison attempt 5 (tomlkit, 2026-12-08): after the plan's own tasks, 801 of 802 tests passed. The second
    * fix-up round left a container.py draft that did not parse, which its review had refused three times by rule,

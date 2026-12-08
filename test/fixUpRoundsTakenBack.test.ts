@@ -52,9 +52,11 @@ describe("the drafts as they would be without some tasks' drafts", () => {
 describe("the order drafts of fix-up rounds are tried without", () => {
   const changes = [draft("a.js", "f3", "x", "old\n", draft("a.js", "f1", "y")), draft("b.js", "f2", "z"), draft("c.js", "f4", "w"), draft("d.js", "t1", "v")];
 
-  it("goes from the newest round back, and within a round starts with the drafts a review did not accept", () => {
+  it("starts with the drafts a review did not accept, of every fix-up round, then goes round by round from the newest", () => {
     const steps = takeBackSteps(changes, [new Set(["f1", "f2"]), new Set(["f3", "f4", "f5"])], new Set(["f4", "f2"]));
-    expect(steps.map((s) => [...s].sort())).toEqual([["f4"], ["f3", "f4"], ["f2", "f3", "f4"], ["f1", "f2", "f3", "f4"]]);
+    expect(steps.map((s) => [...s].sort())).toEqual([["f2", "f4"], ["f2", "f3", "f4"], ["f1", "f2", "f3", "f4"]]);
+    // With none refused: the newest round, then the one before it.
+    expect(takeBackSteps(changes, [new Set(["f1", "f2"]), new Set(["f3", "f4"])], new Set(["t1"])).map((s) => [...s].sort())).toEqual([["f3", "f4"], ["f1", "f2", "f3", "f4"]]);
   });
 
   it("names only tasks with a draft that waits, and has one step for a round whose drafts were all refused or all accepted", () => {
@@ -250,6 +252,14 @@ describe("a run that ends on fix-up drafts the tests fail with (comparison attem
     expect((await p.pending()).sort()).toEqual(["a.js:t1", "c.js:f2"]);
     expect(await p.aside()).toEqual(["b.js:f1:tests_failed"]);
     expect(p.appended[0]!.text).toMatch(/so I took back this draft: "Task f1" \(b\.js\)\. Without it, the command fails no more than before the fix-up round; the other drafts of the fix-up round are kept\./);
+  });
+
+  it("keeps a newer round's drafts when an older round's refused draft is all that breaks the tests", async () => {
+    const newer = draft("c.js", "f2", "module.exports = {};\n", null);
+    const p = await project([planned, unparsable, newer], { refused: ["f1"] });
+    expect(await p.takeBack([["t1"], ["f1"], ["f2"]])).toBe(true);
+    expect((await p.pending()).sort()).toEqual(["a.js:t1", "c.js:f2"]);
+    expect(p.appended[0]!.text).toMatch(/the other drafts of the fix-up rounds are kept/);
   });
 
   it("goes back round by round, and keeps an older fix-up round whose drafts the tests pass with", async () => {
