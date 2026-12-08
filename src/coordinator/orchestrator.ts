@@ -689,20 +689,35 @@ export class Orchestrator {
       let result = await w.run(checkpoint ? RESUME_NOTE : undefined);
       // The checks on the project without this sub-agent's writes, run once when a check fails: a failure that was
       // there before is not this task's to fix (run 15, old-test-pins-value: the old "average of three" failure
-      // failed every attempt). Not when it created a file, which a copy cannot leave out.
+      // failed every attempt).
+      //
+      // Comparison attempt 7 (tomlkit, 2026-12-08): the task that wrote CHANGES.md was accepted by its review six
+      // times and failed six times on the project's tests, which failed on another task's draft. There was no
+      // comparison for a task that created a file, so the failure counted as its own, and no CHANGES.md was
+      // delivered. A file this sub-agent created is taken out of the copy for the comparison (as addedFailures
+      // does): the project without its writes does not have it.
       let baseline: CheckResult[] | undefined;
       const baselineChecks = async (): Promise<CheckResult[]> => {
         const before = new Map<string, string>();
+        const created: string[] = [];
         for (const p of overlay.writes.keys()) {
           const b = overlay.basisOf(p);
-          if (b === null || b === undefined) return [];
-          before.set(p, b);
+          // Not known what it was built on: no comparison, the failure stays this task's.
+          if (b === undefined) return [];
+          if (b === null) created.push(p);
+          else before.set(p, b);
         }
-        // The copy without this sub-agent's writes: what it still holds that the user has not accepted are drafts of
-        // earlier tasks that this sub-agent wrote over. Usually none, and an approval covers a copy with no drafts.
+        // The copy without this sub-agent's writes: what it still holds that the user has not accepted are the drafts
+        // of earlier tasks, in the files this sub-agent did not write and in those it wrote over. The approval is
+        // asked for with exactly those (an approval holds only for the drafts it was given for).
         const earlier = pendingBase(run.changes);
-        const unaccepted = draftsOf(new Map([...before].filter(([p, text]) => earlier.get(p) === text)));
-        return runAllChecks(w.checks, () => scratch.sync(before), signal, this.o.approveCommand && ((c) => this.o.approveCommand!(task, c, unaccepted)), this.o.terminal);
+        const unaccepted = draftsOf(new Map([...earlier].filter(([p, text]) => (overlay.writes.has(p) ? before.get(p) === text : true))));
+        const without = async () => {
+          const dir = await scratch.sync(before);
+          await scratch.withoutFiles(created);
+          return dir;
+        };
+        return runAllChecks(w.checks, without, signal, this.o.approveCommand && ((c) => this.o.approveCommand!(task, c, unaccepted)), this.o.terminal);
       };
       for (let round = 0; w.checks.length > 0 && overlay.writes.size > 0; round++) {
         await this.setStatus(task, "verifying");

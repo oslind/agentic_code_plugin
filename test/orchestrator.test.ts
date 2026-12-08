@@ -201,6 +201,43 @@ describe("Orchestrator without git", () => {
     expect(log.some((e) => e.type === "checks_preexisting" && e.taskId === "a")).toBe(true);
   });
 
+  it("does not fail a sub-agent that created a file for a check failure that is the same without that file (comparison attempt 7)", async () => {
+    // The tests fail on another task's draft, whatever CHANGES.md holds.
+    const checks: CheckConfig[] = [{ name: "tests", command: node("console.log('ERROR tests/test_api.py - IndentationError: unexpected indent');process.exit(1)") }];
+    const runId = await setup([task("a", ["CHANGES.md"])]);
+    const outcome = await make(runId, scripted({ a: [write("CHANGES.md", "what changed\n"), finish] }), { checks, maxFixRounds: 0 }).o.run();
+    expect(outcome.done).toContain("a");
+    expect((await changesOf(runId)).map((c) => [c.path, c.status, c.original])).toEqual([["CHANGES.md", "pending", null]]);
+    expect((await store.readLog(runId)).some((e) => e.type === "checks_preexisting" && e.taskId === "a")).toBe(true);
+    expect(onDisk("CHANGES.md")).toBeUndefined();
+  });
+
+  it("still counts a failure as the sub-agent's own when it is not there without the file it created", async () => {
+    const checks: CheckConfig[] = [{ name: "tests", command: node("if(require('fs').existsSync('new.txt')){console.log('FAIL new.txt is wrong');process.exit(1)}") }];
+    const runId = await setup([task("a", ["new.txt"])]);
+    const outcome = await make(runId, scripted({ a: [write("new.txt", "x"), finish] }), { checks, maxFixRounds: 0 }).o.run();
+    expect(outcome.done).not.toContain("a");
+    const log = await store.readLog(runId);
+    expect(log.some((e) => e.type === "checks_preexisting")).toBe(false);
+    expect(log.some((e) => e.type === "task_failed" && /Checks failed: tests/.test(e.message))).toBe(true);
+  });
+
+  it("compares a new file's failure with the project that has an earlier task's draft of another file, and without the new file", async () => {
+    // Fails while a.txt (an earlier task's draft) says "broken", with or without the new file.
+    const checks: CheckConfig[] = [{ name: "tests", command: node("const fs=require('fs');if(fs.existsSync('a.txt')&&fs.readFileSync('a.txt','utf8')==='broken'){console.log('FAIL a.txt cannot be loaded');process.exit(1)}") }];
+    const runId = await setup([task("b", ["CHANGES.md"])]);
+    await store.addChanges(runId, [{ path: "a.txt", taskId: "earlier", original: null, proposed: "broken", status: "pending" }]);
+    const outcome = await make(runId, scripted({ b: [write("CHANGES.md", "a.txt was changed\n"), finish] }), { checks, maxFixRounds: 0 }).o.run();
+    const log = await store.readLog(runId);
+    expect(outcome.done).toContain("b");
+    expect(log.some((e) => e.type === "checks_preexisting" && e.taskId === "b")).toBe(true);
+    expect((await changesOf(runId)).some((c) => c.path === "CHANGES.md" && c.status === "pending")).toBe(true);
+    // Without the earlier draft the same check passes: the comparison was made on the copy that holds it.
+    const clean = await setup([task("b", ["CHANGES.md"])]);
+    expect((await make(clean, scripted({ b: [write("CHANGES.md", "nothing\n"), finish] }), { checks, maxFixRounds: 0 }).o.run()).done).toContain("b");
+    expect((await store.readLog(clean)).some((e) => e.type === "checks_preexisting")).toBe(false);
+  });
+
   it("decides whether an old failure is the task's work from the user's words, not a fix-up's instructions (run 17)", async () => {
     await writeFile(path.join(repo, "a.txt"), "old\n");
     const checks: CheckConfig[] = [{ name: "test", command: node("console.log('FAIL average of three');process.exit(1)") }];
@@ -266,10 +303,11 @@ describe("Orchestrator without git", () => {
 
   it("leaves a failing check to verification while another task that changes the failing file is unfinished", async () => {
     // e2e run 11B, rename-everywhere: the rename in one file failed npm test until another task updated test.js.
-    const checks: CheckConfig[] = [{ name: "test", command: node("console.log('FAIL: b.txt still uses the old name'); process.exit(1)") }];
+    // The failure is there once a.txt is written (a failure that is the same without it is not the task's, see run 15).
+    const checks: CheckConfig[] = [{ name: "test", command: node("if(require('fs').existsSync('a.txt')){console.log('FAIL: b.txt still uses the old name'); process.exit(1)}") }];
     const runId = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
     const outcome = await make(runId, scripted({ a: [write("a.txt", "x"), finish], b: [write("b.txt", "y"), finish] }), { checks, maxFixRounds: 0 }).o.run();
-    // b's own check fails with nothing left to wait for, so it fails as before; a was not retried for b's file.
+    // b's check fails only the way it did before b's own write, so b is not retried either; a was not retried for b's file.
     expect(outcome.done).toContain("a");
     const log = await store.readLog(runId);
     expect(log.some((e) => e.type === "checks_deferred" && e.taskId === "a")).toBe(true);
@@ -291,7 +329,7 @@ describe("Orchestrator without git", () => {
   });
 
   it("leaves it to the others after that one round, and at once when there are no fix rounds or the output names only their files", async () => {
-    const both = "console.log('FAIL: a.txt and b.txt disagree'); process.exit(1)";
+    const both = "if(require('fs').existsSync('a.txt')){console.log('FAIL: a.txt and b.txt disagree'); process.exit(1)}";
     const kept = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
     await make(kept, scripted({ a: [write("a.txt", "x"), finish, finish], b: [write("b.txt", "y"), finish, finish] }), { checks: [{ name: "test", command: node(both) }], maxFixRounds: 1 }).o.run();
     const log = await store.readLog(kept);
@@ -301,7 +339,7 @@ describe("Orchestrator without git", () => {
     await make(none, scripted({ a: [write("a.txt", "x"), finish], b: [write("b.txt", "y"), finish] }), { checks: [{ name: "test", command: node(both) }], maxFixRounds: 0 }).o.run();
     expect((await store.readLog(none)).filter((e) => e.taskId === "a" && (e.type === "checks_own_file" || e.type === "checks_deferred")).map((e) => e.type)).toEqual(["checks_deferred"]);
     const theirs = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
-    await make(theirs, scripted({ a: [write("a.txt", "x"), finish], b: [write("b.txt", "y"), finish, finish] }), { checks: [{ name: "test", command: node("console.log('FAIL: b.txt still uses the old name'); process.exit(1)") }], maxFixRounds: 1 }).o.run();
+    await make(theirs, scripted({ a: [write("a.txt", "x"), finish], b: [write("b.txt", "y"), finish, finish] }), { checks: [{ name: "test", command: node("if(require('fs').existsSync('a.txt')){console.log('FAIL: b.txt still uses the old name'); process.exit(1)}") }], maxFixRounds: 1 }).o.run();
     expect((await store.readLog(theirs)).filter((e) => e.taskId === "a" && (e.type === "checks_own_file" || e.type === "checks_deferred")).map((e) => e.type)).toEqual(["checks_deferred"]);
   });
 
