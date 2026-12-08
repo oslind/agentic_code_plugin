@@ -9,7 +9,7 @@ import { promises as fs } from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { surveyRecord } from "../src/chat/survey";
+import { digest, EVERY_FILE, surveyRecord } from "../src/chat/survey";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
 import { documentPurpose, MESSAGE_CUT } from "../src/coordinator/runFacts";
@@ -58,6 +58,94 @@ describe("documentPurpose", () => {
     expect(long.startsWith(given.slice(0, -MESSAGE_CUT.length))).toBe(true);
     // A message that fits is never marked.
     expect(documentPurpose("Write SPEC.md", "Short.", 1000)).not.toContain(MESSAGE_CUT.trim());
+  });
+});
+
+/**
+ * The same attempt: the report's writer was shown what 7 of the package's 13 files do, the first 7 of the alphabet,
+ * so nothing on items.py (2,664 lines), parser.py or source.py, and the user had asked for "the main modules, what
+ * each is responsible for, and how they depend on each other".
+ */
+describe("the survey for a document about the whole project", () => {
+  const T = "tomlkit/";
+  const spec: [string, number, string[]][] = [
+    ["__init__.py", 60, ["api.py"]],
+    ["_compat.py", 30, []],
+    ["_utils.py", 160, ["_compat.py"]],
+    ["api.py", 385, ["container.py", "exceptions.py", "items.py", "parser.py", "toml_document.py", "toml_file.py", "_utils.py"]],
+    ["container.py", 1320, ["_compat.py", "_utils.py", "exceptions.py", "items.py"]],
+    ["exceptions.py", 250, []],
+    ["items.py", 2664, ["_compat.py", "_utils.py", "exceptions.py", "toml_char.py", "container.py"]],
+    ["parser.py", 1313, ["_compat.py", "_utils.py", "container.py", "exceptions.py", "items.py", "source.py", "toml_char.py", "toml_document.py"]],
+    ["source.py", 200, ["_compat.py", "exceptions.py", "toml_char.py"]],
+    ["toml_char.py", 52, []],
+    ["toml_document.py", 8, ["container.py"]],
+    ["toml_file.py", 60, ["api.py", "toml_document.py"]],
+  ];
+  const files = [
+    ...spec.map(([name, lines, uses]) => ({ path: T + name, lines, chars: lines * 34, uses: uses.map((u) => T + u), declarations: [] })),
+    { path: "tests/test_api.py", lines: 430, chars: 14000, uses: [], declarations: [] },
+  ];
+  const does = (name: string) => `What ${name} is for, in a reader's words: the classes it defines, the functions the rest of the package calls, and the part of a TOML document each of them reads, keeps or writes back out as text.`;
+  const reads = spec.map(([name, lines]) => ({
+    share: { parts: [{ path: T + name, from: 1, to: lines, total: lines }], chars: 0 },
+    notes: {
+      files: [{ path: T + name, from: 1, to: lines, does: does(name) }],
+      points: Array.from({ length: 4 }, (_, k) => ({ path: T + name, line: 10 + k, name: `thing_${k}`, note: "Repeats the same five lines for each operator; one helper would remove about thirty copies of them." })),
+      dropped: 0,
+    },
+  }));
+  const record = surveyRecord(8192, files, undefined, reads, []);
+  const named = (text: string) => [...text.matchAll(/^- (tomlkit\/\S+) \(/gm)].map((m) => m[1]!.slice(T.length));
+  const bySize = [...spec].sort((a, b) => b[1] - a[1]).map(([name]) => name);
+
+  it("names every code file with its lines and what it uses, the largest first, and gives the readers' notes where there is room", () => {
+    const text = digest(record, 4400, { pointsFirst: true, everyFile: true });
+    expect(text.length).toBeLessThanOrEqual(4400);
+    expect(named(text)).toEqual(bySize);
+    expect(text).toContain(`${EVERY_FILE}\n- tomlkit/items.py (2,664 lines; uses tomlkit/_compat.py, tomlkit/_utils.py, tomlkit/exceptions.py, tomlkit/toml_char.py, tomlkit/container.py): ${does("items.py")}\n`);
+    // What a file uses is counted, and is there for every file, with or without a reader's note.
+    expect(text).toMatch(/^- tomlkit\/toml_file\.py \(60 lines; uses tomlkit\/api\.py, tomlkit\/toml_document\.py\)$/m);
+    expect(text).toMatch(/^- tomlkit\/source\.py \(200 lines; uses tomlkit\/_compat\.py, tomlkit\/exceptions\.py, tomlkit\/toml_char\.py\)/m);
+    expect(text).toMatch(/^- Tests: 1 file\(s\), 430 lines \(tests\/test_api\.py\)\.$/m);
+    const withNote = (text.match(/^- tomlkit\/\S+ \([^)]*\): What /gm) ?? []).length;
+    expect(withNote).toBeGreaterThanOrEqual(2);
+    expect(withNote).toBeLessThan(12);
+    expect(text).toContain(`(Readers' notes on ${12 - withNote} of these file(s) not shown: no room in the context window.)`);
+    // The points keep the other half of the room, and stand before the files.
+    expect((text.match(/^- tomlkit\/\S+:\d+ thing_\d: /gm) ?? []).length).toBeGreaterThan(5);
+    expect(text.indexOf("Readers' points, each with the line where what it names begins:")).toBeLessThan(text.indexOf(EVERY_FILE));
+    expect(text).not.toContain("What each file does (readers' notes):");
+  });
+
+  it("gives every note when all of them fit, and says nothing is left out", () => {
+    const text = digest(record, 20000, { pointsFirst: true, everyFile: true });
+    expect(named(text)).toEqual(bySize);
+    expect((text.match(/^- tomlkit\/\S+ \([^)]*\): What /gm) ?? []).length).toBe(12);
+    expect(text).not.toContain("not shown");
+  });
+
+  it("names as many files as fit, the largest first, when not even their counted lines all fit", () => {
+    const text = digest(record, 1300, { pointsFirst: true, everyFile: true });
+    const shown = named(text);
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown.length).toBeLessThan(12);
+    expect(shown).toEqual(bySize.slice(0, shown.length));
+    expect(text).toMatch(/\(\d+ more file\(s\) not shown: no room in the context window\.\)$/);
+    expect(text).toMatch(/\(\d+ more point\(s\) not shown: no room in the context window\.\)\n/);
+    expect(text.length).toBeLessThanOrEqual(1300);
+    expect(text).not.toContain(": What ");
+  });
+
+  it("leaves every other reader of the survey as it was: the files in the order of their paths, whole or not at all", () => {
+    for (const focus of [{ pointsFirst: true }, { pointsFirst: true, everyFile: false }, {}, { everyFile: true }]) {
+      const text = digest(record, 3600, focus);
+      expect(text).toContain("What each file does (readers' notes):");
+      expect(text).not.toContain(EVERY_FILE);
+      const shown = named(text);
+      expect(shown).toEqual(spec.map(([name]) => name).slice(0, shown.length));
+      for (const line of text.split("\n").filter((l) => l.startsWith("- tomlkit/") && !/:\d+ thing_/.test(l))) expect(line).toContain("): What ");
+    }
   });
 });
 
@@ -134,6 +222,9 @@ describe("a sub-agent that writes a document", () => {
     expect(fitted.data).toMatchObject({ shortened: ["the survey of the project's code"] });
     expect((fitted.data as { leftOut: string[] }).leftOut).not.toContain("the user's own message");
     expect((first.match(/^- pkg\/mod_\d\d\.py:\d+ Thing\d+\.method_\d: /gm) ?? []).length).toBeGreaterThan(20);
+    // Every file of the project is named, whatever else gave way.
+    expect((first.match(/^- pkg\/mod_\d\d\.py \(400 lines\)/gm) ?? []).length).toBe(27);
+    expect(first).toContain(EVERY_FILE);
     expect(first).toContain("Counted by the extension, not by a model:");
     expect(first).toContain("The other tasks this request was planned into");
     // It is told that the document is written from the survey, and what of it can be stated.
@@ -149,6 +240,7 @@ describe("a sub-agent that writes a document", () => {
     expect(first).not.toContain("Part 2, changes.");
     expect(first).toContain("Use it to find your way; read the lines themselves before you change them or state something about them:");
     expect(first).not.toContain("this is what you write it from");
+    expect(first).not.toContain(EVERY_FILE);
   });
 
   it("is given to the writer of a document about work that was done, within the usual share", async () => {
@@ -159,6 +251,7 @@ describe("a sub-agent that writes a document", () => {
     expect(estimateTokens(system) + estimateTokens(first)).toBeLessThanOrEqual(Math.floor(8192 * HEAD_SHARE));
     // It waits for other work, so it is not written from the survey.
     expect(first).not.toContain("this is what you write it from");
+    expect(first).not.toContain(EVERY_FILE);
   });
 
   it("says nothing when the run has no words of the user's, or when the task holds them already", async () => {

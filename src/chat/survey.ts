@@ -485,7 +485,7 @@ export function surveyCoverage(s: SurveyRecord): string {
     .join(" ");
 }
 
-/** As many lines as fit in `room` characters, and a note of how many did not. */
+/** As many lines as fit in `room` characters, and a note of how many did not. The note is inside the room too. */
 function take(lines: string[], room: number, what: string): { text: string; used: number } {
   const out: string[] = [];
   let used = 0;
@@ -495,11 +495,40 @@ function take(lines: string[], room: number, what: string): { text: string; used
     used += l.length + 1;
   }
   if (out.length < lines.length) {
-    const note = `(${lines.length - out.length} more ${what} not shown: no room in the context window.)`;
-    out.push(note);
-    used += note.length + 1;
+    const note = () => `(${lines.length - out.length} more ${what} not shown: no room in the context window.)`;
+    // A line gives way to the note: the note went past the room before, and the end of the text was cut off with it.
+    while (out.length && used + note().length + 1 > room) used -= out.pop()!.length + 1;
+    out.push(note());
+    used += out.at(-1)!.length + 1;
   }
   return { text: out.join("\n"), used };
+}
+
+/**
+ * The files of a document about the whole project: every file named with what was counted of it (its lines, what
+ * it uses), and the readers' notes on as many as fit, in the order given. When not even the counted part of every
+ * file fits, as many files as fit, and a note of how many did not.
+ */
+function takeFiles(files: { head: string; note: string }[], room: number): { text: string; used: number } {
+  const size = (lines: string[]) => lines.reduce((n, l) => n + l.length + 1, 0);
+  const whole = files.map((f) => (f.note ? `${f.head}: ${f.note}` : f.head));
+  if (size(whole) <= room) return { text: whole.join("\n"), used: size(whole) };
+  const heads = files.map((f) => f.head);
+  const left = (n: number) => `(Readers' notes on ${n} of these file(s) not shown: no room in the context window.)`;
+  let spare = room - size(heads) - left(files.length).length - 1;
+  if (spare < 0) return take(heads, room, "file(s)");
+  let without = 0;
+  const out = files.map((f) => {
+    if (!f.note) return f.head;
+    if (f.note.length + 2 > spare) {
+      without++;
+      return f.head;
+    }
+    spare -= f.note.length + 2;
+    return `${f.head}: ${f.note}`;
+  });
+  if (without) out.push(left(without));
+  return { text: out.join("\n"), used: size(out) };
 }
 
 export interface DigestFocus {
@@ -516,6 +545,14 @@ export interface DigestFocus {
    * was sent back for size, and none of the three was finished.
    */
   roomLines?: number;
+  /**
+   * With `pointsFirst`, for a document about the project as a whole: every code file is named with its lines and
+   * what it uses, the largest first, and the readers' notes go to as many of them as fit; the files get half
+   * of the room the counted facts leave, before the points do. Comparison attempt 5: the report's writer was shown what 7 of 13 files do, the
+   * first 7 of the alphabet, so nothing on items.py (2,664 lines), parser.py or source.py, and the user had asked
+   * for "the main modules, what each is responsible for, and how they depend on each other".
+   */
+  everyFile?: boolean;
 }
 
 /**
@@ -527,22 +564,24 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
   const mine = (path: string) => (focus.files ?? []).some((f) => path === f || path.startsWith(`${f.replace(/\/$/, "")}/`));
   const head = `Survey of the project's code: ${s.readers} reader(s) each read a part sized to the model's context window (${count(s.window)} tokens) and wrote notes; sizes, imports and lengths are counted by the extension. ${surveyCoverage(s)}`;
   const tests = s.files.filter((f) => isTestPath(f.path) && !mine(f.path));
-  const fileLines = s.files
+  const everyFile = !!focus.pointsFirst && !!focus.everyFile;
+  const fileParts = s.files
     .filter((f) => !tests.includes(f))
-    .sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)))
+    .sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)) || (everyFile ? b.lines - a.lines : 0))
     .map((f) => {
       const does = s.notes.filter((n) => n.path === f.path).map((n) => n.does);
       const said = does.length > 1 ? flat(does.join(" "), 320) : (does[0] ?? "");
-      return `- ${f.path} (${count(f.lines)} lines${f.uses.length ? `; uses ${f.uses.slice(0, 8).join(", ")}${f.uses.length > 8 ? ", …" : ""}` : ""})${said ? `: ${said}` : ""}`;
+      return { head: `- ${f.path} (${count(f.lines)} lines${f.uses.length ? `; uses ${f.uses.slice(0, 8).join(", ")}${f.uses.length > 8 ? ", …" : ""}` : ""})`, note: said };
     });
-  if (tests.length) fileLines.push(`- Tests: ${tests.length} file(s), ${count(tests.reduce((n, f) => n + f.lines, 0))} lines (${tests.slice(0, 6).map((f) => f.path).join(", ")}${tests.length > 6 ? ", …" : ""}).`);
+  if (tests.length) fileParts.push({ head: `- Tests: ${tests.length} file(s), ${count(tests.reduce((n, f) => n + f.lines, 0))} lines (${tests.slice(0, 6).map((f) => f.path).join(", ")}${tests.length > 6 ? ", …" : ""}).`, note: "" });
+  const fileLines = fileParts.map((f) => (f.note ? `${f.head}: ${f.note}` : f.head));
   const size = (p: Point) => (p.end !== undefined ? p.end - p.line + 1 : undefined);
   // With a room given: a place that fits one sub-agent before one that does not; a point with no size is neither.
   const tooLarge = (p: Point) => Number(focus.roomLines !== undefined && (size(p) ?? 0) > focus.roomLines);
   const pointLines = [...s.points]
     .sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)) || Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || tooLarge(a) - tooLarge(b) || a.rank - b.rank || a.share - b.share)
     .map((p) => `- ${p.path}:${p.line} ${p.name}${size(p) !== undefined && size(p)! > 1 ? ` (${count(size(p)!)} lines${tooLarge(p) ? `, ${TOO_LARGE}` : ""})` : ""}: ${p.note}`);
-  const filesBlock = { title: "What each file does (readers' notes):", lines: fileLines, what: "file(s)" };
+  const filesBlock = { title: everyFile ? EVERY_FILE : "What each file does (readers' notes):", lines: fileLines, what: "file(s)" };
   // The longest functions are the first thing a planner reads here, and each of them may be more than one sub-agent can hold.
   const whole = (line: string) => {
     const lines = Number(/\(([\d,]+) lines\)$/.exec(line)?.[1]?.replace(/,/g, ""));
@@ -551,9 +590,14 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
   const measuredBlock = { title: "Counted by the extension, not by a model:", lines: s.measured.map(whole), what: "line(s)" };
   const pointsBlock = { title: "Readers' points, each with the line where what it names begins:", lines: pointLines, what: "point(s)" };
   // Each block may use a share of the room that is left when its turn comes; the last one gets all of it.
-  const order: [typeof filesBlock, number][] = focus.pointsFirst
-    ? [[measuredBlock, 0.25], [pointsBlock, 0.7], [filesBlock, 1]]
-    : [[filesBlock, 0.45], [measuredBlock, 0.35], [pointsBlock, 1]];
+  // A document about the whole project is as much about its files as about the points: the files take half of what
+  // the counted facts leave, the points the other half, and the files stand after the points as everywhere else.
+  const shown: (typeof filesBlock)[] = focus.pointsFirst ? [measuredBlock, pointsBlock, filesBlock] : [filesBlock, measuredBlock, pointsBlock];
+  const order: [typeof filesBlock, number][] = everyFile
+    ? [[measuredBlock, 0.25], [filesBlock, 0.5], [pointsBlock, 1]]
+    : focus.pointsFirst
+      ? [[measuredBlock, 0.25], [pointsBlock, 0.7], [filesBlock, 1]]
+      : [[filesBlock, 0.45], [measuredBlock, 0.35], [pointsBlock, 1]];
   let room = Math.max(0, maxChars - head.length - 2);
   const out = new Map<typeof filesBlock, string>();
   for (const [i, [b, share]] of order.entries()) {
@@ -561,14 +605,17 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
     const last = order.slice(i + 1).every(([x]) => !x.lines.length);
     const budget = Math.floor(room * (last ? 1 : share)) - b.title.length - 2;
     if (budget < 80) continue;
-    const t = take(b.lines, budget, b.what);
+    const t = everyFile && b === filesBlock ? takeFiles(fileParts, budget) : take(b.lines, budget, b.what);
     out.set(b, `${b.title}\n${t.text}`);
     room -= t.used + b.title.length + 2;
   }
-  return [head, ...order.filter(([b]) => out.has(b)).map(([b]) => out.get(b)!)].join("\n\n").slice(0, Math.max(maxChars, head.length));
+  return [head, ...shown.filter((b) => out.has(b)).map((b) => out.get(b)!)].join("\n\n").slice(0, Math.max(maxChars, head.length));
 }
 
 const TOO_LARGE = "too large for one task as a whole";
+
+/** The files block of a document about the whole project (DigestFocus.everyFile). */
+export const EVERY_FILE = "The code files, the largest first. Lines and what a file uses are counted; what it does is a reader's note:";
 
 /**
  * Places the survey's points name that one sub-agent can have in front of it whole: a function or class of at

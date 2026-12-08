@@ -307,7 +307,7 @@ export class Orchestrator {
     // is written from the survey alone gets as much of it as the first message holds.
     if (run.survey) {
       const survey = run.survey;
-      const focus = documents ? { pointsFirst: true } : { files: task.fileScope };
+      const focus = documents ? { pointsFirst: true, everyFile: fromSurvey } : { files: task.fileScope };
       // A document on the project as it is has most of its first message for the survey and little room left to read
       // files in: it is told what it can state from the survey, where a task on code is told to read the lines first.
       const use = fromSurvey

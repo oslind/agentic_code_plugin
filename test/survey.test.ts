@@ -13,7 +13,7 @@ import { ConversationStore } from "../src/chat/conversationStore";
 import { buildCoordinatorMessages, coordinatorTurn } from "../src/chat/coordinatorChat";
 import { readExtents } from "../src/chat/coverage";
 import { eventToEntry } from "../src/chat/eventFeed";
-import { CODE_RATE_WHEN_UNKNOWN, codeSample, measureCodeRate, shareChars, splitShare, checkedNotes, codeNames, dealShares, digest, digestChars, fittingPlaces, MAX_SHARE_TOKENS, namesNotInFiles, notesText, partText, readerMessages, Share, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyMode } from "../src/chat/survey";
+import { EVERY_FILE, CODE_RATE_WHEN_UNKNOWN, codeSample, measureCodeRate, shareChars, splitShare, checkedNotes, codeNames, dealShares, digest, digestChars, fittingPlaces, MAX_SHARE_TOKENS, namesNotInFiles, notesText, partText, readerMessages, Share, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyMode } from "../src/chat/survey";
 import { declarationsOf, measuredLines, measureFile, measureProject, usesOf } from "../src/context/facts";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
@@ -793,11 +793,14 @@ describe("a sub-agent of a run planned from a survey", () => {
     expect(head).toBeGreaterThan(Math.floor(8192 * HEAD_SHARE));
     // What was counted and the points come first, then what each file does, and each has its place.
     expect(first.indexOf("Counted by the extension, not by a model:")).toBeLessThan(first.indexOf("Readers' points, each with the line where what it names begins:"));
-    expect(first.indexOf("Readers' points, each with the line where what it names begins:")).toBeLessThan(first.indexOf("What each file does (readers' notes):"));
+    expect(first.indexOf("Readers' points, each with the line where what it names begins:")).toBeLessThan(first.indexOf(EVERY_FILE));
+    expect(first).not.toContain("What each file does (readers' notes):");
     const points = first.match(/^- pkg\/mod_\d\d\.py:\d+ Thing\d+\.method_\d: /gm) ?? [];
     expect(points.length).toBeGreaterThan(30);
     // One point of every reader before any reader's second.
     expect(new Set(points.slice(0, 30).map((p) => /Thing(\d+)\./.exec(p)![1])).size).toBe(30);
+    // Every file is named (attempt 5: 7 of 13, the first of the alphabet), with the readers' note where there is room.
+    expect((first.match(/^- pkg\/mod_\d\d\.py \(400 lines\)/gm) ?? []).length).toBe(27);
     expect((first.match(/^- pkg\/mod_\d\d\.py \(400 lines\): /gm) ?? []).length).toBeGreaterThan(5);
     expect(first).toMatch(/\(\d+ more point\(s\) not shown: no room in the context window\.\)/);
     // The fence opens once and closes once.
