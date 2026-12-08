@@ -1,118 +1,105 @@
 /**
- * The brief of a task: how a task of its kind is done, how it is checked, when to give up, and the form of the
- * report. One fixed text per kind, written by the extension.
+ * The brief of a task: what kind of task it is, how such a task is done, and the form of the report. One fixed
+ * text per kind, written by the extension, the same for every project.
  *
  * Why (Oskar, 2026-12-08, after six attempts at the comparison task on a model of 8B at 8k): "some part of the
  * problem might come from how the coordinator constructs its prompts. So if we create a few templates, that would
- * make it both easier for the model but also more deterministic". A task used to be a title and one free text
- * that the planner wrote. Attempt 6's brief for its largest task was "Split parser.py's Parser._parse_table (lines
- * 1010-1179) into _parse_table_header (lines 1010-1069), _parse_table_body (lines 1070-1129), and
- * _parse_table_footer (lines 1130-1179). Keep same logic but improve readability." The split points were round
- * line numbers that cut through statements; nothing said what a new function takes or returns, which command
- * shows that it works, or when to stop. The sub-agent replaced all 170 lines in one call and spent 60 steps on its
- * own syntax errors. The planner is the same small model and has not read the code, so asking it for more detail
- * gets more invented detail. It picks the kind of task and writes the goal; everything else here is the same
- * text for the same kind, with what the extension measured put in (the test command, how many lines fit).
+ * make it both easier for the model but also more deterministic", and, of a first version whose kinds and steps
+ * followed that one task: "these seem quite specific to the current situation? I was thinking something like:
+ * Perform research on X for me and report back. Report in the format of (some kind of format that would be good
+ * for an llm)."
+ *
+ * So a template is general and has two parts. The request: one sentence that says what kind of task this is, and
+ * X, which is the task as the coordinator's plan wrote it. The report: labelled lines in a fixed order, the same
+ * for every task of the kind. There are three kinds, and a task's kind is looked up, never chosen by a model: a
+ * task that may change nothing is research, a task whose files are all documents is writing, any other is a
+ * change. Nothing here names a language, a tool of one project or a kind of refactoring.
+ *
+ * The report is labelled lines and not JSON: a report is itself a string inside the JSON of a reply, and a small
+ * model breaks JSON nested in JSON. What it starts with is what a reader with little room still gets: how the
+ * task ended, then the answer or what changed. What was not found or not done has a line of its own, so that
+ * saying so is part of the form and a guess is not needed to fill it.
  */
 import { Task } from "../state/types";
-import { TaskKind } from "./plan";
 import { writesDocumentsOnly } from "./runFacts";
 
-/** How a sub-agent says that it could not do its task: the first words of its finish summary. */
-export const NOT_DONE = "NOT DONE:";
+/** The kinds of task there are templates for. */
+export const TASK_KINDS = ["research", "change", "write"] as const;
+export type TaskKind = (typeof TASK_KINDS)[number];
 
-/** True when a finish summary gives the task up, as the brief of a task that changes files allows. */
-export function givesUp(summary: string): boolean {
-  return summary.trimStart().startsWith(NOT_DONE);
+/** The kind a task is, by what it may do: read only, write documents only, or change code. */
+export function kindOf(task: Pick<Task, "fileScope">, readOnly = false): TaskKind {
+  if (readOnly) return "research";
+  return writesDocumentsOnly(task.fileScope) ? "write" : "change";
 }
 
-/**
- * The kind a task is: the planner's choice where the task's files allow it, else what the files say. Files are
- * looked up, not read from the task's words: a task whose files are all documents writes a document (one section
- * of it only when the planner said so), any other task changes code (one extraction only when the planner said
- * so), and a task that may change nothing finds out.
- */
-export function kindOf(task: Pick<Task, "kind" | "fileScope">, readOnly = false): TaskKind {
-  if (readOnly) return "find-out";
-  if (writesDocumentsOnly(task.fileScope)) return task.kind === "write-section" ? "write-section" : "write-document";
-  return task.kind === "extract-function" ? "extract-function" : "change-code";
-}
+/** How a task ended, as the first line of its report says it. */
+export const RESULTS = ["done", "partly done", "not done"] as const;
+export type ReportResult = (typeof RESULTS)[number];
 
+/** The labelled lines a report has after its Result line, in their order. */
+export const REPORT_LABELS: Record<TaskKind, readonly string[]> = {
+  research: ["Answer", "Findings", "Not found"],
+  change: ["Changed", "Checked", "Left out"],
+  write: ["Wrote", "Left out"],
+};
+
+const FORM = "Report in exactly this form (your finish summary). The coordinator and later tasks read it as it is:";
+const RESULT_LINE = "Result: <done, partly done or not done>";
+
+/** What the extension knows and puts into a brief. */
 export interface BriefFacts {
   /** The command that runs the project's tests, when the extension found one. */
   check?: string;
-  /** Lines of code one sub-agent can have in front of it at once in this context window (coordinator/targets.ts). */
-  roomLines?: number;
 }
-
-/** The longest block one extraction moves: half of what fits in front of the sub-agent, between 10 and 40 lines. */
-export function blockLines(roomLines: number | undefined): number {
-  return Math.max(10, Math.min(40, Math.floor((roomLines ?? 50) / 2)));
-}
-
-const REPORT_CODE = `Your finish summary has three lines:
-Changed: <file>: <what changed, in one sentence>
-Checked: <the command you ran>: <the last line it printed>
-Left out: <what you did not do, or "nothing">`;
-
-/** How a task on code says that it gave up, and what then happens (orchestrator, GaveUpError). */
-const GIVE_UP = `Call finish with a summary that begins with ${NOT_DONE} and then the last line of the failing output.`;
-const TAKEN_BACK = "The extension then takes your drafts back, so the project stays as it was. That is a complete result, and better than a draft that breaks the project.";
 
 /**
- * The brief for a task of `kind`, as text for the sub-agent's first message. The same kind and the same facts
- * give the same text. Nothing in it comes from a model.
+ * The brief for a task of `kind`, as text for the sub-agent's first message, right after the task itself. The
+ * same kind and the same facts give the same text. Nothing in it comes from a model.
  */
 export function briefOf(kind: TaskKind, facts: BriefFacts = {}): string {
-  const run = facts.check ? `Run \`${facts.check}\` with run_command` : "Run the project's tests with run_command, if it has any";
   switch (kind) {
-    case "extract-function":
+    case "research":
       return [
-        "How this task is done. It is one extraction: one block of one function becomes one new function, and the old function calls it. What the code does stays the same.",
-        `1. ${run} before you change anything. Its last line is how the tests end now.`,
-        `2. Read the function with read_file. Choose one block of whole statements, one after the other, that does one thing: at most ${blockLines(facts.roomLines)} lines. Never cut a statement in two.`,
-        "3. Add the new function with insert_lines, at the line after the last line of the function the block comes from. Its parameters are the names the block reads; it returns what the lines after the block use. If the old function is a method, the new one is a method of the same class.",
-        "4. Put one call to it in place of the block, with replace_lines for exactly the lines of the block. Their line numbers have not moved: the new function is below them.",
-        `5. ${run} again. It must end as it did in step 1.`,
-        'If your task names more than one new function, make the first one now, and name the others under "Left out".',
-        // An extraction changes no behaviour, so the tests as they ended before it are the whole measure.
-        `When to stop: if the tests end worse than in step 1 after your second try at fixing your change, do not try a third time. ${GIVE_UP} The same if the block cannot be moved without changing what the code does: ${NOT_DONE} and the line that shows why. ${TAKEN_BACK}`,
-        REPORT_CODE,
-      ].join("\n");
-    case "change-code":
-      return [
-        "How this task is done.",
-        "1. Read the lines your task is about with read_file before you change them.",
-        "2. Make the change with the smallest edit that does it. Never send a whole function or a whole file again to change a few of its lines.",
-        `3. ${run}.`,
-        // A change that an old test pins, or a failure that was there before, keeps its draft (orchestrator:
-        // checks_pinned, checks_preexisting): giving up is only for what the change itself broke.
-        `When to stop: a failure your change caused is yours to fix. If it is still there after your second try at fixing it, do not try a third time. ${GIVE_UP} The same if you find that what the task asks cannot work in this code: ${NOT_DONE} and the line that shows why. ${TAKEN_BACK}`,
-        'A test that fails only because it still expects what your task asked to change, or a failure that was there before your change, is no reason to stop: keep your change, finish as usual, and name it under "Left out".',
-        REPORT_CODE,
-      ].join("\n");
-    case "write-section":
-      return [
-        "How this task is done. Your part is one section of the document, and nothing else in it.",
-        "1. Lines the document already has are other tasks' sections: they stay as they are, word for word.",
-        "2. Add your section after the last line with insert_lines: its heading first, then its text. Use write_file only when the file does not exist yet.",
-        "3. State what you were given or have read in the files. What you could not find out, say so in the section instead of guessing.",
-        `Your finish summary has two lines:\nAdded: <the heading of your section>\nLeft out: <what the section does not cover, or "nothing">`,
-      ].join("\n");
-    case "write-document":
-      return [
-        "How this task is done.",
-        "1. Write the document under the headings your task and the user's message give, in their order, each with what they say it holds.",
-        "2. State what you were given or have read in the files. What you could not find out, say so in the document instead of guessing.",
-        "3. Write it once with write_file; change single lines afterwards with replace_lines.",
-        `Your finish summary has two lines:\nWrote: <file>: <its headings>\nLeft out: <what the document does not cover, or "nothing">`,
-      ].join("\n");
-    case "find-out":
-      return [
-        "What to hand back. Your report is read by the coordinator and built on by other tasks, so it has this form:",
-        "Answer: <the answer to the question, in one or two sentences>",
-        "Then one finding per line, each followed by its source on a line of its own, written as path:line: the line of code.",
+        "This is a research task: find out what the task asks, and report back. You change nothing.",
+        "How:",
+        "1. Read what the question is about in the project's files. Run a command when running tells you more than reading.",
+        '2. Report only what you read or ran. What you could not find out goes under "Not found", never a guess.',
+        FORM,
+        RESULT_LINE,
+        "Answer: <the answer, in one or two sentences>",
+        "Findings: one per line, each followed by its source on a line of its own, written as path:line: the line of code",
         'Not found: <what you looked for and could not find out, or "nothing">',
+      ].join("\n");
+    case "change":
+      return [
+        "This is a change task: make the change the task asks for in your files, and report back.",
+        "How:",
+        "1. Read the lines you are going to change with read_file first.",
+        "2. Make the change with the smallest edit that does it. Never send a whole function or a whole file again to change a few of its lines.",
+        `3. ${facts.check ? `Run \`${facts.check}\` with run_command` : "Run the project's tests with run_command, if it has any,"} after your last change.`,
+        // The extension takes the drafts of such a report back (worker: GaveUpError).
+        'When to stop: a failure your change caused is yours to fix. If it is still there after your second try at fixing it, do not try a third time: report "Result: not done", with the last line of the failing output under "Checked". The same if what the task asks cannot work in this code. The extension then takes your drafts back, so the project stays as it was. That is a complete result, and better than a draft that breaks the project.',
+        // A change that an old test pins, or a failure that was there before, keeps its draft (orchestrator:
+        // checks_pinned, checks_preexisting): "not done" is only for what the change itself broke.
+        'A test that fails only because it still expects what your task asked to change, or a failure that was there before your change, is no reason to stop: keep your change, and name it under "Left out".',
+        FORM,
+        RESULT_LINE,
+        "Changed: <file>: <what is different now, in one sentence>",
+        "Checked: <the command you ran>: <the last line it printed>",
+        'Left out: <what the task asked that you did not do, or "nothing">',
+      ].join("\n");
+    case "write":
+      return [
+        "This is a writing task: write what the task asks into your file, and report back.",
+        "How:",
+        "1. Use the headings your task and the user's message give, in their order, each with what they say it holds.",
+        "2. State only what you were given or have read in the files. What you could not find out, say so in the document instead of guessing.",
+        "3. A file that does not exist yet is written once with write_file. A file that has text in it is never written again as a whole: change or add only your part, with replace_lines or insert_lines.",
+        FORM,
+        RESULT_LINE,
+        "Wrote: <file>: <the headings you wrote>",
+        'Left out: <what the task asked that the document does not cover, or "nothing">',
       ].join("\n");
   }
 }
@@ -120,11 +107,42 @@ export function briefOf(kind: TaskKind, facts: BriefFacts = {}): string {
 /** The name of the brief among the parts of a sub-agent's first message. */
 export const BRIEF_NOTE = "how this kind of task is done";
 
+/** A line of a report without what a model puts around a label: list marks, heading marks, bold. */
+function plain(line: string): string {
+  return line.replace(/^[\s>#*-]+/, "").replace(/\*\*/g, "").trim();
+}
+
+export interface ReportRead {
+  /** How the task ended, when the report's first line says so in one of the three fixed phrases. */
+  result?: ReportResult;
+  /** The labels of the form that no line of the report starts with, "Result" first. */
+  missing: string[];
+}
+
+/**
+ * A report read against the form of its kind: its Result, and the labels it leaves out. Read by rule from the
+ * starts of its lines. The Result counts only on the first line that has text, and only as one of the three
+ * phrases: the form's own line copied out ("done, partly done or not done"), or two of them side by side, says
+ * nothing.
+ */
+export function reportOf(kind: TaskKind, summary: string): ReportRead {
+  const lines = summary.split("\n").map(plain).filter(Boolean);
+  const said = /^result\s*:\s*(not done|partly done|done)\b(?!\s*(?:[|,/]|or\b))/i.exec(lines[0] ?? "")?.[1]?.toLowerCase() as ReportResult | undefined;
+  const has = (label: string) => lines.some((l) => l.toLowerCase().startsWith(`${label.toLowerCase()}:`));
+  return { ...(said ? { result: said } : {}), missing: [...(said ? [] : ["Result"]), ...REPORT_LABELS[kind].filter((l) => !has(l))] };
+}
+
+/**
+ * True when the report of a change task gives the task up: its first line is "Result: not done", as its brief
+ * says for a change that still fails after the second try at fixing it, or that cannot work in this code.
+ */
+export function givesUp(summary: string): boolean {
+  return reportOf("change", summary).result === "not done";
+}
+
 /** What the brief of each kind holds, in a sub-agent's own words for its chat (chat/eventFeed.ts). */
 export const BRIEF_HOLDS: Record<TaskKind, string> = {
-  "extract-function": "the steps of one extraction, the tests before and after it, when to give the task up, and the three lines of my report",
-  "change-code": "the steps of a small change, the tests after it, when to give the task up, and the three lines of my report",
-  "write-section": "that the document's other lines stay as they are, where my section goes, and the two lines of my report",
-  "write-document": "the headings to write under, to state only what I was given or have read, and the two lines of my report",
-  "find-out": "the form of my report: the answer, each finding with its source, and what I could not find",
+  research: "that I find out and change nothing, that what I could not find is said and not guessed, and the form of my report (result, answer, findings with their sources, not found)",
+  change: "to read first, make the smallest edit and run the tests, when to give the task up, and the form of my report (result, changed, checked, left out)",
+  write: "the headings to write under, to state only what I was given or have read, and the form of my report (result, wrote, left out)",
 };

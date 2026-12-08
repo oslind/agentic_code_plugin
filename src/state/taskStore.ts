@@ -8,7 +8,7 @@ import { combineDrafts } from "../changes/combine";
 import { AcceptanceCheck, PendingChange, Run, RunEvent, SetAsideReason, Task, TaskCheckpoint, TaskStatus, TRANSITIONS } from "./types";
 
 export type NewTask = Pick<Task, "title" | "instructions"> &
-  Partial<Pick<Task, "id" | "parentId" | "dependsOn" | "fileScope" | "skills" | "kind">>;
+  Partial<Pick<Task, "id" | "parentId" | "dependsOn" | "fileScope" | "skills">>;
 
 /**
  * Saves runs as JSON on disk so they survive restarts and can be resumed.
@@ -167,7 +167,6 @@ export class TaskStore {
       dependsOn: t.dependsOn ?? [],
       fileScope: t.fileScope ?? [],
       ...(t.skills?.length ? { skills: [...t.skills] } : {}),
-      ...(t.kind ? { kind: t.kind } : {}),
       status: "pending",
       attempts: 0,
       createdAt: time,

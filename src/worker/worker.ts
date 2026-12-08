@@ -4,7 +4,7 @@ import { ApproveCommand, CheckConfig, CheckResult, runCheck } from "../checks/ru
 import { toPlainText } from "../checks/terminalText";
 import { ContextSection, estimateTokens, fitToBudget, HEAD_SHARE, RESULT_SHARE, stepReplyReserve } from "../context/budget";
 import { DATA_REMINDER, neutralize, restoreNeutralized, toolDataBlock } from "../context/untrusted";
-import { givesUp } from "../coordinator/brief";
+import { givesUp, reportOf, TaskKind } from "../coordinator/brief";
 import { answerForSubAgent, coordinatorNote, MAX_COORDINATOR_QUESTIONS } from "../coordinator/consult";
 import { MAX_REVIEW_ROUNDS, reviewFeedback, ReviewSkip, ReviewVerdict } from "../coordinator/review";
 import { callStructured } from "../llm/structured";
@@ -102,6 +102,11 @@ export interface WorkerOptions {
    * Writes are refused by the policy anyway, since its file scope is empty.
    */
   readOnly?: boolean;
+  /**
+   * The kind of task whose brief is in `context` (coordinator/brief.ts). Only a sub-agent that was given the
+   * brief is held to it: its report is read against the form, and a change task may give itself up.
+   */
+  briefed?: TaskKind;
   /** Messages the user or the coordinator sent this sub-agent since its last step. Each call drains them. */
   inbox?: () => InboxMessage[];
   /**
@@ -179,8 +184,8 @@ export class WorkerError extends Error {
 export class OutOfStepsError extends WorkerError {}
 
 /**
- * The sub-agent gave its task up: its finish summary began with NOT DONE:, as the brief of a task that changes
- * files allows (coordinator/brief.ts). The task ends as failed, its drafts are taken back, and it is not started
+ * The sub-agent gave its task up: its report's first line is "Result: not done", as the brief of a change task
+ * allows (coordinator/brief.ts). The task ends as failed, its drafts are taken back, and it is not started
  * again: the same task ends the same way. Comparison attempt 6: a task that could not be done as planned kept
  * trying for 60 steps with 17 tests failing every time. The message is the extension's own text; what the
  * sub-agent wrote is `summary`, model-written.
@@ -712,11 +717,17 @@ export class Worker {
       }
 
       if (turn.call.tool === "finish") {
-        // A task that changes files may give itself up, in the words its brief gives for that. Nothing is reviewed
-        // and nothing is kept: the orchestrator takes its drafts back and ends the task as failed, honestly.
-        if (!this.opts.readOnly && !this.opts.followUp && givesUp(turn.call.summary)) {
-          this.opts.log("gave_up", "It gave the task up, as its brief allows", { summary: clip(turn.call.summary) });
-          throw new GaveUpError(turn.call.summary);
+        if (this.opts.briefed && !this.opts.followUp) {
+          // Whether the report has the form its brief gave, read by rule and only recorded: a run's records then
+          // show how often a model follows the form. Nothing is sent back for it.
+          const read = reportOf(this.opts.briefed, turn.call.summary);
+          this.opts.log("report_form", read.missing.length ? `Its report leaves out: ${read.missing.join(", ")}` : "Its report has the form its brief gave", { kind: this.opts.briefed, result: read.result, missing: read.missing });
+          // A change task may give itself up, in the words its brief gives for that. Nothing is reviewed and nothing
+          // is kept: the orchestrator takes its drafts back and ends the task as failed, honestly.
+          if (this.opts.briefed === "change" && !this.opts.readOnly && givesUp(turn.call.summary)) {
+            this.opts.log("gave_up", "It gave the task up, as its brief allows", { summary: clip(turn.call.summary) });
+            throw new GaveUpError(turn.call.summary);
+          }
         }
         // Run 10: qwen thought "I added the toKelvin function", ran the tests and finished, without any write.
         // Once per task, a change task that wrote nothing but reports a change is told so before it can finish.

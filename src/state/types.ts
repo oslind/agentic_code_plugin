@@ -1,6 +1,5 @@
 import { ChatMessage } from "../providers/types";
 import type { SurveyRecord } from "../chat/survey";
-import type { TaskKind } from "../coordinator/plan";
 
 export type TaskStatus =
   | "pending"
@@ -21,8 +20,6 @@ export interface Task {
   fileScope: string[];
   /** Skills the planner gave this task. Their text is in the sub-agent's first message. */
   skills?: string[];
-  /** The kind of task the planner chose from the menu (coordinator/plan.ts); the brief for it is the extension's (coordinator/brief.ts). */
-  kind?: TaskKind;
   status: TaskStatus;
   attempts: number;
   changedFiles?: string[];
@@ -38,8 +35,9 @@ export interface Task {
    */
   outOfSteps?: boolean;
   /**
-   * Set when the task failed because its sub-agent said it could not do it (a summary that begins NOT DONE:, as its
-   * brief allows). Its drafts were taken back. Like a task out of steps, a fix-up round does not start it again.
+   * Set when the task failed because its sub-agent said it could not do it (a report that begins "Result: not done",
+   * as the brief of a change task allows). Its drafts were taken back. Like a task out of steps, a fix-up round does
+   * not start it again.
    */
   gaveUp?: boolean;
   /** Times the task was retried automatically after it failed (agentic.delegation.autoRetries). */

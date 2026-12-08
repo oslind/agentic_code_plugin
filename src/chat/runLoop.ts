@@ -648,6 +648,7 @@ export class RunLoop {
             maxTurns,
             signal,
             readOnly: true,
+            briefed: batchFilesOf(task.instructions) ? undefined : "research",
             compactSteps: this.host.compactSubAgents?.() ?? false,
             skills,
             terminal,
@@ -655,9 +656,9 @@ export class RunLoop {
             // The user's question stays whole; what earlier researchers found gives way first in a small context window.
             context: [
               { name: "the user's question", priority: 95, text: researchPurpose(task.instructions, asked) },
-              // The form of the report, the same for every researcher (coordinator/brief.ts). Not for one that answers
-              // per file: its form is its own.
-              ...(batchFilesOf(task.instructions) ? [] : [{ name: BRIEF_NOTE, priority: 93, text: briefOf("find-out") }]),
+              // The brief of a research task, the same for every researcher (coordinator/brief.ts). Not for one that
+              // answers per file: its form is its own.
+              ...(batchFilesOf(task.instructions) ? [] : [{ name: BRIEF_NOTE, priority: 93, text: briefOf("research") }]),
               ...(learned ? [{ name: "what earlier researchers found", priority: 40, text: untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) }] : []),
             ],
             exampleCommand,

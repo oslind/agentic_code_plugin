@@ -8,7 +8,7 @@ import { OverlayFiles, pendingBase } from "../changes/overlay";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { CommandSink } from "../checks/commandTerminal";
 import { safeFileName, untrustedSection } from "../context/untrusted";
-import { addedAsAsked, AddedFailures, draftsForReview, oneExtractionFact, ReviewSkip, ReviewVerdict } from "./review";
+import { addedAsAsked, AddedFailures, draftsForReview, ReviewSkip, ReviewVerdict } from "./review";
 import { acceptanceNote, ACCEPTANCE_TIMEOUT_MS, checkOutput, checksForTask, passes, unmetNote, uselessAfter } from "./acceptance";
 import { CheckConfig, CheckResult, runAllChecks } from "../checks/runner";
 import { asksToFixFailures, failedBefore, missingNames, pinsOldValue, splitFailures, withAssertNotes } from "../checks/failures";
@@ -588,13 +588,14 @@ export class Orchestrator {
       const shared = texts && prose ? writtenByOthers(fresh, texts, run.changes) : undefined;
       if (shared) note!.push(shared);
       // The brief of its kind of task (coordinator/brief.ts): the extension's own fixed text, right after the task.
-      // It outranks the survey and the reports: how to do the work is the last thing to leave a small window.
+      // It outranks the survey and the reports: how to do the work and how to report it is the last thing to leave
+      // a small window.
+      const kind = kindOf(fresh);
       if (note) {
-        const kind = kindOf(fresh);
-        await this.log("brief", `Brief for a task of the kind ${kind}${fresh.kind && fresh.kind !== kind ? ` (planned as ${fresh.kind}, which its files do not allow)` : fresh.kind ? "" : " (no kind planned: by its files)"}`, task.id, { kind, planned: fresh.kind });
+        await this.log("brief", `Brief for a ${kind} task`, task.id, { kind });
         // Right after the task, or after the user's own message where a document's writer is given that.
         const at = note.findIndex((n) => n.name === "the user's own message") + 1;
-        note.splice(at, 0, { name: BRIEF_NOTE, priority: 93, text: briefOf(kind, { check: await this.testCommand(), roomLines: roomLines(targetRoom(this.o.provider.contextWindow)) }) });
+        note.splice(at, 0, { name: BRIEF_NOTE, priority: 93, text: briefOf(kind, { check: await this.testCommand() }) });
       }
       // A document that has text already is read to its writer before the first step: that much less of the
       // window is the first message's, so that the reply keeps its room.
@@ -650,6 +651,7 @@ export class Orchestrator {
         terminal: this.o.terminal,
         task,
         context: note,
+        briefed: note ? kind : undefined,
         headShare,
         targets: place?.targets,
         checks: this.o.checks,
@@ -677,11 +679,7 @@ export class Orchestrator {
             const mine = overlay.pending(task.id);
             // A drafted document's file paths, looked up in the project with every draft in it.
             const noted = mine.some((c) => writesDocumentsOnly([c.path])) ? pathHints(pathsNotThere(mine, await overlay.listFiles("**", 5000).catch(() => []))) : [];
-            const words = `${task.title}\n${task.instructions}`;
-            const asked = addedAsAsked(words, mine);
-            // One extraction makes one new function (its brief): the others its text names are left by rule.
-            const left = kindOf(task) === "extract-function" && asked.length ? namesNotInFiles(words, new Map(mine.map((c) => [c.path, c.proposed]))).slice(0, 8) : [];
-            return this.o.reviewResult!(task, summary, draftsForReview(mine, undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(mine, (p) => overlay.readFile(p)), noted, asked, left.length ? [oneExtractionFact(left)] : []), signal, skip, mine, added);
+            return this.o.reviewResult!(task, summary, draftsForReview(mine, undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(mine, (p) => overlay.readFile(p)), noted, addedAsAsked(`${task.title}\n${task.instructions}`, mine)), signal, skip, mine, added);
           }),
         doneWhen: mine.length ? doneWhen : undefined,
         draftsNow: () => overlay.pending(task.id),

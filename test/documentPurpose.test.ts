@@ -261,11 +261,11 @@ describe("a sub-agent that writes a document", () => {
   it("says nothing when the run has no words of the user's, or when the task holds them already", async () => {
     const none = await firstMessages([report], 8192, undefined, false);
     // The task, then the brief of its kind (the extension's fixed text), and nothing of a user's message.
-    expect(none.seen.get("Write ANALYSIS.md report")!.first).toBe(`Task: Write ANALYSIS.md report\n\n${report.instructions}\n\n${briefOf("write-document")}`);
+    expect(none.seen.get("Write ANALYSIS.md report")!.first).toBe(`Task: Write ANALYSIS.md report\n\n${report.instructions}\n\n${briefOf("write")}`);
     await fs.rm(path.join(base, "state"), { recursive: true, force: true });
     const own: NewTask = { id: "notes", title: "Write NOTES.md", instructions: "Write NOTES.md with one line per module.", fileScope: ["NOTES.md"], dependsOn: [] };
     const same = await firstMessages([own], 8192, "Write NOTES.md with one line per module.", false);
-    expect(same.seen.get("Write NOTES.md")!.first).toBe(`Task: Write NOTES.md\n\nWrite NOTES.md with one line per module.\n\n${briefOf("write-document")}`);
+    expect(same.seen.get("Write NOTES.md")!.first).toBe(`Task: Write NOTES.md\n\nWrite NOTES.md with one line per module.\n\n${briefOf("write")}`);
   });
 
   it("gives a long message its start only, a quarter of the first message's usual share at most", async () => {
