@@ -144,9 +144,9 @@ export interface PendingChange {
   under?: PendingChange;
   /**
    * Set on a rejected draft that the run took back itself, not the user. "task_failed": its sub-agent's task failed,
-   * so the draft was never checked or reviewed. "tests_failed": with the drafts of the fix-up rounds the project's
-   * tests failed in ways they did not before those rounds, and no round was left to repair it (chat/verifier.ts,
-   * takeBackWhatBrokeTheTests). Either way it is out of the copy later tasks and checks work in, and out of
+   * so the draft was never checked or reviewed. "tests_failed": where the run ended and no round was left to repair
+   * it, the project's tests failed more with the fix-up rounds' drafts than before them, or no test passed any more
+   * with a draft that no review accepted (chat/verifier.ts, takeBackWhatBrokeTheTests). Either way it is out of the copy later tasks and checks work in, and out of
    * "Accept all".
    */
   setAside?: SetAsideReason;

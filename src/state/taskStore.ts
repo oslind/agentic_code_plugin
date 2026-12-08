@@ -317,8 +317,8 @@ export class TaskStore {
    * A draft of another sub-agent that already took this task's draft in (combinedWith) is left as it is: the
    * auto-approve switches hold it, because this task never passed a review. Resolves the paths set aside.
    *
-   * `why` "tests_failed": the task did not fail, but the project's tests fail with the fix-up rounds' drafts in ways
-   * they did not before them, and no round is left (the verifier decides that, and says so in the chat).
+   * `why` "tests_failed": the task did not fail, but where the run ended the project's tests fail with its drafts in
+   * ways they do not fail without them, and no round is left (the verifier decides that, and says so in the chat).
    */
   setAsideDrafts(runId: string, taskId: string, why: SetAsideReason = "task_failed"): Promise<string[]> {
     return this.lock.run(async () => {

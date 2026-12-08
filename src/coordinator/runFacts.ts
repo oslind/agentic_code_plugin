@@ -264,7 +264,7 @@ export interface RunFacts {
   files: (ChangeFact & { state: string })[];
   /** Files whose drafts were taken back because their task failed. */
   setAside: string[];
-  /** Files whose drafts were taken back because the project's tests failed with the fix-up rounds' drafts; left out when there are none. */
+  /** Files whose drafts were taken back where the run ended, because the project's tests failed with them (verifier.ts, takeBackWhatBrokeTheTests); left out when there are none. */
   testsFailed?: string[];
   commands: CommandFact[];
   /** How many command lines are left out because only a failed task ran them, with drafts that were taken back; left out when none. */

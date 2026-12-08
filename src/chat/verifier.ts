@@ -155,13 +155,39 @@ export function failsMoreThan(now: CheckResult[], ref: CheckResult[]): FailsMore
 }
 
 /**
- * The sets of tasks whose waiting drafts are tried without, one after the other, each holding the ones before it:
- * first the tasks of the fix-up rounds whose review did not accept their result (`refused`), then round by round
- * from the newest back to the first. A refused draft of an older round is tried before a newer round's accepted
- * drafts, which worked in the copy it was in. Only tasks with a draft that waits, or one under a draft that waits.
- * The last set is every such task of the fix-up rounds: the drafts as they were before those rounds.
+ * Which commands no longer get one test to pass on one state of the drafts where some passed on another (`ref`),
+ * by the runner's own count (passedCount): the project cannot be loaded, or every test fails. A run that prints no
+ * count where the other counted passing tests got as far as none. This is narrower than failsMoreThan on purpose:
+ * a draft that makes a test fail on a comparison of values can be the change the user asked for under a test that
+ * still pins the old value, and with such a draft the other tests still pass. Nothing where the other run counted
+ * no passing test (a runner that counts nothing cannot tell the two apart).
+ *
+ * Undefined when a command did not run to an end in either state, as in failsMoreThan.
  */
-export function takeBackSteps(changes: PendingChange[] | undefined, fixUps: ReadonlySet<string>[], refused: ReadonlySet<string>): Set<string>[] {
+export function passesNoTestWhere(now: CheckResult[], ref: CheckResult[]): FailsMore[] | undefined {
+  const ended = (r: CheckResult | undefined): r is CheckResult => !!r && !r.skipped && !r.timedOut && !r.notFound;
+  if (!now.length) return undefined;
+  const out: FailsMore[] = [];
+  for (const n of now) {
+    const r = ref.find((x) => x.name === n.name);
+    if (!ended(n) || !ended(r)) return undefined;
+    if (n.passed) continue;
+    const text = n.compare ?? n.output;
+    const then = passedCount(r.compare ?? r.output);
+    if (then && !passedCount(text)) out.push({ name: n.name, lines: splitFailures(text, r).added, passed: [then, 0] });
+  }
+  return out;
+}
+
+/**
+ * The sets of tasks whose waiting drafts are tried without, one after the other, each holding the ones before it.
+ * For the fix-up rounds: first their tasks whose result no review accepted (`refused`), then round by round from
+ * the newest back to the first; a refused draft of an older round is tried before a newer round's accepted drafts,
+ * which worked in the copy it was in. `oneByOne` are tasks tried one at a time, in the order given, after the
+ * refused fix-up tasks and before the rounds (used alone for the drafts no review accepted, the newest first).
+ * Only tasks with a draft that waits, or one under a draft that waits. The last set is every such task.
+ */
+export function takeBackSteps(changes: PendingChange[] | undefined, fixUps: ReadonlySet<string>[], refused: ReadonlySet<string>, oneByOne: readonly string[] = []): Set<string>[] {
   const drafted = new Set<string>();
   for (const c of changes ?? []) {
     if (c.status !== "pending") continue;
@@ -170,7 +196,7 @@ export function takeBackSteps(changes: PendingChange[] | undefined, fixUps: Read
   const rounds = [...fixUps].reverse().map((round) => [...round].filter((id) => drafted.has(id)));
   const steps: Set<string>[] = [];
   const gone = new Set<string>();
-  for (const part of [rounds.flat().filter((id) => refused.has(id)), ...rounds]) {
+  for (const part of [rounds.flat().filter((id) => refused.has(id)), ...oneByOne.filter((id) => drafted.has(id)).map((id) => [id]), ...rounds]) {
     const more = part.filter((id) => !gone.has(id));
     if (!more.length) continue;
     for (const id of more) gone.add(id);
@@ -397,22 +423,23 @@ export class Verifier {
       this.s.abort = abort;
       this.s.runningRunId = undefined;
       try {
-        // A run must not end on fix-up drafts that leave the project's tests failing in ways they did not before the
-        // fix-up rounds (takeBackWhatBrokeTheTests). When no round can follow this verification, that is looked at
-        // first, so the verification reads what is left. Where the run turns out to end here for another reason,
-        // it is looked at then, and if drafts were taken back the work is verified once more, so that what is said
-        // last is about the drafts that are left.
+        // A run must not end on drafts that broke the project's tests: fix-up rounds' drafts with which they fail more
+        // than before those rounds, and drafts no review accepted with which no test passes (takeBackWhatBrokeTheTests).
+        // When no round can follow this verification, that is looked at first, so the verification reads what is
+        // left. Where the run turns out to end here for another reason, it is looked at then, and if drafts were
+        // taken back the work is verified once more, so that what is said last is about the drafts that are left.
+        // With no fix-up round run and no draft that a review did not accept, nothing is run for it.
         let compared = false;
         const takeBack = () => {
           compared = true;
           return this.takeBackWhatBrokeTheTests(conversationId, workspaceRoot, runId, hooks.checks, rounds, abort.signal);
         };
         const endsOnFewerDrafts = async (): Promise<boolean> => {
-          if (round === 0 || compared || !(await takeBack())) return false;
+          if (compared || !(await takeBack())) return false;
           verification = await this.verifyOnce(conversationId, workspaceRoot, runId, hooks.checks, latest, round, abort.signal);
           return true;
         };
-        if (round > 0 && (round >= maxRounds || this.s.budget.exhausted(runId))) await takeBack();
+        if (round >= maxRounds || this.s.budget.exhausted(runId)) await takeBack();
         verification = await this.verifyOnce(conversationId, workspaceRoot, runId, hooks.checks, latest, round, abort.signal);
         if (verification.verified) return { outcome, verification };
         // Nothing specific to fix: no fix-up tasks are invented, the user reviews the work.
@@ -549,7 +576,7 @@ export class Verifier {
       if (e.message === "accept") accepted.add(e.taskId);
       else accepted.delete(e.taskId);
     }
-    // Tasks none of whose drafts is left because the tests failed with the fix-up rounds' drafts (takeBackWhatBrokeTheTests).
+    // Tasks none of whose drafts is left because the project's tests failed with them where the run ended (takeBackWhatBrokeTheTests).
     const kept = new Set((run.changes ?? []).filter((ch) => ch.status !== "rejected" && ch.status !== "reverted").flatMap((ch) => [ch.taskId, ...(ch.combinedWith ?? [])]));
     const takenBack = new Set((run.changes ?? []).filter((ch) => ch.setAside === "tests_failed" && !kept.has(ch.taskId)).map((ch) => ch.taskId));
     const tasks: VerifyTask[] = run.tasks.map((t) => {
@@ -565,7 +592,7 @@ export class Verifier {
               ? "a task it depends on did not finish"
               : (t.error ?? t.status)
             : takenBack.has(t.id)
-              ? "its drafts were taken back, because with the fix-up rounds' drafts the project's tests failed in ways they did not before those rounds"
+              ? "its drafts were taken back, because the project's tests failed with them in ways they do not fail without them"
               : undefined,
         ...(t.fileScope.length ? { scope: t.fileScope } : {}),
         // Run 8 left this out for tasks that changed nothing (a fix-up for a file that did not exist); such
@@ -860,44 +887,62 @@ export class Verifier {
   }
 
   /**
-   * A fix-up round must not be what leaves the project's tests failing. Before a run ends without "verified", the
-   * project's checks (with none saved, its own test command) run on all waiting drafts together and on the drafts
-   * as they were before the fix-up rounds. When they clearly fail more with the fix-up rounds' drafts than before
-   * them, drafts of those rounds are taken back: first the drafts whose review did not accept them, then round by
-   * round from the newest back to the first, until the commands fail no more than before the fix-up rounds.
-   * Counted from the commands' own output (failsMoreThan) and measured twice; no model call. Nothing is taken back
-   * where the two could not be compared (a command not approved, timed out, or not there).
+   * A run must not end on drafts that broke the project's tests when it has drafts they are not broken with. Before
+   * a run ends without "verified", two things are looked at, each by running the project's checks (with none saved,
+   * its own test command) on copies with different drafts. Counted from the commands' own output and measured
+   * twice; no model call. Nothing is taken back where two states could not be compared (a command not approved,
+   * timed out, or not there). Resolves true when drafts were taken back.
    *
-   * Comparison attempt 5 (tomlkit, 2026-12-08): after the plan's own tasks, 801 of 802 tests passed. The second
-   * fix-up round left a container.py draft that did not parse, which its review had refused three times by rule,
-   * and a parser.py draft that broke 114 tests and was accepted by reading, because with the first one in the
-   * shared copy its own test run "failed the way it failed before". No round was left; the run ended "not verified"
-   * with both drafts waiting, and with them nothing of the project could be imported.
+   * 1. The fix-up rounds (comparison attempt 5, tomlkit, 2026-12-08): after the plan's own tasks, 801 of 802 tests
+   *    passed. The second fix-up round left a container.py draft that did not parse, which its review had refused
+   *    three times by rule, and a parser.py draft that broke 114 tests and was accepted by reading, because with the
+   *    first one in the shared copy its own test run "failed the way it failed before". No round was left; the run
+   *    ended "not verified" with both drafts waiting, and with them nothing of the project could be imported.
+   *    When the commands clearly fail more with the fix-up rounds' drafts than on the drafts as they were before
+   *    those rounds (failsMoreThan), drafts of those rounds are taken back: first the ones no review accepted, then
+   *    round by round from the newest, until the commands fail no more than before the rounds.
+   *
+   * 2. Drafts that no review accepted, of any round (comparison attempt 7, the same day): the draft that did not
+   *    parse was the plan's own (container.py, refused by its review), so the tests failed before the fix-up round
+   *    as much as after it and nothing was taken back. The run ended at its model-call limit with that draft, and a
+   *    cut-off fix-up task's on top of it, waiting; nothing of the project could be imported. When no test passes
+   *    any more with all drafts, and some do without the drafts that no review accepted (passesNoTestWhere), those
+   *    are taken back one task at a time, the newest first, until tests pass again. Only that: a refused draft
+   *    with which some tests fail and the others pass stays for the user, because it can be the change they asked
+   *    for under a test that still pins the old value (runs 16 and 17, old-test-pins-value).
+   *
+   * In both, a task tried on the way whose drafts turn out not to matter keeps them.
    *
    * Only where the run ends: while a round is left, a failure the drafts cause is diagnosed and repaired on top of
-   * them, and a test that fails because it pins a value the user asked to change is the next round's to update
-   * (runs 16 and 17, old-test-pins-value). Only drafts that wait: an accepted draft is in the project already.
-   * Resolves true when drafts were taken back.
+   * them. Only drafts that wait: an accepted draft is in the project already. A draft of the plan's own round that
+   * its review accepted is never taken back, and with review switched off none of that round is.
    */
   async takeBackWhatBrokeTheTests(conversationId: string, workspaceRoot: string, runId: string, checks: CheckConfig[], rounds: ReadonlySet<string>[], signal: AbortSignal): Promise<boolean> {
-    if (rounds.length < 2) return false;
+    if (!rounds.length) return false;
     try {
-      const run = await this.tasks.load(runId);
-      // The tasks whose latest review did not accept their result.
+      const first = await this.tasks.load(runId);
+      // The tasks whose result no review accepted: the latest review sent it back, did not accept it or could not
+      // be made, or the run cut the task off (its model-call limit), so nothing checked or reviewed what it drafted.
       const refused = new Set<string>();
-      for (const e of await this.tasks.readLog(runId).catch(() => [])) {
+      const reviewedAt = new Map<string, number>();
+      for (const [i, e] of (await this.tasks.readLog(runId).catch(() => [])).entries()) {
         if (e.type !== "coordinator_review" || !e.taskId) continue;
-        if (e.message === "not_accepted") refused.add(e.taskId);
-        else refused.delete(e.taskId);
+        reviewedAt.set(e.taskId, i);
+        if (e.message === "accept") refused.delete(e.taskId);
+        else refused.add(e.taskId);
       }
-      const steps = takeBackSteps(run.changes, rounds.slice(1), refused);
-      if (!steps.length) return false;
+      const cutOff = new Set(first.tasks.filter((t) => t.status === "cancelled").map((t) => t.id));
+      for (const id of cutOff) refused.add(id);
+      // The newest first: a task that was cut off is the newest, then by the latest review.
+      const at = (id: string) => (cutOff.has(id) ? Number.MAX_SAFE_INTEGER : (reviewedAt.get(id) ?? -1));
+      const newestFirst = [...refused].sort((a, b) => at(b) - at(a));
+      if (!takeBackSteps(first.changes, rounds.slice(1), refused).length && !takeBackSteps(first.changes, [], refused, newestFirst).length) return false;
+
       const root = await this.host.openFolder(workspaceRoot);
       if (!root) return false;
       const test = checks.length ? undefined : await this.testCommand(workspaceRoot);
       const commands: CheckConfig[] = checks.length ? checks : test ? [{ name: "tests", command: test }] : [];
       if (!commands.length) return false;
-      const all = pendingBase(run.changes);
       const trusted = new Set(checks.map((c) => c.command));
       // Each copy is asked about with the drafts it holds: an approval for a command holds only for the drafts it was
       // given for (second audit of 0.7.0, F2), and a copy here can hold a draft that waited before a fix-up round's
@@ -906,9 +951,8 @@ export class Verifier {
       const earlier = this.comparedApproved.get(runId) ?? new Map<string, string>();
       this.comparedApproved.set(runId, earlier);
       let copies = 0;
-      const measure = async (state: Map<string, string>, where: string): Promise<CheckResult[]> => {
+      const measure = async (state: Map<string, string>, whole: boolean, where: string): Promise<CheckResult[]> => {
         const drafts = draftsOf(state);
-        const whole = state === all;
         const approve = async (check: CheckConfig) => {
           if (whole && earlier.get(check.command) === drafts.fingerprint) return true;
           const ok = await this.approveVerifyCheck(conversationId, runId, check, trusted, drafts, { where });
@@ -924,56 +968,137 @@ export class Verifier {
           await scratch.remove().catch(() => undefined);
         }
       };
-      const WHY = "to see whether the fix-up rounds left it failing in ways it did not fail before them";
-      this.s.busy = "Coordinator is comparing the tests with and without the fix-up rounds' drafts…";
-      this.s.changed();
-      const now = await measure(all, `on all drafts together, ${WHY}`);
-      // Nothing fails with all drafts (or nothing was allowed to run): there is nothing to compare.
-      if (now.every((r) => r.passed)) return false;
-      const before = await measure(pendingWithout(run.changes, steps.at(-1)!), `on the drafts as they were before the fix-up rounds, ${WHY}`);
-      if (!failsMoreThan(now, before)?.length) return false;
-      // Measured twice before anything is taken back: a test that fails now and then must not cost a round's work.
-      const worse = failsMoreThan(await measure(all, `on all drafts together, ${WHY}`), before);
-      if (!worse?.length) return false;
-      // The fewest drafts to take back: the first set without which the commands fail no more than before the rounds.
-      let gone = steps.at(-1)!;
-      for (const step of steps.slice(0, -1)) {
-        const still = failsMoreThan(await measure(pendingWithout(run.changes, step), `on the drafts without part of the fix-up rounds' drafts, ${WHY}`), before);
-        if (still && !still.length) {
-          gone = step;
-          break;
+
+      /**
+       * One look: the commands on all drafts and without the last of `steps`; when `worseThan` says they are worse
+       * with all drafts (twice), the fewest of the steps' tasks are taken back. Resolves what was taken back and
+       * what was measured, or undefined when nothing was. `known` is a run on all drafts that is still good.
+       */
+      const look = async (
+        steps: Set<string>[],
+        worseThan: (now: CheckResult[], ref: CheckResult[]) => FailsMore[] | undefined,
+        words: { why: string; ref: string; part: string; busy: string },
+        known?: CheckResult[],
+      ): Promise<{ taken: Map<string, string[]>; worse: FailsMore[]; everything: boolean } | { now: CheckResult[] } | undefined> => {
+        if (!steps.length) return undefined;
+        const run = await this.tasks.load(runId);
+        const all = pendingBase(run.changes);
+        this.s.busy = words.busy;
+        this.s.changed();
+        const now = known ?? (await measure(all, true, `on all drafts together, ${words.why}`));
+        // Nothing fails with all drafts (or nothing was allowed to run): there is nothing to compare.
+        if (now.every((r) => r.passed)) return { now };
+        const before = await measure(pendingWithout(run.changes, steps.at(-1)!), false, `${words.ref}, ${words.why}`);
+        if (!worseThan(now, before)?.length) return { now };
+        // Measured twice before anything is taken back: a test that fails now and then must not cost a round's work.
+        const again = await measure(all, true, `on all drafts together, ${words.why}`);
+        const worse = worseThan(again, before);
+        if (!worse?.length) return { now: again };
+        const noWorse = async (without: ReadonlySet<string>): Promise<boolean> => {
+          const still = worseThan(await measure(pendingWithout(run.changes, without), false, `${words.part}, ${words.why}`), before);
+          return !!still && !still.length;
+        };
+        // The first set without which the commands are no worse than without all of them.
+        let reached = steps.length - 1;
+        for (let i = 0; i < steps.length - 1; i++) {
+          if (await noWorse(steps[i]!)) {
+            reached = i;
+            break;
+          }
         }
-      }
-      // A draft under one that is taken back waits again, and is taken back too when it is one of these tasks'.
-      const taken = new Map<string, string[]>();
-      for (let pass = 0; pass < 50; pass++) {
-        const waiting = ((await this.tasks.load(runId)).changes ?? []).filter((c) => c.status === "pending" && gone.has(c.taskId));
-        if (!waiting.length) break;
-        for (const id of new Set(waiting.map((c) => c.taskId))) taken.set(id, [...new Set([...(taken.get(id) ?? []), ...(await this.tasks.setAsideDrafts(runId, id, "tests_failed"))])]);
-      }
-      if (!taken.size) return false;
-      const title = (id: string) => run.tasks.find((t) => t.id === id)?.title ?? id;
-      const files = [...taken.values()].flat();
-      const lines = worse.flatMap((w) => w.lines);
-      const names = worse.map((w) => `\`${commands.find((k) => k.name === w.name)?.command ?? w.name}\``).join(" and ");
-      const one = worse.length === 1;
+        // The fewest drafts to take back: what an earlier step added is kept where the commands are no worse with
+        // it back. The step that made the difference is needed, so it is never tried.
+        let gone = new Set(steps[reached]!);
+        for (let i = reached - 1; i >= 0; i--) {
+          const added = [...steps[i]!].filter((id) => i === 0 || !steps[i - 1]!.has(id));
+          const fewer = new Set([...gone].filter((id) => !added.includes(id)));
+          if (fewer.size && (await noWorse(fewer))) gone = fewer;
+        }
+        // A draft under one that is taken back waits again, and is taken back too when it is one of these tasks'.
+        const taken = new Map<string, string[]>();
+        for (let pass = 0; pass < 50; pass++) {
+          const waiting = ((await this.tasks.load(runId)).changes ?? []).filter((c) => c.status === "pending" && gone.has(c.taskId));
+          if (!waiting.length) break;
+          for (const id of new Set(waiting.map((c) => c.taskId))) taken.set(id, [...new Set([...(taken.get(id) ?? []), ...(await this.tasks.setAsideDrafts(runId, id, "tests_failed"))])]);
+        }
+        return taken.size ? { taken, worse, everything: gone.size === steps.at(-1)!.size } : { now: again };
+      };
+
+      const title = (id: string) => first.tasks.find((t) => t.id === id)?.title ?? id;
+      const END = "Nothing was written to your project. What I took back is under Changes as set aside, and that part of the work is not done.";
+      /** What was measured, in the commands' own numbers and words, and what was taken back, for the chat and the log. */
+      const said = (found: { taken: Map<string, string[]>; worse: FailsMore[] }, counted: (w: FailsMore) => string[]) => {
+        const files = [...found.taken.values()].flat();
+        const lines = found.worse.flatMap((w) => w.lines);
+        const shown = [...found.worse.flatMap(counted).slice(0, 2), ...(lines.length ? [`${lines.length} new failure line${lines.length === 1 ? "" : "s"}, the first: ${toPlainText(lines[0]!).replace(/\s+/g, " ").trim().slice(0, 200)}`] : [])].join("; ");
+        return {
+          files,
+          shown,
+          one: found.worse.length === 1,
+          names: found.worse.map((w) => `\`${commands.find((k) => k.name === w.name)?.command ?? w.name}\``).join(" and "),
+          list: [...found.taken].map(([id, f]) => `"${title(id)}" (${f.map(safeFileName).join(", ")})`).join("; "),
+          plain: [...found.taken].map(([id, f]) => `"${title(id)}" (${f.join(", ")})`).join("; "),
+          these: files.length === 1 ? "this draft" : "these drafts",
+          them: files.length === 1 ? "it" : "them",
+          data: { tasks: [...found.taken.keys()], files, commands: found.worse.map((w) => ({ name: w.name, added: w.lines.length, ...(w.passed ? { passed: w.passed } : {}) })) },
+        };
+      };
+      let took = false;
+      let known: CheckResult[] | undefined;
+
+      // 1. The fix-up rounds' drafts, against the drafts as they were before those rounds.
       const fixUps = rounds.length > 2 ? "the fix-up rounds" : "the fix-up round";
-      // What was measured, in the commands' own numbers and words.
-      const counted = worse.flatMap((w) => (w.passed ? [`${w.passed[1]} test${w.passed[1] === 1 ? "" : "s"} pass${w.passed[1] === 1 ? "es" : ""}, ${w.passed[0]} did before`] : []));
-      const shown = [...counted.slice(0, 2), ...(lines.length ? [`${lines.length} new failure line${lines.length === 1 ? "" : "s"}, the first: ${toPlainText(lines[0]!).replace(/\s+/g, " ").trim().slice(0, 200)}`] : [])].join("; ");
-      await this.tasks.log({ runId, type: "fixups_taken_back", message: files.join(", "), data: { tasks: [...taken.keys()], files, commands: worse.map((w) => ({ name: w.name, added: w.lines.length, ...(w.passed ? { passed: w.passed } : {}) })), copies } }).catch(() => undefined);
-      this.host.log("info", `${names} fail${one ? "s" : ""} more with the drafts of ${fixUps} than before${shown ? ` (${shown})` : ""}. Taken back: ${[...taken].map(([id, f]) => `"${title(id)}" (${f.join(", ")})`).join("; ")}.`);
-      await this.s.append(conversationId, {
-        author: "coordinator",
-        runId,
-        tone: "warning",
-        tag: "set aside",
-        text: `With the drafts of ${fixUps}, ${names} fail${one ? "s" : ""} in ways ${one ? "it" : "they"} did not before ${rounds.length > 2 ? "those rounds" : "that round"}${shown ? ` (${shown})` : ""}. No further fix-up round follows, so I took back ${files.length === 1 ? "this draft" : "these drafts"}: ${[...taken].map(([id, f]) => `"${title(id)}" (${f.map(safeFileName).join(", ")})`).join("; ")}. Without ${files.length === 1 ? "it" : "them"}, ${one ? "the command fails" : "the commands fail"} no more than before ${fixUps}${gone !== steps.at(-1) ? `; the other drafts of ${fixUps} are kept` : ""}. Nothing was written to your project. What I took back is under Changes as set aside, and that part of the work is not done.`,
+      const WHY = "to see whether the fix-up rounds left it failing in ways it did not fail before them";
+      const byRounds = await look(takeBackSteps(first.changes, rounds.slice(1), refused), failsMoreThan, {
+        why: WHY,
+        ref: "on the drafts as they were before the fix-up rounds",
+        part: "on the drafts without part of the fix-up rounds' drafts",
+        busy: "Coordinator is comparing the tests with and without the fix-up rounds' drafts…",
       });
-      return true;
+      if (byRounds && "taken" in byRounds) {
+        took = true;
+        const t = said(byRounds, (w) => (w.passed ? [`${w.passed[1]} test${w.passed[1] === 1 ? "" : "s"} pass${w.passed[1] === 1 ? "es" : ""}, ${w.passed[0]} did before`] : []));
+        await this.tasks.log({ runId, type: "fixups_taken_back", message: t.files.join(", "), data: { ...t.data, copies } }).catch(() => undefined);
+        this.host.log("info", `${t.names} fail${t.one ? "s" : ""} more with the drafts of ${fixUps} than before${t.shown ? ` (${t.shown})` : ""}. Taken back: ${t.plain}.`);
+        await this.s.append(conversationId, {
+          author: "coordinator",
+          runId,
+          tone: "warning",
+          tag: "set aside",
+          text: `With the drafts of ${fixUps}, ${t.names} fail${t.one ? "s" : ""} in ways ${t.one ? "it" : "they"} did not before ${rounds.length > 2 ? "those rounds" : "that round"}${t.shown ? ` (${t.shown})` : ""}. No further fix-up round follows, so I took back ${t.these}: ${t.list}. Without ${t.them}, ${t.one ? "the command fails" : "the commands fail"} no more than before ${fixUps}${byRounds.everything ? "" : `; the other drafts of ${fixUps} are kept`}. ${END}`,
+        });
+      } else if (byRounds) known = byRounds.now;
+
+      // 2. The drafts no review accepted, of any round, that are still waiting: with them no test passes any more.
+      const left = await this.tasks.load(runId);
+      const unaccepted = await look(
+        takeBackSteps(left.changes, [], refused, newestFirst),
+        passesNoTestWhere,
+        {
+          why: "to see whether drafts that no review accepted are why no test passes any more",
+          ref: "on the drafts without those that no review accepted",
+          part: "on the drafts without part of those that no review accepted",
+          busy: "Coordinator is comparing the tests with and without the drafts that no review accepted…",
+        },
+        known,
+      );
+      if (unaccepted && "taken" in unaccepted) {
+        took = true;
+        const t = said(unaccepted, (w) => (w.passed ? [`${w.passed[0]} test${w.passed[0] === 1 ? "" : "s"} pass${w.passed[0] === 1 ? "es" : ""} without them`] : []));
+        await this.tasks.log({ runId, type: "unaccepted_taken_back", message: t.files.join(", "), data: { ...t.data, copies } }).catch(() => undefined);
+        this.host.log("info", `No test of ${t.names} passes with all drafts, and some do without the drafts that no review accepted${t.shown ? ` (${t.shown})` : ""}. Taken back: ${t.plain}.`);
+        await this.s.append(conversationId, {
+          author: "coordinator",
+          runId,
+          tone: "warning",
+          tag: "set aside",
+          text: `With all drafts together, no test of ${t.names} passes any more, and without the drafts that no review accepted some do${t.shown ? ` (${t.shown})` : ""}. No further fix-up round follows, so I took back ${t.these}: ${t.list}. Without ${t.them}, tests pass again${unaccepted.everything ? "" : "; the other drafts that no review accepted are kept"}. ${END}`,
+        });
+      }
+      return took;
     } catch (err) {
       if (signal.aborted) throw err;
-      this.host.log("warn", `Could not compare the tests with and without the fix-up rounds' drafts: ${(err as Error).message}`);
+      this.host.log("warn", `Could not compare the tests with and without the drafts that may have broken them: ${(err as Error).message}`);
       return false;
     }
   }

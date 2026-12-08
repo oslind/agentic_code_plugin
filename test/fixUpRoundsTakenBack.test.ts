@@ -6,6 +6,13 @@
  *
  * Where a run ends without "verified", the project's tests run on all drafts and on the drafts as they were before
  * the fix-up rounds, and drafts of those rounds are taken back when they are what makes the tests fail.
+ *
+ * Comparison attempt 7 (the same task, 2026-12-08): the draft that did not parse was the plan's own (container.py,
+ * refused by its review), so the tests failed before the fix-up round as much as after it and nothing was taken
+ * back; the run ended at its model-call limit with that draft, and a cut-off fix-up task's on top of it, waiting.
+ * A draft that no review accepted, of any round, is taken back where the run ends when no test passes any more
+ * with it and some do without it. One a review accepted never is, and neither is a refused draft with which some
+ * tests fail and the others pass (it can be the change the user asked for under a test that pins the old value).
  */
 import { promises as fs } from "fs";
 import * as os from "os";
@@ -17,7 +24,7 @@ import { describeOutcome } from "../src/chat/outcome";
 import { withNoChangeNotice, withRejectedNotice } from "../src/chat/runLoop";
 import { ChatSession } from "../src/chat/session";
 import { buildRunSummaryMessages } from "../src/chat/synthesis";
-import { failsMoreThan, runOnCopy, takeBackSteps, Verifier } from "../src/chat/verifier";
+import { failsMoreThan, passesNoTestWhere, runOnCopy, takeBackSteps, Verifier } from "../src/chat/verifier";
 import { passedCount } from "../src/checks/failures";
 import { CheckResult } from "../src/checks/runner";
 import { measureRun, runFactsText } from "../src/coordinator/runFacts";
@@ -57,6 +64,17 @@ describe("the order drafts of fix-up rounds are tried without", () => {
     expect(steps.map((s) => [...s].sort())).toEqual([["f2", "f4"], ["f2", "f3", "f4"], ["f1", "f2", "f3", "f4"]]);
     // With none refused: the newest round, then the one before it.
     expect(takeBackSteps(changes, [new Set(["f1", "f2"]), new Set(["f3", "f4"])], new Set(["t1"])).map((s) => [...s].sort())).toEqual([["f3", "f4"], ["f1", "f2", "f3", "f4"]]);
+  });
+
+  it("tries the tasks named one at a time, in the order given, after the refused fix-up drafts and before the fix-up rounds", () => {
+    const more = [...changes, draft("e.js", "t2", "u"), draft("g.js", "t3", "s")];
+    const steps = takeBackSteps(more, [new Set(["f1", "f2"]), new Set(["f3", "f4"])], new Set(["f4", "t2", "t3"]), ["t3", "t2", "t9"]);
+    expect(steps.map((s) => [...s].sort())).toEqual([["f4"], ["f4", "t3"], ["f4", "t2", "t3"], ["f3", "f4", "t2", "t3"], ["f1", "f2", "f3", "f4", "t2", "t3"]]);
+    // With no fix-up round: only those tasks, and none without a draft.
+    expect(takeBackSteps(more, [], new Set(["t2"]), ["t2"]).map((s) => [...s])).toEqual([["t2"]]);
+    expect(takeBackSteps(more, [], new Set(["t9"]), ["t9"])).toEqual([]);
+    // A draft that waits under a fix-up draft counts: f1's is under f3's.
+    expect(takeBackSteps(more, [], new Set(["f1"]), ["f1"]).map((s) => [...s])).toEqual([["f1"]]);
   });
 
   it("names only tasks with a draft that waits, and has one step for a round whose drafts were all refused or all accepted", () => {
@@ -106,6 +124,38 @@ describe("whether a command fails in ways it did not on other drafts", () => {
     expect(failsMoreThan([ran("tests", false, "FAIL x")], [{ ...ran("tests", false), timedOut: true }])).toBeUndefined();
     expect(failsMoreThan([ran("tests", false, "FAIL x")], [])).toBeUndefined();
     expect(failsMoreThan([], [])).toBeUndefined();
+  });
+});
+
+describe("whether a command no longer gets one test to pass", () => {
+  const ran = (name: string, passed: boolean, output = ""): CheckResult => ({ name, passed, output, durationMs: 1 });
+  const fine = ran("tests", true, "=== 801 passed, 1 skipped in 9.1s ===");
+  const oneFails = ran("tests", false, "FAILED tests/test_api.py::test_old - AssertionError\n=== 1 failed, 800 passed in 9.1s ===");
+  const nothing = ran("tests", false, "ERROR tests/test_api.py - IndentationError: unexpected indent\n=== 11 errors in 0.33s ===");
+
+  it("says so when nothing can be loaded, or every test fails, where tests passed on the other drafts", () => {
+    expect(passesNoTestWhere([nothing], [fine])).toEqual([{ name: "tests", lines: ["ERROR tests/test_api.py - IndentationError: unexpected indent"], passed: [801, 0] }]);
+    expect(passesNoTestWhere([nothing], [oneFails])).toMatchObject([{ passed: [800, 0] }]);
+    expect(passesNoTestWhere([ran("tests", false, "FAILED a\nFAILED b\n=== 2 failed, 0 passed ===")], [fine])).toMatchObject([{ passed: [801, 0] }]);
+  });
+
+  it("says no while some tests pass, however many fail (a test that pins an old value is one of those)", () => {
+    expect(passesNoTestWhere([oneFails], [fine])).toEqual([]);
+    expect(passesNoTestWhere([ran("tests", false, "=== 700 failed, 101 passed ===")], [fine])).toEqual([]);
+    expect(passesNoTestWhere([fine], [nothing])).toEqual([]);
+  });
+
+  it("says no where the other drafts got no test to pass either, or the runner counts nothing", () => {
+    expect(passesNoTestWhere([nothing], [nothing])).toEqual([]);
+    expect(passesNoTestWhere([ran("tests", false, "SyntaxError: bad")], [ran("tests", true, "ok")])).toEqual([]);
+    expect(passesNoTestWhere([ran("tests", false, "FAIL a.v is 1")], [ran("tests", false, "FAIL old")])).toEqual([]);
+  });
+
+  it("says nothing when a command did not run to an end either way", () => {
+    expect(passesNoTestWhere([{ ...nothing, timedOut: true }], [fine])).toBeUndefined();
+    expect(passesNoTestWhere([nothing], [{ ...fine, skipped: true }])).toBeUndefined();
+    expect(passesNoTestWhere([nothing], [])).toBeUndefined();
+    expect(passesNoTestWhere([], [])).toBeUndefined();
   });
 });
 
@@ -163,7 +213,7 @@ afterEach(async () => {
   if (tmp) await fs.rm(tmp, { recursive: true, force: true });
 });
 
-async function project(changes: PendingChange[], opts: { refused?: string[]; allow?: boolean; test?: string } = {}) {
+async function project(changes: PendingChange[], opts: { refused?: string[]; accepted?: string[]; cancelled?: string[]; allow?: boolean; test?: string } = {}) {
   tmp = await fs.mkdtemp(path.join(os.tmpdir(), "rounds-"));
   const root = path.join(tmp, "project");
   await fs.mkdir(root);
@@ -172,12 +222,15 @@ async function project(changes: PendingChange[], opts: { refused?: string[]; all
   await fs.writeFile(path.join(root, "b.js"), B);
   const tasks = new TaskStore(path.join(tmp, "state"));
   const run = await tasks.createRun("refactor", root);
-  await tasks.addTasks(run.id, ["t1", "f1", "f2"].map((id) => ({ id, title: `Task ${id}`, instructions: "", fileScope: [], dependsOn: [] })));
+  await tasks.addTasks(run.id, ["t1", "t2", "t3", "f1", "f2"].map((id) => ({ id, title: `Task ${id}`, instructions: "", fileScope: [], dependsOn: [] })));
   await tasks.addChanges(run.id, []);
   const made = await tasks.load(run.id);
   made.changes = changes;
   await tasks.save(made);
+  for (const id of opts.accepted ?? []) await tasks.log({ runId: run.id, taskId: id, type: "coordinator_review", message: "accept" });
+  // In the order given: the last one named is the newest review.
   for (const id of opts.refused ?? []) await tasks.log({ runId: run.id, taskId: id, type: "coordinator_review", message: "not_accepted", data: { byRule: true } });
+  for (const id of opts.cancelled ?? []) await tasks.setStatus(run.id, id, "cancelled", "Cancelled");
   const appended: { tag?: string; tone?: string; text: string }[] = [];
   const asked: string[] = [];
   const allow = opts.allow ?? true;
@@ -285,12 +338,18 @@ describe("a run that ends on fix-up drafts the tests fail with (comparison attem
     expect((await p.pending()).sort()).toEqual(["a.js:t1", "c.js:f1"]);
   });
 
-  it("does not touch the plan's own drafts, however the tests end", async () => {
-    const p = await project([draft("a.js", "t1", "module.exports = { v: 7 };\n", A)], { refused: ["t1"] });
-    expect(await p.takeBack([["t1"]])).toBe(false);
-    expect(await p.takeBack([["t1"], ["f1"]])).toBe(false);
-    expect(await p.pending()).toEqual(["a.js:t1"]);
-    expect(p.asked).toEqual([]);
+  it("does not touch a draft of the plan's own round that a review accepted or that had no review, however the tests end", async () => {
+    // No review at all (review switched off): nothing is a candidate, and nothing is run.
+    const off = await project([draft("a.js", "t1", "module.exports = { v: 7 };\n", A)]);
+    expect(await off.takeBack([["t1"]])).toBe(false);
+    expect(await off.takeBack([["t1"], ["f1"]])).toBe(false);
+    expect(await off.pending()).toEqual(["a.js:t1"]);
+    expect(off.asked).toEqual([]);
+    // Accepted by its review, beside a refused draft that changes nothing for the tests: both stay.
+    const p = await project([draft("a.js", "t1", "module.exports = { v: 7 };\n", A), draft("NOTES.md", "t2", "notes\n", null)], { accepted: ["t1"], refused: ["t2"] });
+    expect(await p.takeBack([["t1", "t2"]])).toBe(false);
+    expect((await p.pending()).sort()).toEqual(["NOTES.md:t2", "a.js:t1"]);
+    expect(p.appended).toEqual([]);
   });
 
   it("takes nothing back when the command may not run", async () => {
@@ -303,10 +362,21 @@ describe("a run that ends on fix-up drafts the tests fail with (comparison attem
   it("asks about each copy with the drafts that copy holds", async () => {
     const p = await project([wrong, unparsable], { refused: ["f1"] });
     await p.takeBack();
-    expect(p.asked).toHaveLength(3);
+    // All drafts, the drafts before the round, without the refused one, and with the refused one back (is it needed?).
+    expect(p.asked).toHaveLength(4);
     expect(p.asked[0]).toMatch(/^I'd like to run `node test\.js` on all drafts together, to see whether the fix-up rounds left it failing in ways it did not fail before them\. The copy it runs in holds 2 drafted files/);
     expect(p.asked[1]).toMatch(/on the drafts as they were before the fix-up rounds, .*The copy it runs in holds 1 drafted file /);
     expect(p.asked[2]).toMatch(/on the drafts without part of the fix-up rounds' drafts, .*The copy it runs in holds 1 drafted file /);
+    expect(p.asked[3]).toMatch(/on the drafts without part of the fix-up rounds' drafts, .*The copy it runs in holds 2 drafted files/);
+  });
+
+  it("keeps a refused fix-up draft that changes nothing for the tests when an accepted one of the round is what breaks them", async () => {
+    const harmless = draft("c.js", "f1", "module.exports = {};\n", null);
+    const p = await project([wrong, harmless], { refused: ["f1"], accepted: ["f2"] });
+    expect(await p.takeBack()).toBe(true);
+    expect((await p.pending()).sort()).toEqual(["a.js:t1", "c.js:f1"]);
+    expect(await p.aside()).toEqual(["a.js:f2:tests_failed"]);
+    expect(p.appended[0]!.text).toMatch(/so I took back this draft: "Task f2" \(a\.js\)\. Without it, the command fails no more than before the fix-up round; the other drafts of the fix-up round are kept\./);
   });
 
   it("uses the project's own test command when no check is saved", async () => {
@@ -315,6 +385,99 @@ describe("a run that ends on fix-up drafts the tests fail with (comparison attem
     expect(await p.takeBack(undefined, [])).toBe(true);
     expect(p.appended[0]!.text).toMatch(/`npm test` fails in ways it did not before/);
     expect(await p.pending()).toEqual(["a.js:t1"]);
+  });
+});
+
+describe("a run that ends on a draft no review accepted with which no test passes (comparison attempt 7)", () => {
+  // The plan's own round: an accepted change, a refused draft that cannot be loaded, a refused document.
+  // The runner counts its tests, and the project has one failure of its own.
+  const broken = draft("b.js", "t2", unparsable.proposed, B);
+  const report = draft("ANALYSIS.md", "t3", "# Report\n", null);
+  const counting = { test: COUNTING };
+
+  it("takes back the refused draft when no fix-up round ran, and keeps the other drafts", async () => {
+    const p = await project([planned, broken, report], { ...counting, accepted: ["t1"], refused: ["t3", "t2"] });
+    expect(await p.takeBack([["t1", "t2", "t3"]])).toBe(true);
+    expect((await p.pending()).sort()).toEqual(["ANALYSIS.md:t3", "a.js:t1"]);
+    expect(await p.aside()).toEqual(["b.js:t2:tests_failed"]);
+    expect(p.appended).toHaveLength(1);
+    expect(p.appended[0]).toMatchObject({ tag: "set aside", tone: "warning" });
+    expect(p.appended[0]!.text).toMatch(/^With all drafts together, no test of `node test\.js` passes any more, and without the drafts that no review accepted some do \(2 tests pass without them; \d+ new failure lines?, the first: /);
+    expect(p.appended[0]!.text).toMatch(/No further fix-up round follows, so I took back this draft: "Task t2" \(b\.js\)\. Without it, tests pass again; the other drafts that no review accepted are kept\. Nothing was written to your project\./);
+    expect(p.appended[0]!.text).not.toMatch(/rounds-\d|agentic-scratch/);
+    // The newest refused task was tried first, and it was enough: all drafts (twice, asked once), without all refused, without it.
+    expect(p.asked).toHaveLength(3);
+    expect(p.asked[0]).toMatch(/^I'd like to run `node test\.js` on all drafts together, to see whether drafts that no review accepted are why no test passes any more\. The copy it runs in holds 3 drafted files/);
+    expect(p.asked[1]).toMatch(/on the drafts without those that no review accepted, .*The copy it runs in holds 1 drafted file /);
+    expect(p.asked[2]).toMatch(/on the drafts without part of those that no review accepted, .*The copy it runs in holds 2 drafted files/);
+    const log = await p.tasks.readLog(p.runId);
+    expect(log.find((e) => e.type === "unaccepted_taken_back")!.data).toMatchObject({ tasks: ["t2"], files: ["b.js"], commands: [{ name: "tests", passed: [2, 0] }] });
+    expect(log.some((e) => e.type === "fixups_taken_back")).toBe(false);
+    expect(log.find((e) => e.type === "drafts_set_aside")!.data).toMatchObject({ why: "tests_failed" });
+  });
+
+  it("keeps a refused document that was tried first, when tests pass again with it back", async () => {
+    // The document's review is the newest, so it is tried without first; still no test passes, and b.js follows.
+    const p = await project([planned, broken, report], { ...counting, accepted: ["t1"], refused: ["t2", "t3"] });
+    expect(await p.takeBack([["t1", "t2", "t3"]])).toBe(true);
+    expect((await p.pending()).sort()).toEqual(["ANALYSIS.md:t3", "a.js:t1"]);
+    expect(await p.aside()).toEqual(["b.js:t2:tests_failed"]);
+    expect(p.appended[0]!.text).toMatch(/so I took back this draft: "Task t2" \(b\.js\)\..*the other drafts that no review accepted are kept/);
+    expect(p.asked).toHaveLength(4);
+  });
+
+  it("takes back a cut-off fix-up task's draft and the refused draft under it, and leaves what a review accepted (the run of attempt 7)", async () => {
+    // The fix-up task was cut off at the run's model-call limit with a draft on top of the refused one; neither loads,
+    // so the tests failed before the fix-up round as they do after it.
+    const onTop = draft("b.js", "f1", unparsable.proposed.replace("{", "{ y: 4,"), B, broken);
+    const p = await project([planned, onTop, report], { ...counting, accepted: ["t1"], refused: ["t3", "t2"], cancelled: ["f1"] });
+    expect(await p.takeBack([["t1", "t2", "t3"], ["f1"]])).toBe(true);
+    expect((await p.pending()).sort()).toEqual(["ANALYSIS.md:t3", "a.js:t1"]);
+    expect((await p.aside()).sort()).toEqual(["b.js:f1:tests_failed", "b.js:t2:tests_failed"]);
+    expect(p.appended).toHaveLength(1);
+    expect(p.appended[0]!.text).toMatch(/^With all drafts together, no test of `node test\.js` passes any more, and without the drafts that no review accepted some do \(2 tests pass without them/);
+    expect(p.appended[0]!.text).toMatch(/"Task f1" \(b\.js\)/);
+    expect(p.appended[0]!.text).toMatch(/"Task t2" \(b\.js\)/);
+    expect(p.appended[0]!.text).toMatch(/Without them, tests pass again; the other drafts that no review accepted are kept\./);
+    // All drafts were run once for the fix-up round's look, and that run served the second look.
+    expect(p.asked.filter((t) => /on all drafts together/.test(t))).toHaveLength(1);
+  });
+
+  it("takes back a draft of the plan's own round whose task was cut off before any review", async () => {
+    const p = await project([planned, broken], { ...counting, accepted: ["t1"], cancelled: ["t2"] });
+    expect(await p.takeBack([["t1", "t2"]])).toBe(true);
+    expect(await p.pending()).toEqual(["a.js:t1"]);
+    expect(await p.aside()).toEqual(["b.js:t2:tests_failed"]);
+    expect(p.appended[0]!.text).toMatch(/Without it, tests pass again\. Nothing was written/);
+  });
+
+  it("keeps a refused draft with which some tests fail and the others pass: it can be the asked change under a test that pins the old value", async () => {
+    // a.v is asked to be 7; the old test still wants 1. The review did not accept it (its own test run added a failure).
+    const asked = draft("a.js", "t2", "module.exports = { v: 7 };\n", A);
+    const p = await project([asked, report], { ...counting, refused: ["t3", "t2"] });
+    expect(await p.takeBack([["t2", "t3"]])).toBe(false);
+    expect((await p.pending()).sort()).toEqual(["ANALYSIS.md:t3", "a.js:t2"]);
+    expect(p.appended).toEqual([]);
+    // One run on all drafts, one without the refused ones: some tests pass with them, so nothing more is run.
+    expect(p.asked).toHaveLength(2);
+  });
+
+  it("leaves a refused draft when the tests pass with it, and where the runner counts no passing tests", async () => {
+    const passes = await project([planned, report], { accepted: ["t1"], refused: ["t3"] });
+    expect(await passes.takeBack([["t1", "t3"]])).toBe(false);
+    expect(passes.asked).toHaveLength(1);
+    expect(passes.appended).toEqual([]);
+    // The plain runner prints failures and no count: "nothing passes" cannot be told from "one test fails".
+    const plain = await project([planned, broken], { accepted: ["t1"], refused: ["t2"] });
+    expect(await plain.takeBack([["t1", "t2"]])).toBe(false);
+    expect((await plain.pending()).sort()).toEqual(["a.js:t1", "b.js:t2"]);
+    expect(plain.appended).toEqual([]);
+  });
+
+  it("takes nothing back when the command may not run", async () => {
+    const p = await project([planned, broken], { ...counting, accepted: ["t1"], refused: ["t2"], allow: false });
+    expect(await p.takeBack([["t1", "t2"]])).toBe(false);
+    expect((await p.pending()).sort()).toEqual(["a.js:t1", "b.js:t2"]);
   });
 });
 
@@ -375,16 +538,27 @@ describe("where the verification loop looks at the fix-up rounds' drafts", () =>
     expect(verification!.evidence).toBe("read 3");
   });
 
-  it("verifies once when nothing was taken back, and never looks before a fix-up round has run", async () => {
+  it("verifies once when nothing was taken back, and never looks while a fix-up round can still follow", async () => {
     const early = loop(3, [[{ id: "f1", title: "Fix" }], []], false);
     await early.verifier.verifyUntilDone("c", "/p", "run", { checks: [] } as never, first);
     expect(early.order).toEqual(["verify", "say fix-up 1 of 3", "run", "verify", "compare"]);
+  });
+
+  it("looks where a run ends without a fix-up round too (a draft of the plan's own round that no review accepted)", async () => {
+    // No fix-up task was planned: looked at then, and verified once more on what is left.
     const none = loop(3, [[]], true);
-    await none.verifier.verifyUntilDone("c", "/p", "run", { checks: [] } as never, first);
-    expect(none.order).toEqual(["verify"]);
+    const { verification } = await none.verifier.verifyUntilDone("c", "/p", "run", { checks: [] } as never, first);
+    expect(none.order).toEqual(["verify", "compare", "verify"]);
+    expect(none.rounds).toEqual([[["t1"]]]);
+    expect(verification!.evidence).toBe("read 2");
+    // Fix-up rounds are off: looked at before the only verification.
     const off = loop(0, [], true);
     await off.verifier.verifyUntilDone("c", "/p", "run", { checks: [] } as never, first);
-    expect(off.order).toEqual(["verify", "say not verified"]);
+    expect(off.order).toEqual(["compare", "verify", "say not verified"]);
+    // Nothing taken back: one verification.
+    const kept = loop(3, [[]], false);
+    await kept.verifier.verifyUntilDone("c", "/p", "run", { checks: [] } as never, first);
+    expect(kept.order).toEqual(["verify", "compare"]);
   });
 });
 
@@ -394,7 +568,7 @@ describe("what the user is told about a draft taken back because the tests faile
   it("says why in the chat, and not that the task failed", () => {
     const entry = eventToEntry({ time: "", runId: "r", taskId: "f2", type: "drafts_set_aside", message: "tomlkit/parser.py", data: { files: ["tomlkit/parser.py"], why: "tests_failed" } }, []);
     expect(entry).toMatchObject({ tag: "set aside", tone: "warning" });
-    expect(entry!.text).toMatch(/^My draft of tomlkit\/parser\.py was set aside, because with the drafts of the fix-up rounds the project's tests failed in ways they did not before those rounds/);
+    expect(entry!.text).toMatch(/^My draft of tomlkit\/parser\.py was set aside, because the project's tests failed with it in ways they do not fail without, and no fix-up round was left to repair it\. Nothing was written/);
     expect(entry!.text).not.toMatch(/my task failed/);
   });
 

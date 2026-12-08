@@ -259,7 +259,7 @@ export interface RunSummaryInput {
   /** Drafts of the run by status. Pending drafts are not written yet. */
   /**
    * `setAside`: drafts of a task that failed, taken back by the run (never the user's choice, never in the project).
-   * `testsFailed`: drafts taken back where the run ended, because the project's tests failed with the fix-up rounds' drafts.
+   * `testsFailed`: drafts taken back where the run ended, because the project's tests failed with them (a fix-up round's, or ones no review accepted).
    */
   drafts: { pending: string[]; accepted: string[]; rejected: string[]; setAside?: string[]; testsFailed?: string[] };
   /**

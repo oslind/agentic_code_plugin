@@ -1186,7 +1186,56 @@ describe("ChatController", () => {
       expect(order.slice(0, 2)).toEqual(["verifying", "fix-up 1 of 1"]);
       expect(order.indexOf("set aside")).toBeLessThan(order.lastIndexOf("verifying"));
       expect(entries.filter((e) => e.kind === "command" && e.tag === "check tests").map((e) => e.tone)).toEqual(["success", "success"]);
-      expect(entries.filter((e) => e.tag === "not verified").map((e) => e.text).join("\n")).toMatch(/Finish "Finish API"[^\n]*its drafts were taken back, because with the fix-up rounds' drafts the project's tests failed in ways they did not before those rounds/);
+      expect(entries.filter((e) => e.tag === "not verified").map((e) => e.text).join("\n")).toMatch(/Finish "Finish API"[^\n]*its drafts were taken back, because the project's tests failed with them in ways they do not fail without them/);
+      expect(state.done).not.toMatchObject({ status: "verified" });
+      // The final reply is told the draft is not in the project and why.
+      const last = provider.requests.at(-1)!.messages.map((m) => m.content).join("\n");
+      expect(last).toMatch(/Drafts set aside because the project's tests failed with them and no fix-up round was left \(not in the project, and not waiting for review; that work was not done\): src\/api\.ts/);
+      expect(last).toMatch(/Drafts waiting for the user's review \(not written yet\): src\/model\.ts/);
+    });
+
+    it("takes back a draft of the plan's own round that its review refused and no test passes with, where the run ends (comparison attempt 7)", async () => {
+      const ws = path.join(dir, "ws");
+      await fs.mkdir(ws, { recursive: true });
+      // Gets no test to pass on an API file that cannot be loaded; three pass otherwise.
+      await fs.writeFile(path.join(ws, "check.js"), "const fs = require('fs');\nif (fs.existsSync('src/api.ts') && fs.readFileSync('src/api.ts', 'utf8').includes('broken')) { console.log('FAIL the API cannot be loaded'); process.exit(1); }\nconsole.log('0 failed, 3 passed');\n");
+      const { controller, started, tasks, provider } = setup(
+        [...planReplies(), verdict("not_done", "The model is drafted, but src/api.ts has no route.", ["Add GET /users/:id to src/api.ts."]), finalReply],
+        "act",
+        {
+          workspace: ws,
+          saved: [{ name: "tests", command: "node check.js" }],
+          permissions: { commands: true },
+          verify: true,
+          // No fix-up round can follow, so the run ends on the plan's own drafts.
+          verifyRounds: 0,
+          during: async (_hooks, runId, store) => {
+            // The model's draft is accepted by its review; the API's cannot be loaded, and its review did not accept it.
+            for (const t of (await store.load(runId)).tasks.filter((x) => x.status === "pending")) {
+              const model = t.fileScope[0] === "src/model.ts";
+              await store.setStatus(runId, t.id, "running");
+              await store.addChanges(runId, [{ path: t.fileScope[0]!, taskId: t.id, original: null, proposed: model ? "x\n" : "broken\n", status: "pending" }]);
+              await store.log({ runId, taskId: t.id, type: "coordinator_review", message: model ? "accept" : "not_accepted", data: model ? {} : { feedback: "The file cannot be loaded." } });
+              await store.updateTask(runId, t.id, { summary: "Done." });
+              await store.setStatus(runId, t.id, "done");
+            }
+          },
+        },
+      );
+      await controller.send("add users");
+      expect(started).toHaveLength(1);
+      const run = await tasks.load(started[0]!);
+      expect(run.changes!.map((c) => `${c.path}:${c.status}:${c.setAside ?? ""}`).sort()).toEqual(["src/api.ts:rejected:tests_failed", "src/model.ts:pending:"]);
+      const state = await controller.state();
+      const entries = state.current!.entries;
+      const said = entries.find((e) => e.author === "coordinator" && e.tag === "set aside")!;
+      expect(said.text).toMatch(/^With all drafts together, no test of `node check\.js` passes any more, and without the drafts that no review accepted some do \(3 tests pass without them; 1 new failure line, the first: FAIL the API cannot be loaded\)\. No further fix-up round follows, so I took back this draft: "Add API" \(src\/api\.ts\)\. Without it, tests pass again\. Nothing was written to your project\./);
+      // It is said before the only verification, which runs the check on what is left: it passes there.
+      // (Said twice: by the coordinator, and in the sub-agent's own thread.)
+      const order = entries.map((e) => e.tag).filter((t) => t === "set aside" || t === "verifying");
+      expect(order).toEqual(["set aside", "set aside", "verifying"]);
+      expect(entries.filter((e) => e.kind === "command" && e.tag === "check tests").map((e) => e.tone)).toEqual(["success"]);
+      expect(entries.filter((e) => e.tag === "not verified").map((e) => e.text).join("\n")).toMatch(/its drafts were taken back, because the project's tests failed with them in ways they do not fail without them/);
       expect(state.done).not.toMatchObject({ status: "verified" });
       // The final reply is told the draft is not in the project and why.
       const last = provider.requests.at(-1)!.messages.map((m) => m.content).join("\n");

@@ -233,7 +233,7 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       // Taken back by the coordinator where the run ended: the task itself did not fail (verifier.ts, takeBackWhatBrokeTheTests).
       const why =
         data.why === "tests_failed"
-          ? `because with the drafts of the fix-up rounds the project's tests failed in ways they did not before those rounds, and no round was left to repair ${many ? "them" : "it"}. Nothing was written, and the verification that follows works without ${many ? "them" : "it"}`
+          ? `because the project's tests failed with ${many ? "them" : "it"} in ways they do not fail without, and no fix-up round was left to repair ${many ? "them" : "it"}. Nothing was written, and the verification that follows works without ${many ? "them" : "it"}`
           : `because my task failed before anything checked or reviewed ${many ? "them" : "it"}. Nothing was written, and later sub-agents and checks work without ${many ? "them" : "it"}`;
       return agent({
         text: `My draft${many ? "s" : ""} of ${event.message} ${many ? "were" : "was"} set aside, ${why}. You can still open ${many ? "them" : "it"} under Changes.`,
