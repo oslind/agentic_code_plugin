@@ -1237,7 +1237,7 @@
   }
 
   const SKILL_SOURCE = { builtin: "built-in", user: "yours", project: "this project" };
-  const SKILL_ROLE = { coder: "coding", research: "research", coordinator: "planning" };
+  const SKILL_ROLE = { coder: "coding", research: "research", coordinator: "planning", task: "how a task is given" };
 
   let skillsAsked = false;
   function skillsCard() {

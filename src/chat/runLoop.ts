@@ -1,6 +1,5 @@
 import { escapeRegExp } from "../context/outline";
 import { changeFact, keptDrafts, pathsNamed } from "../coordinator/runFacts";
-import { BRIEF_NOTE, briefOf } from "../coordinator/brief";
 import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
 import { planRequest, planSizedMessage } from "../coordinator/planner";
@@ -648,7 +647,9 @@ export class RunLoop {
             maxTurns,
             signal,
             readOnly: true,
-            briefed: batchFilesOf(task.instructions) ? undefined : "research",
+            // The question is handed over as the research template (coordinator/brief.ts). Not to a researcher that
+            // answers per file: its form is its own.
+            brief: batchFilesOf(task.instructions) ? undefined : {},
             compactSteps: this.host.compactSubAgents?.() ?? false,
             skills,
             terminal,
@@ -656,9 +657,6 @@ export class RunLoop {
             // The user's question stays whole; what earlier researchers found gives way first in a small context window.
             context: [
               { name: "the user's question", priority: 95, text: researchPurpose(task.instructions, asked) },
-              // The brief of a research task, the same for every researcher (coordinator/brief.ts). Not for one that
-              // answers per file: its form is its own.
-              ...(batchFilesOf(task.instructions) ? [] : [{ name: BRIEF_NOTE, priority: 93, text: briefOf("research") }]),
               ...(learned ? [{ name: "what earlier researchers found", priority: 40, text: untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) }] : []),
             ],
             exampleCommand,

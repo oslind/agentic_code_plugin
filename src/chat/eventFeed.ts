@@ -1,4 +1,4 @@
-import { BRIEF_HOLDS, TASK_KINDS } from "../coordinator/brief";
+import { TASK_KINDS } from "../coordinator/brief";
 import { RunEvent, Task } from "../state/types";
 import { ChatEntry } from "./types";
 
@@ -322,11 +322,11 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       return agent({ text: files.length ? `Started with ${files.join(", ")} already read.` : "Started with the project's file list.", tag: "read ahead" });
     }
     case "brief": {
-      // Which fixed brief the extension put after the task (coordinator/brief.ts). The kind is one of the extension's
-      // own three names, checked here, never a model's text.
+      // The task was handed over as one of the two task skills (coordinator/brief.ts). The kind is one of the
+      // extension's own names, checked here, never a model's text.
       const kind = TASK_KINDS.find((k) => k === data.kind);
       if (!kind) return undefined;
-      return agent({ text: `My task is a ${kind} task. After the task itself I was given the extension's fixed brief for that kind: ${BRIEF_HOLDS[kind]}.`, tag: "brief" });
+      return agent({ text: `My task was given to me as the skill \`${kind}\`${data.source === "user" ? " (your own version of it)" : ""}: the task itself, how to work, and the form of my report. You can read it under Settings > Skills.`, tag: "task skill" });
     }
     case "context_fitted": {
       // Its first message was made smaller to fit the model's context window (worker.ts, firstMessage). Built

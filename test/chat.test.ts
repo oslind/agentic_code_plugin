@@ -658,7 +658,9 @@ describe("ChatController", () => {
     );
     await controller.send("What does toCelsius(212) return in src/convert.js?");
     const first = provider.requests[1]!.messages.find((m) => m.role === "user")!.content;
-    expect(first).toMatch(/^Task: src\/convert\.js\n\nsrc\/convert\.js\n\nWhat this research is for\. The user's own message, word for word:\nWhat does toCelsius\(212\) return in src\/convert\.js\?\n\nYour task above is your part of it\./);
+    // The question as the research skill gives it (coordinator/brief.ts), then the user's own words.
+    expect(first.startsWith('Task: src/convert.js\n\nThis is a research task. Find out what is asked under "Your task", and report back. You change nothing.\n\n## Your task\nsrc/convert.js\n\n## How to work\n')).toBe(true);
+    expect(first).toContain("\nNot found: <what you looked for and could not find out, or \"nothing\">\n\nWhat this research is for. The user's own message, word for word:\nWhat does toCelsius(212) return in src/convert.js?\n\nYour task above is your part of it.");
   });
 
   it("says nothing was changed when an edit request ends in a research answer, however it is worded (run 14)", async () => {

@@ -18,7 +18,6 @@ import { ProviderError } from "../providers/openaiCompatible";
 import { ModelProvider } from "../providers/types";
 import { needsWhatFailed, NotAdded, readyTasks, TaskStore } from "../state/taskStore";
 import { PendingChange, Run, Task } from "../state/types";
-import { BRIEF_NOTE, briefOf, kindOf } from "./brief";
 import { roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
 import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
@@ -587,16 +586,6 @@ export class Orchestrator {
       if (missing) note!.push(missing);
       const shared = texts && prose ? writtenByOthers(fresh, texts, run.changes) : undefined;
       if (shared) note!.push(shared);
-      // The brief of its kind of task (coordinator/brief.ts): the extension's own fixed text, right after the task.
-      // It outranks the survey and the reports: how to do the work and how to report it is the last thing to leave
-      // a small window.
-      const kind = kindOf(fresh);
-      if (note) {
-        await this.log("brief", `Brief for a ${kind} task`, task.id, { kind });
-        // Right after the task, or after the user's own message where a document's writer is given that.
-        const at = note.findIndex((n) => n.name === "the user's own message") + 1;
-        note.splice(at, 0, { name: BRIEF_NOTE, priority: 93, text: briefOf(kind, { check: await this.testCommand() }) });
-      }
       // A document that has text already is read to its writer before the first step: that much less of the
       // window is the first message's, so that the reply keeps its room.
       const written = texts ? [...texts.values()].reduce((n, t) => n + estimateTokens(t), 0) : 0;
@@ -651,7 +640,8 @@ export class Orchestrator {
         terminal: this.o.terminal,
         task,
         context: note,
-        briefed: note ? kind : undefined,
+        // The task is handed over as the change template (coordinator/brief.ts): what to do, how to work, the form of the report.
+        brief: { check: await this.testCommand() },
         headShare,
         targets: place?.targets,
         checks: this.o.checks,

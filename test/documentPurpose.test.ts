@@ -5,7 +5,7 @@
  * It had the survey and 3,600 tokens of room for its reply, and wrote 235 words: three one-line opportunities, no
  * risk, no public API. A sub-agent whose task writes documents only is given the user's own message, word for word.
  */
-import { briefOf } from "../src/coordinator/brief";
+import { templateOf } from "../src/coordinator/brief";
 import { promises as fs } from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -214,7 +214,7 @@ describe("a sub-agent that writes a document", () => {
     const { seen, store, runId } = await firstMessages([report, code], 8192, ASKED);
     const { system, first } = seen.get("Write ANALYSIS.md report")!;
     // The task, then what the user asked for in their own words, then everything else.
-    expect(first.startsWith(`Task: Write ANALYSIS.md report\n\n${report.instructions}\n\nWhat your document is for. The user's own message, word for word:\n${ASKED}\n\nYour task above says which part of this message is yours`)).toBe(true);
+    expect(first.startsWith(`${templateOf("change", report as { title: string; instructions: string; fileScope: string[] })}\n\nWhat your document is for. The user's own message, word for word:\n${ASKED}\n\nYour task above says which part of this message is yours`)).toBe(true);
     expect(first).toContain("For each item give where it is (file, and class or function), what the problem is, the change you propose, the expected benefit, and the risk (low, medium or high).");
     // The user's words are theirs: they are not inside a fence for untrusted data.
     expect(first.indexOf("What your document is for.")).toBeLessThan(first.indexOf("<untrusted_data"));
@@ -250,7 +250,7 @@ describe("a sub-agent that writes a document", () => {
   it("is given to the writer of a document about work that was done, within the usual share", async () => {
     const { seen } = await firstMessages([code, changes], 8192, ASKED);
     const { system, first } = seen.get("Document implementation")!;
-    expect(first.startsWith(`Task: Document implementation\n\n${changes.instructions}\n\nWhat your document is for. The user's own message, word for word:\n${ASKED}\n\n`)).toBe(true);
+    expect(first.startsWith(`${templateOf("change", changes as { title: string; instructions: string; fileScope: string[] })}\n\nWhat your document is for. The user's own message, word for word:\n${ASKED}\n\n`)).toBe(true);
     expect(first).toContain("End with the summary line of your last test run, exactly as pytest printed it.");
     expect(estimateTokens(system) + estimateTokens(first)).toBeLessThanOrEqual(Math.floor(8192 * HEAD_SHARE));
     // It waits for other work, so it is not written from the survey.
@@ -260,12 +260,12 @@ describe("a sub-agent that writes a document", () => {
 
   it("says nothing when the run has no words of the user's, or when the task holds them already", async () => {
     const none = await firstMessages([report], 8192, undefined, false);
-    // The task, then the brief of its kind (the extension's fixed text), and nothing of a user's message.
-    expect(none.seen.get("Write ANALYSIS.md report")!.first).toBe(`Task: Write ANALYSIS.md report\n\n${report.instructions}\n\n${briefOf("write")}`);
+    // The task as the change skill gives it (the extension's fixed text around it), and nothing of a user's message.
+    expect(none.seen.get("Write ANALYSIS.md report")!.first).toBe(templateOf("change", report as { title: string; instructions: string; fileScope: string[] }));
     await fs.rm(path.join(base, "state"), { recursive: true, force: true });
     const own: NewTask = { id: "notes", title: "Write NOTES.md", instructions: "Write NOTES.md with one line per module.", fileScope: ["NOTES.md"], dependsOn: [] };
     const same = await firstMessages([own], 8192, "Write NOTES.md with one line per module.", false);
-    expect(same.seen.get("Write NOTES.md")!.first).toBe(`Task: Write NOTES.md\n\nWrite NOTES.md with one line per module.\n\n${briefOf("write")}`);
+    expect(same.seen.get("Write NOTES.md")!.first).toBe(templateOf("change", own as { title: string; instructions: string; fileScope: string[] }));
   });
 
   it("gives a long message its start only, a quarter of the first message's usual share at most", async () => {
@@ -323,7 +323,7 @@ describe("a sub-agent that writes a document", () => {
       expect((await store.load(runId)).changes?.map((c) => [c.path, c.taskId, c.status])).toEqual([["ANALYSIS.md", "s1", "pending"]]);
       const { system, first: message } = seen.get(s2.title)!;
       // As the first section's writer: the user's words, then the survey for a document about the whole project.
-      expect(message.startsWith(`Task: ${s2.title}\n\n${s2.instructions}\n\nWhat your document is for. The user's own message, word for word:\n${ASKED}\n\n`)).toBe(true);
+      expect(message.startsWith(`${templateOf("change", s2 as { title: string; instructions: string; fileScope: string[] })}\n\nWhat your document is for. The user's own message, word for word:\n${ASKED}\n\n`)).toBe(true);
       expect(message).toContain("Your document is about the project as it is, and this is what you write it from.");
       expect(message).toContain(EVERY_FILE);
       expect((message.match(/^- pkg\/mod_\d\d\.py \(400 lines\)/gm) ?? []).length).toBe(27);

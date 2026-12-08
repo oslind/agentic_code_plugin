@@ -796,7 +796,9 @@ describe("a sub-agent of a run planned from a survey", () => {
     expect(first.indexOf("Readers' points, each with the line where what it names begins:")).toBeLessThan(first.indexOf(EVERY_FILE));
     expect(first).not.toContain("What each file does (readers' notes):");
     const points = first.match(/^- pkg\/mod_\d\d\.py:\d+ Thing\d+\.method_\d: /gm) ?? [];
-    expect(points.length).toBeGreaterThan(30);
+    // 30 since the task is given as its task skill (coordinator/brief.ts), which takes about 250 tokens of this
+    // message; 31 before.
+    expect(points.length).toBeGreaterThanOrEqual(30);
     // One point of every reader before any reader's second.
     expect(new Set(points.slice(0, 30).map((p) => /Thing(\d+)\./.exec(p)![1])).size).toBe(30);
     // Every file is named (attempt 5: 7 of 13, the first of the alphabet), with the readers' note where there is room.

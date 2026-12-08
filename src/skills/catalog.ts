@@ -1,5 +1,5 @@
 import { untrustedSection } from "../context/untrusted";
-import { Skill, SkillRole } from "./skill";
+import { Skill, SkillRole, TASK_SKILLS } from "./skill";
 
 /** Most skills a planner may give one task. */
 export const MAX_TASK_SKILLS = 2;
@@ -18,10 +18,14 @@ export class SkillCatalog {
 
   constructor(skills: Skill[]) {
     const byName = new Map<string, Skill>();
-    for (const s of skills.filter((x) => x.source !== "project")) byName.set(s.name, s);
+    // A built-in or user skill with the name of a task skill is that task skill, whatever its header says it is
+    // for: it is given by the extension with the task in it, never picked by the planner or loaded by a sub-agent.
+    for (const s of skills.filter((x) => x.source !== "project")) byName.set(s.name, (TASK_SKILLS as readonly string[]).includes(s.name) ? { ...s, roles: ["task"] } : s);
     for (const s of skills.filter((x) => x.source === "project")) {
       const name = byName.has(s.name) ? `project-${s.name}`.slice(0, 40) : s.name;
-      if (!byName.has(name)) byName.set(name, { ...s, name });
+      // A project's file can never be a task skill: not by its name, and not by a "for: task" in its header.
+      const mine = { ...s, name: (TASK_SKILLS as readonly string[]).includes(name) ? `project-${name}` : name, roles: s.roles.filter((r) => r !== "task") };
+      if (!byName.has(mine.name)) byName.set(mine.name, mine);
     }
     this.skills = [...byName.values()];
   }
