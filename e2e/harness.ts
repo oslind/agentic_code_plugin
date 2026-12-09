@@ -280,12 +280,27 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
   const conversations = new ConversationStore(stateDir);
   const permissions: AutoApprove = { editFiles: false, sensitiveFiles: false, commands: false, ...scenario.permissions };
   const commandLog: string[] = [];
+  // Commands of the run that have started and not ended, and when the last one ended. A command that is going is
+  // not a stall: the extension ends it at its own time limit (ten minutes by default) and the work goes on from
+  // there. Comparison on tomlkit, attempt 9: a sub-agent's draft made the test command hang, and the watchdog
+  // stopped the whole run after five quiet minutes, halfway to the limit that would have ended the command.
+  let commandsRunning = 0;
+  let commandEnded = 0;
   const terminal: CommandSink = {
     start(command, cwd) {
       commandLog.push(`$ ${command}   (in ${path.relative(root, cwd) || "."})`);
+      commandsRunning++;
+      let ended = false;
       return {
         output: (chunk) => void commandLog.push(chunk.replace(/\s+$/, "")),
-        end: (r) => void commandLog.push(`[exit ${r.code ?? "none"}${r.timedOut ? ", timed out" : ""}${r.error ? `, ${r.error}` : ""} after ${r.durationMs} ms]`),
+        end: (r) => {
+          if (!ended) {
+            ended = true;
+            commandsRunning--;
+            commandEnded = Date.now();
+          }
+          commandLog.push(`[exit ${r.code ?? "none"}${r.timedOut ? ", timed out" : ""}${r.error ? `, ${r.error}` : ""} after ${r.durationMs} ms]`);
+        },
       };
     },
   };
@@ -424,10 +439,10 @@ export async function runScenario(scenario: Scenario, model: ModelProvider, opts
   const watchdog = setInterval(() => {
     void pilot();
     const now = Date.now();
-    const quiet = now - Math.max(lastChange, provider.lastActivity);
+    const quiet = now - Math.max(lastChange, provider.lastActivity, commandEnded);
     if (stopped) return;
     const silent = now - provider.lastActivity;
-    if (provider.inFlight === 0 && quiet > opts.stallMs) stop(`stalled: no model call and no change in the chat for ${Math.round(quiet / 1000)} s`);
+    if (provider.inFlight === 0 && commandsRunning === 0 && quiet > opts.stallMs) stop(`stalled: no model call and no change in the chat for ${Math.round(quiet / 1000)} s`);
     else if (provider.inFlight > 0 && opts.silenceMs && silent > opts.silenceMs) stop(`model request silent: call ${provider.calls.length} sent nothing back for ${Math.round(silent / 1000)} s (the server may have dropped it)`);
     else if (now - started > opts.timeoutMs) stop(`timed out after ${Math.round((now - started) / 1000)} s`);
   }, 1000);
