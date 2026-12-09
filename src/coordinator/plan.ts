@@ -96,9 +96,15 @@ export function dropUnknownDependencies(value: unknown): unknown {
 }
 
 /**
- * A plan with more tasks than allowed, with the extra tasks merged into the last allowed one. Run 14 repeat 2,
+ * A plan with more tasks than allowed, with the extra tasks merged into one. Run 14 repeat 2,
  * python-project: a fix-up round allows one task, qwen planned two four times in a row, and the fix-up never ran.
  * Merging keeps every instruction and file; tasks that are not well-formed objects are left for validation.
+ *
+ * The tasks that are joined are the last ones none of which waits for another of them: a task is planned after
+ * others because it needs what they leave, and one sub-agent that does both has nothing to wait for. Comparison on
+ * tomlkit, attempt 8: three code tasks and "Write CHANGES.md", which waited for all of them, became one task on four
+ * files; it gave up on the code, and the results file was never written. With no such run of tasks (every task
+ * waits for the one before it), the last ones are joined as before.
  */
 export function mergeExtraTasks(value: unknown, limit: number): unknown {
   const plan = value as { tasks?: unknown };
@@ -106,10 +112,21 @@ export function mergeExtraTasks(value: unknown, limit: number): unknown {
   type Raw = { id?: unknown; title?: unknown; instructions?: unknown; dependsOn?: unknown; fileScope?: unknown; changes?: unknown; skills?: unknown };
   const tasks = plan.tasks as Raw[];
   if (!tasks.every((t) => t && typeof t === "object" && typeof t.instructions === "string" && Array.isArray(t.fileScope))) return value;
-  const kept = tasks.slice(0, limit - 1);
-  const merged = tasks.slice(limit - 1);
-  const mergedIds = new Set(merged.map((t) => t.id).filter((id) => typeof id === "string"));
   const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  // How many tasks become one, and where that run of tasks ends: as late in the plan as none of them waits for another.
+  const size = tasks.length - limit + 1;
+  const apart = (run: Raw[]) => {
+    const ids = new Set(run.map((t) => t.id));
+    return run.every((t) => strings(t.dependsOn).every((d) => d === t.id || !ids.has(d)));
+  };
+  let end = tasks.length;
+  while (end > size && !apart(tasks.slice(end - size, end))) end--;
+  if (!apart(tasks.slice(end - size, end))) end = tasks.length;
+  const before = tasks.slice(0, end - size);
+  const merged = tasks.slice(end - size, end);
+  const after = tasks.slice(end);
+  const kept = [...before, ...after];
+  const mergedIds = new Set(merged.map((t) => t.id).filter((id) => typeof id === "string"));
   const first = merged[0]!;
   const one: Raw = {
     ...first,
@@ -122,7 +139,7 @@ export function mergeExtraTasks(value: unknown, limit: number): unknown {
   const keptIds = new Set(kept.map((t) => t.id));
   // A kept task that waited for a merged one now waits for the merged task, unless that would point at itself.
   const remap = (t: Raw): Raw => ({ ...t, dependsOn: [...new Set(strings(t.dependsOn).map((d) => (mergedIds.has(d) ? (first.id as string) : d)))].filter((d) => d !== t.id && (keptIds.has(d) || d === first.id)) });
-  return { ...plan, tasks: [...kept.map(remap), one] };
+  return { ...plan, tasks: [...before.map(remap), one, ...after.map(remap)] };
 }
 
 /**
@@ -140,8 +157,9 @@ export function mergeExtraTasks(value: unknown, limit: number): unknown {
  *   stays as it was (its sub-agent is told the measured size), so no part of the plan is lost.
  * - A reply task on other files (a new helper file) follows the last replaced task.
  * - Whoever waited for a replaced task waits for all of its parts.
- * - Over `limit`, the parts of one replaced task are joined from the end until the plan fits, so the plan's other
- *   tasks are not the ones merged away.
+ * - Over `limit`, the reply's tasks on other files are left out first, from the end (not one that another task of
+ *   the reply waits for); then the parts of one replaced task are joined from the end until the plan fits, so the
+ *   plan's other tasks are not the ones merged away.
  * A reply that is not a list of well-formed tasks is returned as it is, for validation to answer.
  */
 export function putBackKeptTasks(first: Plan, sentBack: ReadonlySet<string>, reply: unknown, limit: number): unknown {
@@ -170,6 +188,17 @@ export function putBackKeptTasks(first: Plan, sentBack: ReadonlySet<string>, rep
   }
   // Over the limit: the parts of one replaced task are joined, last two first, the task with the most parts first.
   const total = () => keptIds.size + replaced.reduce((n, t) => n + (partsOf.get(t.id)!.length || (coveredBy.has(t.id) ? 0 : 1)), 0) + others.length;
+  // Over the limit, a task the reply added on other files goes first, the last one first, unless another task of the
+  // reply waits for it: the plan was sent back for the size of some tasks, not for more work, and what it already
+  // held is not joined together to make room for what nobody asked for. Comparison on tomlkit, attempt 8: sent back
+  // for two functions, the planner added six tasks on other places; with the nine it had that was fifteen, and the
+  // last four of the first plan were joined into one, the task for CHANGES.md among them.
+  const waitedFor = (id: unknown) => [...partsOf.values(), others].some((list) => list.some((t) => t.id !== id && strings(t.dependsOn).includes(id as string)));
+  while (limit >= 1 && total() > limit) {
+    const i = others.map((t) => !waitedFor(t.id)).lastIndexOf(true);
+    if (i < 0) break;
+    others.splice(i, 1);
+  }
   while (limit >= 1 && total() > limit) {
     const most = [...partsOf.values()].filter((p) => p.length > 1).sort((x, y) => y.length - x.length)[0];
     if (!most) break;

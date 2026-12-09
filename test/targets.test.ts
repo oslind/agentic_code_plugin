@@ -382,6 +382,20 @@ describe("a plan with the reply put into it", () => {
     expect(deps(out, "b")).toEqual(["a-1", "a-2"]);
   });
 
+  it("over the limit, leaves out what the reply added on other files before any task of the plan is joined (comparison attempt 8)", () => {
+    // Sent back for `a`, the reply plans three other places instead and no part of `a`. The plan has room for six tasks.
+    const reply = { tasks: [t("x", ["src/x.py"]), t("y", ["src/y.py"]), t("z", ["src/z.py"], ["y"])] };
+    const out = putBackKeptTasks(first, new Set(["a"]), reply, 6);
+    // `z` goes first (the last one), then `x`: `y` is waited for by `z` only while `z` is there.
+    expect(ids(putBackKeptTasks(first, new Set(["a"]), reply, 7))).toEqual(["report", "a", "x", "y", "b", "c", "changes"]);
+    expect(ids(out)).toEqual(["report", "a", "x", "b", "c", "changes"]);
+    // The plan's own tasks are as they were: the results file still waits for the three code tasks.
+    expect(deps(out, "changes")).toEqual(["a", "b", "c"]);
+    expect((out as Plan).tasks.find((x) => x.id === "changes")!.fileScope).toEqual(["CHANGES.md"]);
+    // With no room for any of them, none is added and nothing of the plan is lost.
+    expect(ids(putBackKeptTasks(first, new Set(["a"]), reply, 5))).toEqual(["report", "a", "b", "c", "changes"]);
+  });
+
   it("returns a reply that is not a list of well-formed tasks as it is", () => {
     expect(putBackKeptTasks(first, new Set(["a"]), "nothing", 12)).toBe("nothing");
     const odd = { tasks: [{ id: 3 }] };
