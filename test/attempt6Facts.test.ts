@@ -109,6 +109,16 @@ describe("a command a failed task ran on drafts that were taken back", () => {
     expect(runFactsText(f)).not.toContain("taken back:");
   });
 
+  it("is left out too when the task failed before any draft of its was put up, with what it had written kept on it (attempt 8)", () => {
+    // A task that gave up: nothing of it is among the run's changes, and its own copy had 218 tests failing.
+    const gaveUp = tasks.map((t) => (t.id === "tests" ? { ...t, gaveUp: true, unfinished: [{ path: "tomlkit/parser.py", content: "x = (\n" }] } : t)) as unknown as Run["tasks"];
+    const own = event("command", "tests", "", { command: "python -m pytest -q", passed: false, code: 1, output: "218 failed, 583 passed, 1 skipped in 5.78s" });
+    const f = measureRun({ tasks: gaveUp, changes: [changes[0]!] }, [own], "changes");
+    expect(f.commands).toEqual([]);
+    expect(f.staleCommands).toBe(1);
+    expect(runFactsText(f)).not.toContain("218 failed");
+  });
+
   it("keeps the run of a failed task that had no draft taken back: it ran on the project as it was", () => {
     const f = measureRun({ tasks, changes }, [event("command", "tests", "", { command: pytest, passed: false, code: 1, output: "1 failed, 800 passed in 0.9s" })], "changes");
     expect(f.commands.map((c) => c.last)).toEqual(["1 failed, 800 passed in 0.9s"]);

@@ -295,8 +295,11 @@ export function measureRun(run: Pick<Run, "tasks" | "changes">, events: Pick<Run
   // Comparison attempt 6: the writer of CHANGES.md was given "11 errors" as how the tests last ran. That was a
   // failed task's own run, on a draft that was set aside; the project's tests passed. Such a run is left out,
   // and an earlier run of the same line by another task stands.
+  // Attempt 8: the same of tasks that failed before any draft of theirs was put up for review (four gave the task
+  // up, one with 218 tests failing on its own copy). What such a task had written when it failed is kept on it
+  // (`unfinished`), and that it had written is what makes its own runs say nothing about the project.
   const tookBack = new Set(changes.filter((c) => c.setAside === "task_failed").map((c) => c.taskId));
-  const stale = new Set(run.tasks.filter((t) => t.status === "failed" && tookBack.has(t.id)).map((t) => t.id));
+  const stale = new Set(run.tasks.filter((t) => t.status === "failed" && (tookBack.has(t.id) || !!t.unfinished?.length)).map((t) => t.id));
   const left = new Set<string>();
   // The last run of each command line is what counts, in the order they last ran.
   const last = new Map<string, CommandFact>();

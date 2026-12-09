@@ -126,3 +126,15 @@ export function givesUp(summary: string): boolean {
   return reportOf("change", summary).result === "not done";
 }
 
+/**
+ * Put in front of the report of a task that was given up, wherever that report is kept: the review of another
+ * task, the verification, the fix-up plan and the final reply all read it. Comparison on tomlkit, attempt 8: a
+ * report said "Checked: python -m pytest -q (last line: 218 failed, 583 passed ...)" of drafts that were taken
+ * back. Another task's review and two verifications quoted it as "tests passed (218 failed, 583 passed ...)";
+ * a second such report's "IndentationError ... container.py line 568" was in the last verification and in the
+ * final reply as something still to fix, after the run's own last test run on all drafts gave 801 passed.
+ * The extension's own words, in front of the model's.
+ */
+export const GAVE_UP_LEAD =
+  "This task was given up and its drafts were taken back. Nothing its report says it changed is in the project, and what it says it ran, it ran on those drafts: a result or an error in it says nothing about the project as it is now. Its report:";
+

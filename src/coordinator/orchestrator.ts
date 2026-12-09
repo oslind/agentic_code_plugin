@@ -1,4 +1,5 @@
 import { digest, digestChars, namesNotInFiles } from "../chat/survey";
+import { GAVE_UP_LEAD } from "./brief";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, tokenRate } from "../context/budget";
 import { userRulesOf } from "../context/userRules";
 import { SkillCatalog } from "../skills/catalog";
@@ -943,7 +944,8 @@ export class Orchestrator {
     }
     if (!cancelled && err instanceof OutOfStepsError) await this.o.store.updateTask(this.o.runId, task.id, { outOfSteps: true }).catch(() => undefined);
     // What it wrote of why is its report: model-written, kept as the task's summary and fenced wherever that goes.
-    if (!cancelled && err instanceof GaveUpError) await this.o.store.updateTask(this.o.runId, task.id, { gaveUp: true, summary: err.summary.slice(0, 2000) }).catch(() => undefined);
+    // Wherever it goes, it says first that its drafts are gone (GAVE_UP_LEAD): what it ran, it ran on them.
+    if (!cancelled && err instanceof GaveUpError) await this.o.store.updateTask(this.o.runId, task.id, { gaveUp: true, summary: `${GAVE_UP_LEAD}\n${err.summary}`.slice(0, 2000) }).catch(() => undefined);
     await this.log(cancelled ? "cancelled" : "task_failed", message, task.id, cancelled && kept.length ? { kept } : undefined);
     await this.setStatus(task, cancelled ? "cancelled" : "failed", message);
   }

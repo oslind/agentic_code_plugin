@@ -16,7 +16,7 @@ import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eventToEntry } from "../src/chat/eventFeed";
 import { repeatsSpentTask } from "../src/chat/verifier";
-import { givesUp, hasCodeToRun, kindOf, REPORT_LABELS, reportOf, TASK_KINDS, taskSkill, templateOf } from "../src/coordinator/brief";
+import { GAVE_UP_LEAD, givesUp, hasCodeToRun, kindOf, REPORT_LABELS, reportOf, TASK_KINDS, taskSkill, templateOf } from "../src/coordinator/brief";
 import { Orchestrator } from "../src/coordinator/orchestrator";
 import { planSchema } from "../src/coordinator/plan";
 import { buildPlannerMessages } from "../src/coordinator/planner";
@@ -310,7 +310,9 @@ describe("a task in a run", () => {
     const { store, runId, calls } = await runWith([renameTask], turns, 2);
     const run = await store.load(runId);
     const task = run.tasks[0]!;
-    expect(task).toMatchObject({ status: "failed", gaveUp: true, attempts: 1, summary });
+    // Its report is kept with the extension's words in front: what it ran, it ran on drafts that are gone (attempt 8).
+    expect(task).toMatchObject({ status: "failed", gaveUp: true, attempts: 1, summary: `${GAVE_UP_LEAD}\n${summary}` });
+    expect(task.summary).toMatch(/^This task was given up and its drafts were taken back\. Nothing its report says it changed is in the project/);
     // The extension's own words, not the sub-agent's.
     expect(task.error).toBe("The sub-agent gave the task up: it reported that it could not do it without breaking the project. Its drafts were taken back");
     // No retry although two were allowed, no review, and nothing of it is left for the user or for later tasks.
