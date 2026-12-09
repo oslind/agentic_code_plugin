@@ -122,6 +122,24 @@ describe("the survey for a document about the whole project", () => {
     expect(text).not.toContain("What each file does (readers' notes):");
   });
 
+  it("gives the points of the largest files first, one of each file before any file's second (comparison attempt 8)", () => {
+    const shown = (text: string) => [...text.matchAll(/^- tomlkit\/(\S+):\d+ (thing_\d): /gm)].map((m) => `${m[1]} ${m[2]}`);
+    // Every file's first point, the largest file first; then every file's second, and so on.
+    const rounds = [0, 1, 2, 3].flatMap((k) => bySize.map((name) => `${name} thing_${k}`));
+    // Little room, as the writer of attempt 8 had (six points, all from the first three files of the alphabet).
+    const few = shown(digest(record, 2600, { pointsFirst: true, everyFile: true }));
+    expect(few.length).toBeGreaterThan(3);
+    expect(few.length).toBeLessThan(12);
+    expect(few).toEqual(rounds.slice(0, few.length));
+    expect(few.slice(0, 3)).toEqual(["items.py thing_0", "container.py thing_0", "parser.py thing_0"]);
+    // With room for more than one round, the second round starts again at the largest file.
+    const more = shown(digest(record, 9000, { pointsFirst: true, everyFile: true }));
+    expect(more.length).toBeGreaterThan(12);
+    expect(more).toEqual(rounds.slice(0, more.length));
+    // A task on code keeps the readers' order: its own files first.
+    expect(shown(digest(record, 9000, { files: [T + "parser.py"] })).slice(0, 4)).toEqual([0, 1, 2, 3].map((k) => `parser.py thing_${k}`));
+  });
+
   it("gives every note when all of them fit, and says nothing is left out", () => {
     const text = digest(record, 20000, { pointsFirst: true, everyFile: true });
     expect(named(text)).toEqual(bySize);

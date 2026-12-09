@@ -600,9 +600,10 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
   const size = (p: Point) => (p.end !== undefined ? p.end - p.line + 1 : undefined);
   // With a room given: a place that fits one sub-agent before one that does not; a point with no size is neither.
   const tooLarge = (p: Point) => Number(focus.roomLines !== undefined && (size(p) ?? 0) > focus.roomLines);
-  const pointLines = [...s.points]
-    .sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)) || Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || tooLarge(a) - tooLarge(b) || a.rank - b.rank || a.share - b.share)
-    .map((p) => `- ${p.path}:${p.line} ${p.name}${size(p) !== undefined && size(p)! > 1 ? ` (${count(size(p)!)} lines${tooLarge(p) ? `, ${TOO_LARGE}` : ""})` : ""}: ${p.note}`);
+  const sorted = [...s.points].sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)) || Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || tooLarge(a) - tooLarge(b) || a.rank - b.rank || a.share - b.share);
+  const pointLines = (everyFile ? acrossFiles(sorted, s.files) : sorted).map(
+    (p) => `- ${p.path}:${p.line} ${p.name}${size(p) !== undefined && size(p)! > 1 ? ` (${count(size(p)!)} lines${tooLarge(p) ? `, ${TOO_LARGE}` : ""})` : ""}: ${p.note}`,
+  );
   const filesBlock = { title: everyFile ? EVERY_FILE : "What each file does (readers' notes):", lines: fileLines, what: "file(s)" };
   // The longest functions are the first thing a planner reads here, and each of them may be more than one sub-agent can hold.
   const whole = (line: string) => {
@@ -635,6 +636,26 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
 }
 
 const TOO_LARGE = "too large for one task as a whole";
+
+/**
+ * The points for a document about the whole project (DigestFocus.everyFile): every code file's first point before
+ * any file's second, the largest file first, and the tests' points after the code's. The order within a file is
+ * kept. Comparison on tomlkit, attempt 8: the report's writer had room for 6 of 306 points, and they were the
+ * first points of the first six readers, who had read `__init__.py`, `api.py` and the start of `container.py`:
+ * nothing on `items.py` (2,664 lines) or `parser.py`, and three of the report's four opportunities came from them.
+ */
+function acrossFiles(points: Point[], files: { path: string; lines: number }[]): Point[] {
+  const lines = new Map(files.map((f) => [f.path, f.lines]));
+  const spread = (group: Point[]) => {
+    const byFile = new Map<string, Point[]>();
+    for (const p of group) byFile.set(p.path, [...(byFile.get(p.path) ?? []), p]);
+    const queues = [...byFile.entries()].sort((a, b) => (lines.get(b[0]) ?? 0) - (lines.get(a[0]) ?? 0)).map(([, q]) => q);
+    const out: Point[] = [];
+    for (let i = 0; queues.some((q) => i < q.length); i++) for (const q of queues) if (i < q.length) out.push(q[i]!);
+    return out;
+  };
+  return [...spread(points.filter((p) => !isTestPath(p.path))), ...spread(points.filter((p) => isTestPath(p.path)))];
+}
 
 /** The files block of a document about the whole project (DigestFocus.everyFile). */
 export const EVERY_FILE = "The code files, the largest first. Lines and what a file uses are counted; what it does is a reader's note:";
