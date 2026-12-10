@@ -9,7 +9,7 @@ import { OverlayFiles, pendingBase } from "../changes/overlay";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { CommandSink } from "../checks/commandTerminal";
 import { safeFileName, untrustedSection } from "../context/untrusted";
-import { addedAsAsked, AddedFailures, draftsForReview, ReviewSkip, ReviewVerdict } from "./review";
+import { addedAsAsked, AddedFailures, draftsForReview, reportedWithoutDraft, reportedWithoutDraftHint, ReviewSkip, ReviewVerdict } from "./review";
 import { acceptanceNote, ACCEPTANCE_TIMEOUT_MS, checkOutput, checksForTask, passes, unmetNote, uselessAfter } from "./acceptance";
 import { CheckConfig, CheckResult, runAllChecks } from "../checks/runner";
 import { asksToFixFailures, failedBefore, missingNames, pinsOldValue, splitFailures, withAssertNotes } from "../checks/failures";
@@ -670,6 +670,9 @@ export class Orchestrator {
             const mine = overlay.pending(task.id);
             // A drafted document's file paths, looked up in the project with every draft in it.
             const noted = mine.some((c) => writesDocumentsOnly([c.path])) ? pathHints(pathsNotThere(mine, await overlay.listFiles("**", 5000).catch(() => []))) : [];
+            // A file of the task that its report says it changed, with no draft of it (comparison attempt 10).
+            const claimed = reportedWithoutDraft(summary, mine, task.fileScope);
+            if (claimed.length) noted.push(reportedWithoutDraftHint(claimed));
             return this.o.reviewResult!(task, summary, draftsForReview(mine, undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(mine, (p) => overlay.readFile(p)), noted, addedAsAsked(`${task.title}\n${task.instructions}`, mine)), signal, skip, mine, added);
           }),
         doneWhen: mine.length ? doneWhen : undefined,

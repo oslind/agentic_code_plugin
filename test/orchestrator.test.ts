@@ -1039,6 +1039,18 @@ describe("asking the coordinator", () => {
 });
 
 describe("the coordinator reviewing a result", () => {
+  it("tells the review when the report says it changed a file of the task that has no draft (comparison attempt 10)", async () => {
+    const runId = await setup([task("move", ["src/api.ts", "src/utils.ts"])]);
+    const said: Turn = { thought: "done", call: { tool: "finish", summary: "Result: done\nChanged: src/utils.ts: added the pattern; src/api.ts: uses the shared pattern now\nChecked: nothing run\nLeft out: nothing" } };
+    const reviews: string[] = [];
+    const { o } = make(runId, scripted({ move: [write("src/utils.ts", "export const P = /x/;\n"), said] }), {
+      reviewResult: async (_t, _s, drafts) => (reviews.push(drafts), { accept: true }),
+    });
+    await o.run();
+    expect(reviews[0]).toMatch(/Checked by rule, look at these before you accept:\n- The report says it changed src\/api\.ts, and this task has no draft of that file: nothing was written to it\./);
+    expect(reviews[0]).not.toMatch(/changed src\/utils\.ts, and this task has no draft/);
+  });
+
   it("sends a sub-agent back with fenced feedback, shows the drafts as diffs, and takes the second finish", async () => {
     const runId = await setup([task("api", ["src/api.ts"])]);
     const seen: ChatRequest[] = [];

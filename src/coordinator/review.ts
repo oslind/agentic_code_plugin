@@ -208,6 +208,39 @@ export function addedAsAsked(taskText: string, changes: Pick<PendingChange, "pat
     .slice(0, 8);
 }
 
+/**
+ * Files of the task that its report says it changed and that it has no draft of. The report's "Changed:" part
+ * (the form of the task skills) is read for paths, and only paths of files the task may change count, so a name
+ * in a sentence or a file of another task is never taken for one. Comparison attempt 10: "Changed:
+ * tomlkit/_utils.py: Added `_INTEGER_RE` ...; tomlkit/api.py: Updated integer function to use shared regex" was
+ * accepted as "moved from tomlkit/api.py's integer function", with no draft of api.py; CHANGES.md then said so,
+ * and it was the run's one false claim. Said to the review as a fact, never decided by rule.
+ */
+export function reportedWithoutDraft(summary: string, changes: Pick<PendingChange, "path">[], fileScope: string[]): string[] {
+  const drafted = new Set(changes.map((c) => c.path));
+  const mayChange = (p: string) => fileScope.some((f) => p === f || p.startsWith(`${f.replace(/\/$/, "")}/`));
+  const lines = summary.split(/\\n|\r?\n/);
+  const out = new Set<string>();
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^\s*Changed\s*:(.*)$/i.exec(lines[i]!);
+    if (!m) continue;
+    // The Changed part runs until the next label of the form.
+    let text = m[1]!;
+    for (let j = i + 1; j < lines.length && !/^\s*(Result|Checked|Left out)\s*:/i.test(lines[j]!); j++) text += `\n${lines[j]}`;
+    for (const p of text.matchAll(/(?:^|[\s`'"(;,])((?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]{1,8})(?=[\s`'":;,)]|$)/g)) {
+      const path = p[1]!.replace(/^\.\//, "");
+      if (mayChange(path) && !drafted.has(path)) out.add(path);
+    }
+  }
+  return [...out].slice(0, 5);
+}
+
+/** Said under the drafts for the files of reportedWithoutDraft(). Checked by rule. */
+export function reportedWithoutDraftHint(paths: string[]): string {
+  const files = paths.join(", ");
+  return `The report says it changed ${files}, and this task has no draft of ${paths.length === 1 ? "that file" : "those files"}: nothing was written to ${paths.length === 1 ? "it" : "them"}. Judge the change by the drafts above; a report that claims a change the drafts do not have is "revise".`;
+}
+
 /** Said under the drafts for the names of addedAsAsked(). Checked by rule. */
 export function addedAsAskedFact(names: string[]): string {
   const them = names.length === 1 ? "it" : "them";
