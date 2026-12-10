@@ -127,6 +127,8 @@ export interface ReviewContext {
    * (coordinator/runFacts.ts). Paths, command lines and output in it are model- or project-written: fenced.
    */
   measured?: string;
+  /** The review part of the coordinator's own skill (coordinate.ts). Trusted: a built-in or the user's own skill. */
+  howTo?: string;
   /** Times it was already sent back in this task. */
   round: number;
   /** Set when it cannot be sent back this time, and why. A "revise" then goes to the user instead. */
@@ -480,7 +482,8 @@ export function onlyRunsOrChecks(instructions: string): boolean {
 
 /** Builds the review prompt. Trusted parts are plain; everything a model wrote is fenced. */
 export function buildReviewMessages(ctx: ReviewContext, contextWindow: number): ChatMessage[] {
-  let budget = Math.max(1024, contextWindow - REPLY_RESERVE) - estimateTokens(SYSTEM);
+  const howTo = ctx.howTo?.trim();
+  let budget = Math.max(1024, contextWindow - REPLY_RESERVE) - estimateTokens(SYSTEM) - (howTo ? estimateTokens(howTo) : 0);
   const fit = (text: string | undefined, max: number): string | undefined => {
     if (!text?.trim()) return undefined;
     const cut = truncateToTokens(text.trim(), Math.max(0, Math.min(max, budget - 200)));
@@ -533,6 +536,8 @@ export function buildReviewMessages(ctx: ReviewContext, contextWindow: number): 
     result.push(dataBlock("the sub-agent's drafts", drafts ?? "(no drafts: it changed no files)"));
   }
   parts.push(`Its result:\n${DATA_RULE}\n${result.join("\n")}`);
+  // The coordinator's own skill says how to review: last before the decision, so that a small model reads it with the result in front of it.
+  if (howTo) parts.push(howTo);
   parts.push(`Decide with JSON only. ${DATA_REMINDER}`);
   return [
     { role: "system", content: SYSTEM },

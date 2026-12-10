@@ -61,6 +61,30 @@ Changed: <file>: <what is different now, in one sentence>
 Checked: <what you ran and the last line it printed, or "nothing run">
 Left out: <what the task asked that you did not do, or "nothing">`,
   },
+  // ---- the coordinator's own skill (coordinator/coordinate.ts) ----
+  // Each "## " part is given only to the step it is named for: "Plan" to the planner (with "The request", where
+  // {{request}} is the request), "Review" to the review of a sub-agent's result, "Final reply" to the reply at the
+  // end of a run. Like the task skills, nothing in it names a language, a project or a kind of refactoring.
+  {
+    name: "coordinate",
+    description: "How the coordinator plans a request as tasks, reviews each task's result, and writes its final reply.",
+    roles: ["task"],
+    body: `## The request
+{{request}}
+
+## Plan
+1. What a change depends on and is not known yet (a cause, a fact about the code, a report or plan the request asks for) is found out first, by a task of its own. The tasks that change things depend on it and carry out what it found.
+2. Each task has one goal, the files it may change, and in its instructions what done looks like.
+3. Plan only what the request asks for.
+
+## Review
+1. Find each change the report lists under "Changed" in the drafts. A change the drafts do not show is "revise": quote the report's line.
+2. A draft that takes out something the old code had (a parameter, a branch, a check) that its task did not ask to take out is "revise": quote the removed lines.
+
+## Final reply
+1. Say only what the kept drafts and the last test run show. Where a report says more, that is the sub-agent's account, not a result.
+2. Name each part of the request that was not done.`,
+  },
   // ---- skills for a kind of work ----
   {
     name: "run-tests",

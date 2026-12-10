@@ -43,7 +43,9 @@ describe("the two task skills", () => {
   });
 
   it("are skills like the others: a name, a description, a text that fits a skill's size", () => {
-    const built = builtinSkills().filter((s) => s.roles.includes("task"));
+    // Given by the extension with the work in it: the two task skills, and the coordinator's own (coordinateSkill.test.ts).
+    expect(builtinSkills().filter((s) => s.roles.includes("task")).map((s) => s.name)).toEqual(["research", "change", "coordinate"]);
+    const built = builtinSkills().filter((s) => (TASK_KINDS as readonly string[]).includes(s.name));
     expect(built.map((s) => s.name)).toEqual(["research", "change"]);
     expect(built.map((s) => s.description)).toEqual([
       "Find something out about the project by reading its files, and report it back with sources. Changes nothing.",

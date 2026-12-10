@@ -8,6 +8,7 @@ import { SkillCatalog, skillIndex, skillText, SKILL_RULE, MAX_TASK_SKILLS } from
 import { DEFAULT_MAX_TASKS, dropUnknownDependencies, mergeExtraTasks, MAX_TASKS, Plan, planSchema, putBackKeptTasks, Repair, repairPlan, snapScopes } from "./plan";
 import { pathsOfTree } from "../context/budget";
 import { ProjectFiles } from "../tools/sandbox";
+import { coordinatePart } from "./coordinate";
 import { oversizedTasks, roomLines, sizeFeedback, targetRoom, TooLarge } from "./targets";
 
 // Kept short on purpose: small models follow a few concrete rules and one
@@ -126,7 +127,8 @@ export function namesNotSaid(request: string, said: string): string[] {
 export function buildPlannerMessages(input: PlanInput, contextWindow: number) {
   const budget = Math.max(1024, contextWindow - REPLY_RESERVE);
   const sections: ContextSection[] = [
-    { name: "request", text: `Request:\n${input.request}`, priority: 100, required: true },
+    // The request as the coordinator's own skill gives it, with how to plan (coordinate.ts); never cut.
+    { name: "request", text: coordinatePart("plan", input.request, input.skills) ?? `Request:\n${input.request}`, priority: 100, required: true },
   ];
   if (input.userWords?.trim() && input.userWords.trim() !== input.request.trim()) {
     // Run 10, two-changes-in-a-row: the coordinator's request added "Add a way to toggle this mode", and the

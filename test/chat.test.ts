@@ -634,6 +634,8 @@ describe("ChatController", () => {
     const reviews = provider.requests.filter((r) => r.messages[0]!.content.startsWith("You are the coordinator of a team of coding sub-agents. You gave each one a task."));
     expect(reviews).toHaveLength(2);
     const user = reviews[0]!.messages[1]!.content;
+    // How to review comes from the coordinator's own skill (coordinateSkill.test.ts).
+    expect(user).toContain('## Review\n1. Find each change the report lists under "Changed" in the drafts.');
     expect(user).toMatch(/What this request has changed so far, measured by the extension from the drafts and the run's own log\. These are facts, not a report:\n<untrusted_data source="what the request has changed so far, measured">\nFiles this request has changed so far \(1\):\n- src\/model\.py \(waiting for review\): new file, 3 lines\. It declares `User` \(3 lines\), `User\.name` \(2 lines; no body, only `pass`\)\.\nNo other file of the project was changed\./);
     expect(user).toContain("- `pytest -q`: exit code 0. Its last line: 3 passed in 0.02s");
     expect(verdicts[0]).toMatchObject({ accept: false, outcome: "sent_back", feedback: expect.stringContaining("only src/model.py has a draft") });
@@ -1008,7 +1010,7 @@ describe("ChatController", () => {
       expect(fixPrompt).toMatch(/<untrusted_data[^>]*>[\s\S]*Add GET \/users\/:id to src\/api.ts/);
       // The instruction is the user's own message. It was the conversation's first, so the run records those words
       // and the coordinator's model-written request is not passed on at all (run 53).
-      expect(fixPrompt).toMatch(/Request:\nThis is fix-up round 1\.[\s\S]*the user's request was:\nadd users/);
+      expect(fixPrompt).toMatch(/## The request\nThis is fix-up round 1\.[\s\S]*the user's request was:\nadd users/);
       expect(fixPrompt).not.toMatch(/the coordinator's summary of the request/);
       expect(fixPrompt).not.toMatch(/Add a User model and an API/);
       expect(run.userRequest).toBe("add users");
@@ -1809,7 +1811,7 @@ describe("ChatController", () => {
       const { controller, provider, tasks } = setup([turn("I'll have a sub-agent add it.", "plan", drifted), kelvinPlan], "plan");
       await controller.send(kelvin);
       const planPrompt = provider.requests[1]!.messages.map((m) => m.content).join("\n");
-      expect(planPrompt).toContain(`Request:\n${kelvin}`);
+      expect(planPrompt).toContain(`## The request\n${kelvin}`);
       expect(planPrompt).not.toMatch(/27\.315|as default/);
       const runId = (await controller.state()).current!.entries.find((e) => e.kind === "plan")!.runId!;
       const run = await tasks.load(runId);
@@ -1824,7 +1826,7 @@ describe("ChatController", () => {
       await controller.send("hi");
       await controller.send("the other direction too, same file");
       const planPrompt = provider.requests.at(-1)!.messages.map((m) => m.content).join("\n");
-      expect(planPrompt).toContain(`Request:\n${later}`);
+      expect(planPrompt).toContain(`## The request\n${later}`);
       expect(planPrompt).toMatch(/The user's latest message, in their own words[\s\S]*the other direction too, same file/);
       const runId = (await controller.state()).current!.entries.find((e) => e.kind === "plan")!.runId!;
       expect((await tasks.load(runId)).request).toBe(later);
@@ -2400,7 +2402,7 @@ describe("ChatController", () => {
       expect(started).toHaveLength(1);
       // The planner was told what the research found: after research the coordinator's request still goes to it,
       // beside the user's own words, although this is the conversation's first message (run 53).
-      const planPrompt = provider.requests.map((r) => r.messages.map((m) => m.content).join("\n")).find((x) => /Request:\nCreate SUMMARY\.md/.test(x));
+      const planPrompt = provider.requests.map((r) => r.messages.map((m) => m.content).join("\n")).find((x) => /## The request\nCreate SUMMARY\.md/.test(x));
       expect(planPrompt).toMatch(/web HMI for flight operations/);
       expect(planPrompt).toMatch(/The user's latest message, in their own words[\s\S]*summarize this for me in a file/);
       // The run records the user's own words all the same, so no review or verification is shown the rewrite.
@@ -2454,6 +2456,8 @@ describe("ChatController", () => {
     expect(state.mode).toBe("act");
     // No model call to read "go": it is not something to interpret. The one call after it is the final reply to the run.
     expect(provider.requests.slice(calls).map((r) => r.messages[0]!.content.slice(0, 120))).toEqual([expect.stringMatching(/just finished working/)]);
+    // How to write it comes from the coordinator's own skill (coordinateSkill.test.ts).
+    expect(provider.requests.at(-1)!.messages[1]!.content).toContain("## Final reply\n1. Say only what the kept drafts and the last test run show.");
   });
   /** Waits until a card of this kind is waiting for the user, then returns it. */
   async function waitForCard(controller: ChatController, kind: string) {

@@ -8,6 +8,7 @@ import { PendingChange, Run, RunEvent, Task } from "../state/types";
 import { ConversationStore } from "./conversationStore";
 import { CoordinatorReply } from "../worker/worker";
 import { answerSubAgent } from "../coordinator/consult";
+import { coordinatePart } from "../coordinator/coordinate";
 import { failureLines } from "../checks/failures";
 import { conventionsText } from "../skills/catalog";
 import { asksResearchForCode, overrulesWithOtherReports, feedbackInScope, saysImpossible, nothingToRename, renameDoneInScope, revertsAccepted, onlyRunsOrChecks, withoutMootUndo, MAX_REVIEW_ROUNDS, ReviewOutcome, ReviewSkip, reviewSubAgentResult, ReviewVerdict, AddedFailures, addedFailuresFeedback } from "../coordinator/review";
@@ -352,6 +353,7 @@ export class Oversight {
       const scope = runScope(c.entries, runId);
       // A document about the work is read against the work as the extension measured it (coordinator/runFacts.ts).
       const facts = !research && writesDocumentsOnly(task.fileScope) ? measureRun(run, await this.tasks.readLog(runId).catch(() => []), task.id) : undefined;
+      const catalog = await this.host.skills?.(c.workspaceRoot).catch(() => undefined);
       let result;
       try {
         result = await reviewSubAgentResult(
@@ -364,7 +366,8 @@ export class Oversight {
             drafts,
             learned: learnedSoFar(scope) ?? run.briefing,
             team: this.supervised.get(runId)?.monitor.teamStatus(run.tasks, task.id, this.reviewOf(runId)),
-            conventions: conventionsText(await this.host.skills?.(c.workspaceRoot).catch(() => undefined)),
+            conventions: conventionsText(catalog),
+            howTo: coordinatePart("review", run.request, catalog),
             declined: [...this.s.deniedFor(runId)],
             ...(facts && hasFacts(facts) ? { measured: runFactsText(facts, 2000) } : {}),
             round,

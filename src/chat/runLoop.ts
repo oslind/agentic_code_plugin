@@ -4,6 +4,7 @@ import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../
 import { SkillCatalog } from "../skills/catalog";
 import { planRequest, planSizedMessage } from "../coordinator/planner";
 import { RunOutcome } from "../coordinator/orchestrator";
+import { coordinatePart } from "../coordinator/coordinate";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
 import { PendingChange, Run, Task } from "../state/types";
@@ -1076,6 +1077,7 @@ export class RunLoop {
         drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected"), setAside: of("rejected", "task_failed"), testsFailed: of("rejected", "tests_failed") },
         failedCommands: failed,
         verification: verification && { verified: verification.verified, verdict: claimOf(verification).verdict, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
+        howTo: coordinatePart("final reply", run.request, await this.skillsFor(workspaceRoot)),
       },
       { signal, onError: (m) => this.host.log("warn", m) },
     );
