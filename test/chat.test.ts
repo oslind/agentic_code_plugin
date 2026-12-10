@@ -635,7 +635,7 @@ describe("ChatController", () => {
     expect(reviews).toHaveLength(2);
     const user = reviews[0]!.messages[1]!.content;
     // How to review comes from the coordinator's own skill (coordinateSkill.test.ts).
-    expect(user).toContain('## Review\n1. Find each change the report lists under "Changed" in the drafts.');
+    expect(user).toContain('## Review\nYou are reviewing one sub-agent\'s result: its report and its drafts.\n1. Find each change the report lists under "Changed" in the drafts.');
     expect(user).toMatch(/What this request has changed so far, measured by the extension from the drafts and the run's own log\. These are facts, not a report:\n<untrusted_data source="what the request has changed so far, measured">\nFiles this request has changed so far \(1\):\n- src\/model\.py \(waiting for review\): new file, 3 lines\. It declares `User` \(3 lines\), `User\.name` \(2 lines; no body, only `pass`\)\.\nNo other file of the project was changed\./);
     expect(user).toContain("- `pytest -q`: exit code 0. Its last line: 3 passed in 0.02s");
     expect(verdicts[0]).toMatchObject({ accept: false, outcome: "sent_back", feedback: expect.stringContaining("only src/model.py has a draft") });

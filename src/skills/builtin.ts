@@ -64,20 +64,24 @@ Left out: <what the task asked that you did not do, or "nothing">`,
   // ---- the coordinator's own skill (coordinator/coordinate.ts) ----
   // Each "## " part is given only to the step it is named for: "Plan" to the planner (with "The request", where
   // {{request}} is the request), "Review" to the review of a sub-agent's result, "Final reply" to the reply at the
-  // end of a run. Like the task skills, nothing in it names a language, a project or a kind of refactoring.
+  // end of a run. The line before the first heading goes to every step. Like the task skills, nothing in it names a
+  // language, a project or a kind of refactoring.
   {
     name: "coordinate",
     description: "How the coordinator plans a request as tasks, reviews each task's result, and writes its final reply.",
     roles: ["task"],
-    body: `## The request
+    body: `You are the coordinator. You split the request into tasks, a sub-agent of its own does each task, you review each sub-agent's result, and at the end you answer the user.
+
+## The request
 {{request}}
 
 ## Plan
 1. What a change depends on and is not known yet (a cause, a fact about the code, a report or plan the request asks for) is found out first, by a task of its own. The tasks that change things depend on it and carry out what it found.
-2. Each task has one goal, the files it may change, and in its instructions what done looks like.
+2. Each sub-agent works alone from its task's instructions, the files it may change and the reports of the tasks it depends on. So the instructions say everything it needs: one goal, the files, and what done looks like.
 3. Plan only what the request asks for.
 
 ## Review
+You are reviewing one sub-agent's result: its report and its drafts.
 1. Find each change the report lists under "Changed" in the drafts. A change the drafts do not show is "revise": quote the report's line.
 2. A draft that takes out something the old code had (a parameter, a branch, a check) that its task did not ask to take out is "revise": quote the removed lines.
 

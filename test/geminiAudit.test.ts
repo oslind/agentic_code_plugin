@@ -131,7 +131,8 @@ describe("MED-2: sensitive and protected files at any depth, with JavaScript con
 
 describe("MED-3: fences survive cuts, retry notes are fenced, more chat-template tokens are broken", () => {
   it("a planned summary cut to fit keeps its closing tag", () => {
-    const { messages } = buildPlannerMessages({ request: "Do x.", planned: "line\n".repeat(20000) }, 4000);
+    // A window with room for part of it beside the request (at 4,000 the coordinator's skill leaves none, and the summary is dropped whole).
+    const { messages } = buildPlannerMessages({ request: "Do x.", planned: "line\n".repeat(20000) }, 6000);
     const user = messages[1]!.content;
     expect(user).toContain("truncated");
     expect((user.match(new RegExp(`<${DATA_TAG} `, "g")) ?? []).length).toBe((user.match(new RegExp(`</${DATA_TAG}>`, "g")) ?? []).length);

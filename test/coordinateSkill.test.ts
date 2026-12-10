@@ -21,7 +21,9 @@ describe("the coordinator's own skill", () => {
     const s = builtinSkills().find((x) => x.name === "coordinate")!;
     expect(s).toMatchObject({ roles: ["task"], description: "How the coordinator plans a request as tasks, reviews each task's result, and writes its final reply." });
     expect(s.body.length).toBeLessThan(MAX_SKILL_CHARS);
-    expect(s.body.startsWith("## The request\n{{request}}\n\n## Plan\n")).toBe(true);
+    // Every step is told what the coordinator does, and that each task is a sub-agent's (Oskar: "the skill says nothing about using sub-agents?").
+    expect(s.body.startsWith("You are the coordinator. You split the request into tasks, a sub-agent of its own does each task, you review each sub-agent's result, and at the end you answer the user.\n\n## The request\n{{request}}\n\n## Plan\n")).toBe(true);
+    expect(s.body).toContain("2. Each sub-agent works alone from its task's instructions, the files it may change and the reports of the tasks it depends on.");
     expect(s.body.indexOf("## Review\n")).toBeGreaterThan(s.body.indexOf("## Plan\n"));
     expect(s.body.indexOf("## Final reply\n")).toBeGreaterThan(s.body.indexOf("## Review\n"));
     expect(s.body).not.toMatch(/python|pytest|tomlkit|javascript|npm|extract|method\b|class\b|section/i);
@@ -29,17 +31,18 @@ describe("the coordinator's own skill", () => {
 
   it("gives each step only its own part, and the planner the request in it", () => {
     const plan = coordinatePart("plan", "Add a --verbose flag.")!;
-    expect(plan.split("\n").slice(0, 4)).toEqual(["## The request", "Add a --verbose flag.", "", "## Plan"]);
+    const lead = "You are the coordinator. You split the request into tasks, a sub-agent of its own does each task, you review each sub-agent's result, and at the end you answer the user.";
+    expect(plan.split("\n").slice(0, 6)).toEqual([lead, "", "## The request", "Add a --verbose flag.", "", "## Plan"]);
     expect(plan).toContain("is found out first, by a task of its own. The tasks that change things depend on it and carry out what it found.");
     expect(plan).not.toMatch(/## Review|## Final reply/);
     const review = coordinatePart("review", "Add a --verbose flag.")!;
-    expect(review.startsWith("## Review\n1. Find each change the report lists under \"Changed\" in the drafts.")).toBe(true);
+    expect(review.startsWith(`${lead}\n\n## Review\nYou are reviewing one sub-agent's result: its report and its drafts.\n1. Find each change the report lists under "Changed" in the drafts.`)).toBe(true);
     expect(review).not.toMatch(/## Plan|## Final reply|--verbose/);
     const reply = coordinatePart("final reply", "Add a --verbose flag.")!;
-    expect(reply.startsWith("## Final reply\n1. Say only what the kept drafts and the last test run show.")).toBe(true);
+    expect(reply.startsWith(`${lead}\n\n## Final reply\n1. Say only what the kept drafts and the last test run show.`)).toBe(true);
     expect(reply).not.toMatch(/## Plan|## Review|--verbose/);
     // Small beside what each step already holds at 8k (estimated tokens, which run a little under qwen's real count).
-    expect([estimateTokens(plan) - estimateTokens("Add a --verbose flag."), estimateTokens(review), estimateTokens(reply)].every((n) => n < 130)).toBe(true);
+    expect([estimateTokens(plan) - estimateTokens("Add a --verbose flag."), estimateTokens(review), estimateTokens(reply)].every((n) => n < 200)).toBe(true);
     // Filled once: a request that holds the placeholder itself changes nothing.
     expect(coordinatePart("plan", "Keep {{request}} as it is.")).toContain("## The request\nKeep {{request}} as it is.\n");
   });
@@ -86,7 +89,7 @@ describe("the steps that use it", () => {
     expect(user.startsWith(`${coordinatePart("plan", "Write a report, then change what it finds.")}\n`)).toBe(true);
     expect(dropped).toContain("survey (truncated)");
     // Without skills at all (switched off) it is still given: the built-in one.
-    expect(buildPlannerMessages({ request: "Do x." }, 8192).messages[1]!.content.startsWith("## The request\nDo x.\n\n## Plan\n")).toBe(true);
+    expect(buildPlannerMessages({ request: "Do x." }, 8192).messages[1]!.content).toMatch(/^You are the coordinator\. [^\n]*\n\n## The request\nDo x\.\n\n## Plan\n/);
   });
 
   const ctx = {
