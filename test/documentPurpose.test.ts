@@ -10,7 +10,7 @@ import { promises as fs } from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { digest, EVERY_FILE, surveyRecord } from "../src/chat/survey";
+import { digest, EVERY_FILE, Point, surveyRecord } from "../src/chat/survey";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator, writtenByOthers } from "../src/coordinator/orchestrator";
 import { documentPurpose, MESSAGE_CUT, onlyDocumentsSoFar, RunFacts } from "../src/coordinator/runFacts";
@@ -138,6 +138,28 @@ describe("the survey for a document about the whole project", () => {
     expect(more).toEqual(rounds.slice(0, more.length));
     // A task on code keeps the readers' order: its own files first.
     expect(shown(digest(record, 9000, { files: [T + "parser.py"] })).slice(0, 4)).toEqual([0, 1, 2, 3].map((k) => `parser.py thing_${k}`));
+  });
+
+  it("gives a file's point on its largest function first, by the counted size (comparison attempt 10)", () => {
+    const at = (path: string, line: number, name: string, end?: number): Point => ({ path: T + path, line, name, note: `About ${name}.`, ...(end !== undefined ? { end } : {}) });
+    // In the readers' order, as attempt 10 had them: the first point of each file was the smallest place in it.
+    const points = [
+      at("container.py", 35, "_is_empty_aot", 37),
+      at("container.py", 299, "Container.append", 492),
+      at("container.py", 105, "Container"),
+      at("items.py", 57, "item"),
+      at("items.py", 2495, "String.from_raw", 2519),
+      at("items.py", 202, "item", 364),
+    ];
+    const sized = surveyRecord(8192, files, undefined, [{ share: reads[0]!.share, notes: { files: [], points, dropped: 0 } }], []);
+    const shown = (text: string) => [...text.matchAll(/^- tomlkit\/(\S+):(\d+) /gm)].map((m) => `${m[1]}:${m[2]}`);
+    const order = shown(digest(sized, 20000, { pointsFirst: true, everyFile: true }));
+    // The largest file first, each file's largest counted place first, a point with no counted size after those.
+    expect(order).toEqual(["items.py:202", "container.py:299", "items.py:2495", "container.py:35", "items.py:57", "container.py:105"]);
+    // Room for one point of each file: the two largest places.
+    expect(shown(digest(sized, 1900, { pointsFirst: true, everyFile: true })).slice(0, 2)).toEqual(["items.py:202", "container.py:299"]);
+    // A task on code keeps the readers' order.
+    expect(shown(digest(sized, 20000, { files: [T + "container.py"] })).slice(0, 3)).toEqual(["container.py:35", "container.py:299", "container.py:105"]);
   });
 
   it("gives every note when all of them fit, and says nothing is left out", () => {

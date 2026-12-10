@@ -643,12 +643,20 @@ const TOO_LARGE = "too large for one task as a whole";
  * kept. Comparison on tomlkit, attempt 8: the report's writer had room for 6 of 306 points, and they were the
  * first points of the first six readers, who had read `__init__.py`, `api.py` and the start of `container.py`:
  * nothing on `items.py` (2,664 lines) or `parser.py`, and three of the report's four opportunities came from them.
+ *
+ * Within a file, a point on a larger function or class comes first, by the size the extension counted; a point
+ * whose size is not counted keeps its place after those. Attempt 10: the writer had room for one point of each
+ * file and got whichever came first in the reader's order: a 3-line `_is_empty_aot`, a module constant in
+ * `api.py`, the typing overloads of `item()`, while `Container.append` (194 lines) and `item()` itself (163)
+ * were in the counted list of the same message with no reader's note shown on them. The report's opportunities
+ * were those first points, and none of them was a real problem.
  */
 function acrossFiles(points: Point[], files: { path: string; lines: number }[]): Point[] {
   const lines = new Map(files.map((f) => [f.path, f.lines]));
+  const size = (p: Point) => (p.end !== undefined ? p.end - p.line + 1 : 0);
   const spread = (group: Point[]) => {
     const byFile = new Map<string, Point[]>();
-    for (const p of group) byFile.set(p.path, [...(byFile.get(p.path) ?? []), p]);
+    for (const p of [...group].sort((a, b) => size(b) - size(a))) byFile.set(p.path, [...(byFile.get(p.path) ?? []), p]);
     const queues = [...byFile.entries()].sort((a, b) => (lines.get(b[0]) ?? 0) - (lines.get(a[0]) ?? 0)).map(([, q]) => q);
     const out: Point[] = [];
     for (let i = 0; queues.some((q) => i < q.length); i++) for (const q of queues) if (i < q.length) out.push(q[i]!);
