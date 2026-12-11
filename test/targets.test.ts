@@ -282,13 +282,14 @@ describe("the planner and the size of its tasks", () => {
     const result = await planRequest(provider, { request: "Write ANALYSIS.md, then carry out its plan and write CHANGES.md.", project: project({ "pkg/container.py": CONTAINER }) });
     expect(provider.requests).toHaveLength(2);
     expect(provider.requests[1]!.messages.at(-1)!.content).toMatch(/Plan this task again, and only this one\.[\s\S]*The plan's other 4 tasks stay as they are and are put back by the extension: do not write them again\./);
-    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-overview", "write-plan-section", "split-append-validate", "split-append-add", "run-tests", "write-changes-md"]);
+    // The two tasks on ANALYSIS.md are one task once the plan stands (joinDocumentWriters): the second is joined into the first.
+    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-overview", "split-append-validate", "split-append-add", "run-tests", "write-changes-md"]);
     const byId = new Map(result.plan.tasks.map((t) => [t.id, t]));
     // The kept tasks are the first plan's, word for word, not the reply's shorter copies.
     expect(byId.get("write-changes-md")!.instructions).toBe("Do the work of write-changes-md as the request says.");
     expect(byId.get("run-tests")!.instructions).toBe("Run the tests and record the output.");
     // The new parts may wait for a kept task, and whoever waited for the replaced task waits for all of its parts.
-    expect(byId.get("split-append-validate")!.dependsOn).toEqual(["write-plan-section"]);
+    expect(byId.get("split-append-validate")!.dependsOn).toEqual(["write-analysis-overview"]);
     expect(byId.get("run-tests")!.dependsOn.sort()).toEqual(["split-append-add", "split-append-validate"]);
     expect(result.sizes!.sentBack.map((x) => x.taskId)).toEqual(["split-container-append"]);
     expect(result.sizes!.left).toEqual([]);
@@ -300,14 +301,14 @@ describe("the planner and the size of its tasks", () => {
     const provider: ModelProvider = { model: "fake", contextWindow: 8192, async chat(req) { requests.push(req); return replies.shift()!; } };
     const result = await planRequest(provider, { request: "Write ANALYSIS.md, then carry out its plan and write CHANGES.md.", project: project({ "pkg/container.py": CONTAINER }) });
     expect(requests).toHaveLength(3);
-    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-overview", "write-plan-section", "split-append-validate", "run-tests", "write-changes-md"]);
+    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-overview", "split-append-validate", "run-tests", "write-changes-md"]);
     expect(result.plan.tasks.find((t) => t.id === "run-tests")!.dependsOn).toEqual(["split-append-validate"]);
   });
 
   it("keeps the first plan whole when nothing valid follows it", async () => {
     const provider = scripted([REPORT_AND_CODE, "not json", "{}", "nothing"]);
     const result = await planRequest(provider, { request: "Write ANALYSIS.md, then carry out its plan and write CHANGES.md.", project: project({ "pkg/container.py": CONTAINER }) });
-    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-overview", "write-plan-section", "split-container-append", "run-tests", "write-changes-md"]);
+    expect(result.plan.tasks.map((t) => t.id)).toEqual(["write-analysis-overview", "split-container-append", "run-tests", "write-changes-md"]);
     expect(result.sizes!.left.map((x) => x.taskId)).toEqual(["split-container-append"]);
   });
 

@@ -208,6 +208,17 @@ export class TaskStore {
     });
   }
 
+  /** Holds the plan's tasks that are planned again later (Run.later), or clears them once they are. */
+  setLater(runId: string, later: Run["later"]): Promise<void> {
+    return this.lock.run(async () => {
+      const run = await this.load(runId);
+      if (later?.tasks.length) run.later = later;
+      else delete run.later;
+      run.updatedAt = this.now().toISOString();
+      await this.save(run);
+    });
+  }
+
   /** Records results on a task without changing its status. */
   updateTask(runId: string, taskId: string, patch: Partial<Pick<Task, "changedFiles" | "summary" | "unfinished" | "autoRetries" | "outOfSteps" | "gaveUp">>): Promise<Task> {
     return this.lock.run(async () => {

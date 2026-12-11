@@ -44,7 +44,8 @@ export function resumeState(run: Run, ownPid: number, alive: (pid: number) => bo
   if (owner !== undefined && owner !== ownPid) return "interrupted";
   // Already marked after the restart, and not resumed yet.
   if (run.tasks.some((t) => t.status === "cancelled" && t.error === INTERRUPTED)) return "interrupted";
-  return resumableTasks(run).length > 0 ? "stopped" : undefined;
+  // Work held to be planned again (Run.later) is left too: a Stop while it was being planned.
+  return resumableTasks(run).length > 0 || (run.later?.tasks.length ?? 0) > 0 ? "stopped" : undefined;
 }
 
 /** Tasks a resume would run again or start: stopped ones, and ones never started whose dependencies did not fail. */

@@ -2,7 +2,9 @@ import { escapeRegExp } from "../context/outline";
 import { changeFact, keptDrafts, pathsNamed } from "../coordinator/runFacts";
 import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
-import { planRequest, planSizedMessage } from "../coordinator/planner";
+import { planRequest, planSizedMessage, PlanResult } from "../coordinator/planner";
+import { changesCode, DEFAULT_MAX_TASKS, stageAfterFindings } from "../coordinator/plan";
+import { foundText, laterTasks, waitingText } from "./planLater";
 import { RunOutcome } from "../coordinator/orchestrator";
 import { coordinatePart } from "../coordinator/coordinate";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
@@ -403,13 +405,24 @@ export class RunLoop {
         planned = true;
         this.s.runOwner.set(run.id, c.id);
         await this.conversations.update(c.id, (x) => x.runIds.push(run.id));
-        await this.tasks.addTasks(run.id, result.plan.tasks);
+        // Code tasks that wait for research or a document are planned again once it is done (plan.ts stageAfterFindings).
+        const staged = stageAfterFindings(result.plan.tasks);
+        await this.tasks.addTasks(run.id, staged.now);
+        if (staged.later.length) {
+          await this.tasks.setLater(run.id, { findings: staged.findings, tasks: staged.later });
+          await this.tasks.log({ runId: run.id, type: "plan_staged", message: `${staged.later.length} task(s) wait for ${staged.findings.join(", ")} and are planned again once it is done`, data: { findings: staged.findings, later: staged.later.map((x) => x.id) } });
+        }
         for (const r of result.repairs) {
           await this.tasks.log({ runId: run.id, taskId: r.taskId, type: "plan_repair", message: `${r.taskId} now waits for ${r.addedDependency}: ${r.reason}` });
+        }
+        for (const j of result.joined ?? []) {
+          await this.tasks.log({ runId: run.id, taskId: j.into, type: "plan_joined", message: `${j.taskId} was joined into ${j.into}: both write the same document` });
         }
         const sized = planSizedMessage(result.sizes);
         if (sized) await this.tasks.log({ runId: run.id, type: "plan_sized", message: sized, data: { sentBack: result.sizes!.sentBack.map((x) => x.taskId), left: result.sizes!.left.map((x) => x.taskId) } });
         const n = result.plan.tasks.length;
+        const findingTitles = staged.findings.map((id) => `"${staged.now.find((x) => x.id === id)?.title ?? id}"`).join(", ");
+        const later = staged.later.length ? ` ${staged.later.length} of them wait${staged.later.length === 1 ? "s" : ""} for what ${findingTitles} find${staged.findings.length === 1 ? "s" : ""}, and will be planned again from that.` : "";
         await this.s.append(c.id, {
           author: "coordinator",
           kind: "plan",
@@ -417,8 +430,8 @@ export class RunLoop {
           thinking: clip(planThinking),
           text:
             this.s.mode === "act"
-              ? `Plan: ${n} task(s), each for one sub-agent. Starting now.`
-              : `Proposed plan: ${n} task(s), each for one sub-agent. Press "Run it" (or say "go") to start, or tell me what to change.`,
+              ? `Plan: ${n} task(s), each for one sub-agent.${later} Starting now.`
+              : `Proposed plan: ${n} task(s), each for one sub-agent.${later} Press "Run it" (or say "go") to start, or tell me what to change.`,
         });
         if (result.droppedContext.length) this.host.log("warn", `Left out of the plan prompt: ${result.droppedContext.join(", ")}`);
         for (const x of result.snappedScopes ?? []) this.host.log("warn", `Plan task ${x.taskId}: the file "${x.from}" is not in the project; using "${x.to}".`);
@@ -1184,6 +1197,85 @@ export class RunLoop {
   }
 
   /** Runs a plan's sub-agents, or resumes the ones left, then verifies and reports. */
+  /**
+   * Plans the run's held work (Run.later) from what the tasks it waited for found, and adds it to the run. Returns
+   * whether tasks were added. The planner gets the request, the user's words and the survey as for the first plan,
+   * and in place of the first plan's guesses the documents and reports of the finished work (planLater.ts). If no
+   * plan can be made, the held tasks go in as first planned. Stopped while planning: the work stays held, and
+   * Resume plans it.
+   */
+  private async planLater(conversationId: string, workspaceRoot: string, runId: string): Promise<boolean> {
+    const run = await this.tasks.load(runId);
+    const later = run.later;
+    if (!later?.tasks.length) return false;
+    const planning = new AbortController();
+    this.s.abort = planning;
+    this.s.busy = "Coordinator is planning the changes from what was found…";
+    this.s.changed();
+    const held = later.tasks.filter(changesCode);
+    const kept = later.tasks.length - held.length;
+    const provider = this.s.coordinatorProvider(workspaceRoot, runId);
+    let result: PlanResult | undefined;
+    let why = "";
+    try {
+      if (held.length) {
+        const limit = this.host.delegationLimits().maxTasks || DEFAULT_MAX_TASKS;
+        result = await planRequest(
+          provider,
+          {
+            request: run.request,
+            userWords: run.userRequest,
+            found: foundText(run, later.findings, digestChars(provider.contextWindow, 0.25)),
+            waiting: waitingText(held),
+            learned: run.briefing,
+            fileTree: await this.host.fileTree(workspaceRoot, planning.signal).catch(() => undefined),
+            project: await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined),
+            ...(run.survey
+              ? {
+                  survey: digest(run.survey, digestChars(provider.contextWindow, 0.2), { pointsFirst: true, roomLines: roomLines(targetRoom(provider.contextWindow)) }),
+                  fits: fittingPlaces(run.survey, roomLines(targetRoom(provider.contextWindow))),
+                }
+              : {}),
+            // The room the plan has left, and never less than the work was first planned as.
+            maxTasks: Math.max(held.length, limit - run.tasks.length - kept),
+            skills: await this.skillsFor(workspaceRoot),
+          },
+          { signal: planning.signal, onAttempt: (n, err) => n > 0 && this.host.log("warn", `Plan retry ${n}: ${err}`) },
+        );
+      }
+    } catch (err) {
+      if (planning.signal.aborted || this.s.stopping) return false;
+      why = (err as Error).message;
+      this.host.log("warn", `The held tasks could not be planned again (${why}); they run as first planned.`);
+    } finally {
+      if (this.s.abort === planning) this.s.abort = undefined;
+    }
+    if (this.s.stopping) return false;
+    const { tasks, replanned, leftOut } = laterTasks(run, later, result?.plan.tasks);
+    await this.tasks.addTasks(runId, tasks);
+    await this.tasks.setLater(runId, undefined);
+    const ids = new Set(tasks.map((t) => t.id));
+    for (const r of (replanned ? result?.repairs : []) ?? []) {
+      if (ids.has(r.taskId)) await this.tasks.log({ runId, taskId: r.taskId, type: "plan_repair", message: `${r.taskId} now waits for ${r.addedDependency}: ${r.reason}` });
+    }
+    const sized = replanned ? planSizedMessage(result?.sizes) : undefined;
+    if (sized) await this.tasks.log({ runId, type: "plan_sized", message: sized, data: { sentBack: result!.sizes!.sentBack.map((x) => x.taskId), left: result!.sizes!.left.map((x) => x.taskId) } });
+    await this.tasks.log({ runId, type: "plan_later", message: replanned ? `planned again: ${tasks.length} task(s)` : `added as first planned${why ? ` (${why})` : ""}`, data: { replanned, tasks: tasks.map((t) => t.id), leftOut } });
+    const found = later.findings.map((id) => `"${run.tasks.find((t) => t.id === id)?.title ?? id}"`).join(", ");
+    // Task titles are the planner's words: fenced for the coordinator like a report.
+    await this.s.append(conversationId, {
+      author: "coordinator",
+      runId,
+      quoted: true,
+      text: replanned
+        ? `Planned the changes again from what ${found} found: ${plural(tasks.length, "task")}.${leftOut.length ? ` Left out ${leftOut.length} task(s) for files that are done or planned already.` : ""}`
+        : `The changes run as first planned${why ? `: planning them again from what ${found} found did not work (${why})` : ""}.`,
+    });
+    this.s.busy = `Sub-agents are working on ${plural(tasks.length, "task")}…`;
+    this.s.changed();
+    return tasks.length > 0;
+  }
+
   async startRun(conversationId: string, run: Run, resume: boolean): Promise<void> {
     const runId = run.id;
     if (this.s.mode !== "act") await this.s.setMode("act");
@@ -1232,7 +1324,8 @@ export class RunLoop {
       if (resume) {
         // Checked again: the user may have answered the checks card after something else changed the run.
         const left = resumableTasks(await this.tasks.load(runId));
-        if (left.length === 0 || resumeState(await this.tasks.load(runId), process.pid) === "elsewhere") {
+        const held = (await this.tasks.load(runId)).later?.tasks.length ?? 0;
+        if ((left.length === 0 && held === 0) || resumeState(await this.tasks.load(runId), process.pid) === "elsewhere") {
           await this.s.append(conversationId, { author: "system", text: "There is nothing left to resume in that run.", tone: "warning" });
           return;
         }
@@ -1271,6 +1364,11 @@ export class RunLoop {
       if (!outcome) {
         await this.s.append(conversationId, { author: "system", text: "The run was not started.", tone: "warning" });
         return;
+      }
+      // The changes that waited for what research or a document would find are planned now, from what it found.
+      if (!this.s.stopping && (await this.tasks.load(runId)).later && (await this.planLater(conversationId, workspaceRoot, runId))) {
+        outcome = (await this.host.runPlan(runId, hooks)) ?? outcome;
+        await this.s.settle();
       }
       // A sub-agent saying "done" is not the end: the coordinator verifies the request and sends sub-agents back for what is left.
       let verification: Verification | undefined;

@@ -641,7 +641,10 @@ export class Orchestrator {
         terminal: this.o.terminal,
         task,
         context: note,
-        // The task is handed over as the change template (coordinator/brief.ts): what to do, how to work, the form of the report.
+        // A task with no file it may write only reads ("changes": false in the plan): it works and reports as a
+        // researcher, as the review (oversight.ts) and the chat already treat it.
+        readOnly: task.fileScope.length === 0,
+        // The task is handed over as its template (coordinator/brief.ts): what to do, how to work, the form of the report.
         brief: { check: await this.testCommand() },
         headShare,
         targets: place?.targets,

@@ -321,6 +321,54 @@ describe("ChatController", () => {
     expect(s.started).toHaveLength(2);
   });
 
+  it("plans the code again from the report once the report is done (comparison on tomlkit, attempt 11)", async () => {
+    const request = "Write ANALYSIS.md with a plan, carry out its plan, and write CHANGES.md.";
+    const first = JSON.stringify({
+      tasks: [
+        { id: "write-analysis", title: "Write ANALYSIS.md", instructions: "Write ANALYSIS.md: what the project does and a plan.", dependsOn: [], fileScope: ["ANALYSIS.md"] },
+        { id: "refactor-guess", title: "Refactor a guess", instructions: "Refactor something in src/index.ts.", dependsOn: ["write-analysis"], fileScope: ["src/index.ts"] },
+        { id: "write-changes", title: "Write CHANGES.md", instructions: "Write CHANGES.md with what changed.", dependsOn: ["refactor-guess"], fileScope: ["CHANGES.md"] },
+      ],
+    });
+    const second = JSON.stringify({
+      tasks: [
+        { id: "write-analysis", title: "Write ANALYSIS.md again", instructions: "Write ANALYSIS.md once more.", dependsOn: [], fileScope: ["ANALYSIS.md"] },
+        { id: "split-append", title: "Split append", instructions: "Split append in src/container.ts as the plan in ANALYSIS.md says.", dependsOn: [], fileScope: ["src/container.ts"] },
+      ],
+    });
+    let runs = 0;
+    const s = setup([turn("Plan below.", "plan", request), first, second], "act", {
+      saved: [],
+      during: async (_hooks, runId, tasks) => {
+        if (runs++ > 0) return;
+        // Only the report runs at first: the code that waits for it is not in the run yet.
+        expect((await tasks.load(runId)).tasks.map((t) => t.id)).toEqual(["write-analysis"]);
+        await tasks.setStatus(runId, "write-analysis", "running");
+        await tasks.addChanges(runId, [{ path: "ANALYSIS.md", taskId: "write-analysis", original: null, proposed: "## 4. Plan\n1. Split append in src/container.ts\n", status: "pending" }]);
+        await tasks.updateTask(runId, "write-analysis", { summary: "Result: done\nChanged: ANALYSIS.md: four sections" });
+        await tasks.setStatus(runId, "write-analysis", "done");
+      },
+    });
+    await s.controller.send(request);
+    const runId = s.started[0]!;
+    expect(s.started).toEqual([runId, runId]);
+    // The second plan is made from the report as drafted, with the first plan's guess shown as what waited.
+    const asked = s.provider.requests[2]!.messages.map((m) => m.content).join("\n");
+    expect(asked).toMatch(/ANALYSIS\.md, as drafted:\n## 4\. Plan\n1\. Split append in src\/container\.ts/);
+    expect(asked).toMatch(/Plan this work again now[\s\S]*"Refactor a guess"/);
+    const run = await s.tasks.load(runId);
+    expect(run.later).toBeUndefined();
+    // The planner's new ANALYSIS.md task is left out (the report is done); CHANGES.md waits for the new code task.
+    expect(run.tasks.map((t) => [t.id, t.dependsOn])).toEqual([
+      ["write-analysis", []],
+      ["split-append", []],
+      ["write-changes", ["split-append"]],
+    ]);
+    const said = (await s.controller.state()).current!.entries.map((e) => e.text).join("\n");
+    expect(said).toMatch(/2 of them wait for what "Write ANALYSIS\.md" finds, and will be planned again from that/);
+    expect(said).toMatch(/Planned the changes again from what "Write ANALYSIS\.md" found: 2 tasks\. Left out 1 task\(s\) for files that are done or planned already\./);
+  });
+
   describe("reviewing changes in the chat", () => {
     async function runWithChanges(permissions: Partial<AutoApprove>) {
       const ws = path.join(dir, "ws");

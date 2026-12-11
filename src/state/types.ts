@@ -76,6 +76,13 @@ export interface Run {
    */
   acceptanceLeftOut?: { what: string; why: string }[];
   /**
+   * Tasks of the plan that change code and wait for work that changes none (research, or a document such as a
+   * report): held out of `tasks` until that work is done, then planned again from what it found (coordinator/plan.ts
+   * stageAfterFindings, chat/runLoop.ts planLater). `findings` are the ids of the tasks they are planned from.
+   * Written by the planner model: untrusted in prompts.
+   */
+  later?: { findings: string[]; tasks: LaterTask[] };
+  /**
    * The VS Code extension host running this run right now. Set while its
    * sub-agents work and cleared when they stop, so a run left with this set
    * by a process that no longer exists was cut off by a restart.
@@ -84,6 +91,17 @@ export interface Run {
   createdAt: string;
   updatedAt: string;
   tasks: Task[];
+}
+
+/** A planned task held until what it waits for is done (Run.later). */
+export interface LaterTask {
+  id: string;
+  title: string;
+  instructions: string;
+  dependsOn: string[];
+  fileScope: string[];
+  changes?: boolean;
+  skills?: string[];
 }
 
 /**
