@@ -33,7 +33,7 @@ describe("the coordinator's own skill", () => {
     const plan = coordinatePart("plan", "Add a --verbose flag.")!;
     const lead = "You are the coordinator. You split the request into tasks, a sub-agent of its own does each task, you review each sub-agent's result, and at the end you answer the user.";
     expect(plan.split("\n").slice(0, 6)).toEqual([lead, "", "## The request", "Add a --verbose flag.", "", "## Plan"]);
-    expect(plan).toContain("is found out first, by a task of its own. The tasks that change things depend on it and carry out what it found.");
+    expect(plan).toContain("is found out first, by a task of its own. The tasks that change things depend on it and carry out what it found; they are planned again from what it found once it is done.");
     expect(plan).not.toMatch(/## Review|## Final reply/);
     const review = coordinatePart("review", "Add a --verbose flag.")!;
     expect(review.startsWith(`${lead}\n\n## Review\nYou are reviewing one sub-agent's result: its report and its drafts.\n1. Find each change the report lists under "Changed" in the drafts.`)).toBe(true);
@@ -42,7 +42,9 @@ describe("the coordinator's own skill", () => {
     expect(reply.startsWith(`${lead}\n\n## Final reply\n1. Say only what the kept drafts and the last test run show.`)).toBe(true);
     expect(reply).not.toMatch(/## Plan|## Review|--verbose/);
     // Small beside what each step already holds at 8k (estimated tokens, which run a little under qwen's real count).
-    expect([estimateTokens(plan) - estimateTokens("Add a --verbose flag."), estimateTokens(review), estimateTokens(reply)].every((n) => n < 200)).toBe(true);
+    // The plan part is the largest: about 215 since it says that the changes are planned again (attempt 12).
+    expect(estimateTokens(plan) - estimateTokens("Add a --verbose flag.")).toBeLessThan(230);
+    expect([estimateTokens(review), estimateTokens(reply)].every((n) => n < 200)).toBe(true);
     // Filled once: a request that holds the placeholder itself changes nothing.
     expect(coordinatePart("plan", "Keep {{request}} as it is.")).toContain("## The request\nKeep {{request}} as it is.\n");
   });

@@ -76,7 +76,7 @@ Left out: <what the task asked that you did not do, or "nothing">`,
 {{request}}
 
 ## Plan
-1. What a change depends on and is not known yet (a cause, a fact about the code, a report or plan the request asks for) is found out first, by a task of its own. The tasks that change things depend on it and carry out what it found.
+1. What a change depends on and is not known yet (a cause, a fact about the code, a report or plan the request asks for) is found out first, by a task of its own. The tasks that change things depend on it and carry out what it found; they are planned again from what it found once it is done.
 2. Each sub-agent works alone from its task's instructions, the files it may change and the reports of the tasks it depends on. So the instructions say everything it needs: one goal, the files, and what done looks like.
 3. Plan only what the request asks for.
 
