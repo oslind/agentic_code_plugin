@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { normalizeWorkspacePath, scopesOverlap } from "../tools/paths";
-import { writesDocumentsOnly } from "./runFacts";
+import { readOnlyAsPlanned, writesDocumentsOnly } from "./runFacts";
 
 /** Hard cap on tasks per plan. The setting agentic.delegation.maxTasks picks a lower limit. */
 export const MAX_TASKS = 30;
@@ -328,6 +328,8 @@ export function repairPlan(plan: Plan): { plan: Plan; repairs: Repair[] } {
       const a = tasks[i]!;
       const b = tasks[j]!;
       if (dependsTransitively(byId, a.id, b.id) || dependsTransitively(byId, b.id, a.id)) continue;
+      // A task that only reads writes nothing, whatever files it was given to start from.
+      if (readOnlyAsPlanned(a) || readOnlyAsPlanned(b)) continue;
       if (scopesOverlap(a.fileScope, b.fileScope)) {
         b.dependsOn.push(a.id);
         repairs.push({ taskId: b.id, addedDependency: a.id, reason: "file scopes overlap" });
@@ -340,13 +342,14 @@ export function repairPlan(plan: Plan): { plan: Plan; repairs: Repair[] } {
 /**
  * Joins tasks that write the same files into one task. Used for fix-up rounds: run 6E planned "Fix median"
  * and "Revert average" on the same src/stats.js, and the two sub-agents undid each other until the run timed out.
- * Tasks that only read (empty file scope) are left alone.
+ * Tasks that only read (no file, or "changes": false with files that are not documents) are left alone.
  */
 export function mergeSameFileTasks(tasks: PlannedTask[]): PlannedTask[] {
   const out: PlannedTask[] = [];
   const into = new Map<string, string>();
+  const writes = (t: PlannedTask) => t.fileScope.length > 0 && !readOnlyAsPlanned(t);
   for (const t of tasks) {
-    const host = t.fileScope.length ? out.find((o) => o.fileScope.length && scopesOverlap(o.fileScope, t.fileScope)) : undefined;
+    const host = writes(t) ? out.find((o) => writes(o) && scopesOverlap(o.fileScope, t.fileScope)) : undefined;
     if (!host) {
       out.push({ ...t, dependsOn: [...t.dependsOn], fileScope: [...t.fileScope] });
       continue;

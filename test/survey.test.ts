@@ -837,4 +837,44 @@ describe("a sub-agent of a run planned from a survey", () => {
     // By then the code task is done: what it changed is in the measured facts, not in a list of plans.
     expect(first).not.toContain("The other tasks this request was planned into");
   });
+
+  it("runs tasks planned as read-only with code files as research, and gives the report built on them the survey and their reports (tomlkit comparison, attempt 13)", async () => {
+    // That run at 8k: three of the report's tasks were planned with "changes": false and globs of code files. They
+    // ran as change tasks limited to code, and the writer waiting for them was briefed as if the code had changed:
+    // its first message had neither the survey nor their reports, and the report named no place in the code.
+    const purpose: NewTask & { changes: boolean } = { id: "purpose", title: "Analyze project purpose", instructions: "Find what the project does and its public API.", fileScope: ["pkg/**/*.py"], dependsOn: [], changes: false };
+    const finds: NewTask & { changes: boolean } = { id: "finds", title: "Find refactoring opportunities", instructions: "Find the longest functions and repeated code.", fileScope: ["pkg/**/*.py", "pkg/parser.py"], dependsOn: [], changes: false };
+    const report: NewTask = { id: "report", title: "Write ANALYSIS.md", instructions: "Write ANALYSIS.md from what was found.", fileScope: ["ANALYSIS.md"], dependsOn: ["purpose", "finds"] };
+    const { seen, store, runId } = await firstMessages([purpose, finds, report], 8192);
+    const tasks = (await store.load(runId)).tasks;
+    expect(tasks.filter((t) => t.readOnly).map((t) => t.id)).toEqual(["purpose", "finds"]);
+    // Each reads as a researcher, told where to start, and is never told it may change those files.
+    const research = seen.get("Find refactoring opportunities")!;
+    expect(research.first).toContain("This is a research task.");
+    expect(research.first).toContain("Where to start reading: pkg/**/*.py, pkg/parser.py");
+    expect(research.first).not.toContain("Files you may change");
+    expect(research.system).toMatch(/research agent/);
+    // The writer waits for tasks that change no code: it writes from the survey, with the larger share, and both
+    // reports come before the survey rather than being cut for it.
+    const { system, first } = seen.get("Write ANALYSIS.md")!;
+    expect(estimateTokens(system) + estimateTokens(first)).toBeGreaterThan(Math.floor(8192 * HEAD_SHARE));
+    expect(first).toContain('[report from sub-agent "Analyze project purpose"] Nothing to do.');
+    expect(first).toContain('[report from sub-agent "Find refactoring opportunities"] Nothing to do.');
+    expect(first).toContain("Your document is about the project as it is");
+    expect((first.match(/^- pkg\/mod_\d\d\.py:\d+ Thing\d+\.method_\d: /gm) ?? []).length).toBeGreaterThan(10);
+    expect(first).not.toContain("[... truncated to fit the context window]\n</untrusted_data>");
+  });
+
+  it("does not show a report that code changes wait for the plan's other code tasks (tomlkit comparison, attempt 12)", async () => {
+    // That run: four code tasks did not wait for the report, its writer was shown them as the plan's other tasks,
+    // and wrote them down as its findings and its plan in place of what the survey showed.
+    const report: NewTask = { id: "report", title: "Write ANALYSIS.md", instructions: "Create ANALYSIS.md with the project's purpose, its architecture, five refactoring opportunities and a plan.", fileScope: ["ANALYSIS.md"], dependsOn: [] };
+    const early: NewTask = { id: "early", title: "Shorten the parser", instructions: "Shorten `Parser.parse_value` in pkg/parser.py.", fileScope: ["pkg/parser.py"], dependsOn: [] };
+    const held = { id: "held", title: "Carry out the plan", instructions: "Carry out section 4 of ANALYSIS.md.", fileScope: ["pkg/mod_00.py"], dependsOn: ["report"] };
+    const { seen } = await firstMessages([report, early], 8192, (store, runId) => store.setLater(runId, { findings: ["report"], tasks: [held] }));
+    const { first } = seen.get("Write ANALYSIS.md")!;
+    expect(first).not.toContain("The other tasks this request was planned into");
+    expect(first).not.toContain("Shorten `Parser.parse_value`");
+    expect(first).toContain("Your document is about the project as it is");
+  });
 });

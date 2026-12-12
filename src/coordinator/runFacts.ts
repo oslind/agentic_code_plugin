@@ -402,6 +402,16 @@ export function writesDocumentsOnly(fileScope: string[]): boolean {
   return fileScope.length > 0 && fileScope.every((p) => /\.(md|markdown|rst|txt|adoc)$/i.test(p) || /(^|\/)[A-Z][A-Z_-]+$/.test(p));
 }
 
+/**
+ * Whether the planner said a task only reads ("changes": false) while giving it files that are not documents only:
+ * the files are where it starts reading, and it runs read-only (Task.readOnly). A document planned as read-only is
+ * not: run 4 planned "Write docs/usage.md" so, and the file was its writer's to write.
+ */
+export function readOnlyAsPlanned(t: { fileScope?: string[]; changes?: boolean }): boolean {
+  const files = t.fileScope ?? [];
+  return t.changes === false && files.length > 0 && !writesDocumentsOnly(files);
+}
+
 /** Shown where the user's message is longer than the room a document's writer has for it. */
 export const MESSAGE_CUT = "\n[… the rest of the message is not shown: no room in the context window]";
 

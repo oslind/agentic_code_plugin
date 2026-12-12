@@ -79,8 +79,10 @@ export function taskSkill(kind: TaskKind, catalog?: SkillCatalog): Skill {
  */
 export function templateOf(kind: TaskKind, task: Pick<Task, "title" | "instructions" | "fileScope">, facts: BriefFacts = {}, catalog?: SkillCatalog): string {
   const body = taskSkill(kind, catalog).body;
+  // A research task the planner gave files to (Task.readOnly) may not write them: they are where it starts reading.
+  const startAt = kind === "research" && task.fileScope.length ? `\n\nWhere to start reading: ${task.fileScope.join(", ")}` : "";
   const given: Record<string, string> = {
-    task: task.instructions,
+    task: `${task.instructions}${startAt}`,
     files: task.fileScope.join(", ") || "none",
     check: facts.check ? `\`${facts.check}\`` : "the project's tests (if it has any)",
   };
@@ -89,7 +91,7 @@ export function templateOf(kind: TaskKind, task: Pick<Task, "title" | "instructi
   const runs = kind === "change" && hasCodeToRun(task);
   const forThis = body.replace(/^\{\{#code\}\}[ \t]*\n([\s\S]*?)^\{\{\/code\}\}[ \t]*\n?/gm, (_all, part: string) => (runs ? part : ""));
   const filled = forThis.replace(/\{\{\s*(task|files|check)\s*\}\}/g, (_all, name: string) => given[name]!);
-  const asked = /\{\{\s*task\s*\}\}/.test(body) ? "" : `${task.instructions}\n\n`;
+  const asked = /\{\{\s*task\s*\}\}/.test(body) ? "" : `${given.task}\n\n`;
   return `Task: ${task.title}\n\n${asked}${filled}`;
 }
 

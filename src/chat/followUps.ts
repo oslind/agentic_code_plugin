@@ -2,7 +2,7 @@ import { publishDrafts } from "../coordinator/orchestrator";
 import { OverlayFiles, pendingBase } from "../changes/overlay";
 import { ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
-import { PendingChange, Run, Task } from "../state/types";
+import { PendingChange, readsOnly, Run, Task } from "../state/types";
 import { ToolCall } from "../tools/protocol";
 import { ConversationStore } from "./conversationStore";
 import { WorkspaceSandbox } from "../tools/sandbox";
@@ -119,7 +119,7 @@ export class FollowUps {
     const workspaceRoot = run.workspaceRoot ?? (await this.conversations.load(conversationId)).workspaceRoot;
     const root = await this.host.openFolder(workspaceRoot);
     if (!root) throw new Error(`${workspaceRoot} is not open in VS Code, so the sub-agent cannot read it.`);
-    const research = run.kind === "research" || task.fileScope.length === 0;
+    const research = run.kind === "research" || readsOnly(task);
     const key = `${run.id}:${task.id}`;
     const abort = new AbortController();
     const disk = await WorkspaceSandbox.create(root);

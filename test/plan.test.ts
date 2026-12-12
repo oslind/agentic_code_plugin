@@ -52,6 +52,11 @@ describe("repairPlan", () => {
     const plan = planSchema.parse({ tasks: [t("a", [], ["./src//a.ts", "src/a.ts"])] });
     expect(repairPlan(plan).plan.tasks[0]?.fileScope).toEqual(["src/a.ts"]);
   });
+  it("does not order a task planned as read-only after one that writes the same files: it writes nothing (attempt 13)", () => {
+    const plan = planSchema.parse({ tasks: [t("code", [], ["src/**"]), { ...t("look", [], ["src/**/*.ts"]), changes: false }, { ...t("doc", [], ["NOTES.md"]), changes: false }, t("doc2", [], ["NOTES.md"])] });
+    // A document planned as read-only is still its writer's to write (run 4), so it is ordered as before.
+    expect(repairPlan(plan).repairs).toEqual([{ taskId: "doc2", addedDependency: "doc", reason: "file scopes overlap" }]);
+  });
 });
 
 describe("a plan without dependsOn", () => {
@@ -71,6 +76,10 @@ describe("fix-up tasks on the same file", () => {
     expect(merged[0]).toMatchObject({ instructions: expect.stringMatching(/^Do a\.\n\nAlso \(planned as a separate task[^)]*follow the user's request[^)]*\): Do c\.$/), fileScope: ["src/stats.js"], dependsOn: ["b"] });
     expect(merged[2]!.dependsOn).toEqual(["a"]);
     expect(mergeSameFileTasks([t("x", []), t("y", [])]).map((x) => x.id)).toEqual(["x", "y"]);
+  });
+  it("never joins a change into a task planned as read-only on the same files, which would then run read-only", () => {
+    const t = (id: string, fileScope: string[], changes?: boolean) => ({ id, title: `Task ${id}`, instructions: `Do ${id}.`, fileScope, dependsOn: [], ...(changes === undefined ? {} : { changes }) });
+    expect(mergeSameFileTasks([t("look", ["src/stats.js"], false), t("fix", ["src/stats.js"]), t("fix2", ["src/stats.js"], true)]).map((x) => x.id)).toEqual(["look", "fix"]);
   });
 });
 

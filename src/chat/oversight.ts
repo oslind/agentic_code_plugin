@@ -4,7 +4,7 @@ import { unaskedFixes } from "../coordinator/verify";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { hasFacts, measureRun, runFactsText, writesDocumentsOnly } from "../coordinator/runFacts";
 import { draftProblemsOf } from "../changes/moduleStyle";
-import { PendingChange, Run, RunEvent, Task } from "../state/types";
+import { PendingChange, readsOnly, Run, RunEvent, Task } from "../state/types";
 import { ConversationStore } from "./conversationStore";
 import { CoordinatorReply } from "../worker/worker";
 import { answerSubAgent } from "../coordinator/consult";
@@ -295,7 +295,7 @@ export class Oversight {
     const limit = Math.min(MAX_REVIEW_ROUNDS, this.host.delegationLimits().reviewRounds ?? 1);
     const round = this.reviewRounds.get(key) ?? 0;
     const final: ReviewSkip | undefined = skip ?? (round >= limit ? "limit_reached" : undefined);
-    const research = task.fileScope.length === 0;
+    const research = readsOnly(task);
     const unreviewed = async (reason: ReviewOutcome, extra: Record<string, unknown> = {}): Promise<ReviewVerdict> => {
       this.reviewOutcomes.set(key, reason);
       await this.tasks.log({ runId, taskId: task.id, type: "coordinator_review", message: "unavailable", data: { reason, research, ...extra } });
