@@ -14,7 +14,7 @@
  */
 import { z } from "zod";
 import { codeRate, CUT_PROMPT_RATE, estimateTokens, stepReplyReserve, tokenRate } from "../context/budget";
-import { Declaration, FileFacts, isTestPath, measuredLines } from "../context/facts";
+import { Declaration, FileFacts, isTestPath, LONG_FUNCTION_LINES, longest, measuredLines } from "../context/facts";
 import { escapeRegExp } from "../context/outline";
 import { DATA_REMINDER, DATA_RULE, safeFileName, toolDataBlock } from "../context/untrusted";
 import { callStructured } from "../llm/structured";
@@ -442,6 +442,11 @@ export interface SurveyRecord {
   files: { path: string; lines: number; uses: string[] }[];
   /** The longest functions and classes, counted by the extension. */
   measured: string[];
+  /**
+   * The functions of the code (not its tests) of LONG_FUNCTION_LINES or more, counted by the extension, longest
+   * first: where each one is declared, to find the readers' points on them. Missing in a record saved before it.
+   */
+  long?: { path: string; line: number; lines: number }[];
   notes: FileNote[];
   /** Readers' points, each with the reader it came from and its place in that reader's list. */
   points: (Point & { share: number; rank: number })[];
@@ -458,12 +463,21 @@ export function surveyRecord(window: number, facts: FileFacts[], incomplete: str
     readers: results.length,
     files: facts.map((f) => ({ path: f.path, lines: f.lines, uses: f.uses })),
     measured: measuredLines(facts),
+    long: longFunctions(facts),
     notes: results.flatMap((r) => r.notes?.files ?? []),
     points: results.flatMap((r, share) => (r.notes?.points ?? []).map((p, rank) => ({ ...p, share, rank }))),
     read: results.filter((r) => r.notes).flatMap((r) => r.share.parts),
     unread: [...results.filter((r) => !r.notes).flatMap((r) => r.share.parts), ...left],
     ...(incomplete ? { incomplete } : {}),
   };
+}
+
+/** Most long functions a record keeps: more than a document's writer has room for points on. */
+const MAX_LONG_FUNCTIONS = 40;
+
+function longFunctions(facts: FileFacts[]): NonNullable<SurveyRecord["long"]> {
+  const code = facts.filter((f) => !isTestPath(f.path));
+  return longest(code, "function", MAX_LONG_FUNCTIONS, LONG_FUNCTION_LINES).map((x) => ({ path: x.path, line: x.d.line, lines: x.lines }));
 }
 
 const count = (n: number) => n.toLocaleString("en-US");
@@ -601,7 +615,7 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
   // With a room given: a place that fits one sub-agent before one that does not; a point with no size is neither.
   const tooLarge = (p: Point) => Number(focus.roomLines !== undefined && (size(p) ?? 0) > focus.roomLines);
   const sorted = [...s.points].sort((a, b) => Number(mine(b.path)) - Number(mine(a.path)) || Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || tooLarge(a) - tooLarge(b) || a.rank - b.rank || a.share - b.share);
-  const pointLines = (everyFile ? acrossFiles(sorted, s.files) : sorted).map(
+  const pointLines = (everyFile ? largestFirst(sorted, s) : sorted).map(
     (p) => `- ${p.path}:${p.line} ${p.name}${size(p) !== undefined && size(p)! > 1 ? ` (${count(size(p)!)} lines${tooLarge(p) ? `, ${TOO_LARGE}` : ""})` : ""}: ${p.note}`,
   );
   const filesBlock = { title: everyFile ? EVERY_FILE : "What each file does (readers' notes):", lines: fileLines, what: "file(s)" };
@@ -663,6 +677,25 @@ function acrossFiles(points: Point[], files: { path: string; lines: number }[]):
     return out;
   };
   return [...spread(points.filter((p) => !isTestPath(p.path))), ...spread(points.filter((p) => isTestPath(p.path)))];
+}
+
+/**
+ * The points for a document about the whole project (DigestFocus.everyFile): first one point on each of the
+ * longest functions the extension counted, the longest first, then the rest as `acrossFiles` orders them.
+ * Comparison on tomlkit, attempt 14: the report's writer had room for 11 of 319 points, one per file, and its
+ * section 3 was the first five of them in the same order: the largest place of each large file was a whole class
+ * (a summary, not a problem), and the small files gave `os.linesep` in `TOMLFile` and a "120+ lines"
+ * `parse_rfc3339` the extension had counted at 55. `Container.append` (194 lines) and `Parser._parse_table` (170)
+ * were in the counted list of the same message with no reader's note shown on them. A record with no `long` list,
+ * saved before it, keeps the order of `acrossFiles`.
+ */
+function largestFirst(points: Point[], s: SurveyRecord): Point[] {
+  const first: Point[] = [];
+  for (const f of s.long ?? []) {
+    const p = points.find((x) => x.path === f.path && x.line === f.line);
+    if (p) first.push(p);
+  }
+  return [...first, ...acrossFiles(points.filter((p) => !first.includes(p)), s.files)];
 }
 
 /** The files block of a document about the whole project (DigestFocus.everyFile). */

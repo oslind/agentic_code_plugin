@@ -162,6 +162,54 @@ describe("the survey for a document about the whole project", () => {
     expect(shown(digest(sized, 20000, { files: [T + "container.py"] })).slice(0, 3)).toEqual(["container.py:35", "container.py:299", "container.py:105"]);
   });
 
+  it("gives a point on each of the longest counted functions first, the longest first (comparison attempt 14)", () => {
+    const fn = (name: string, line: number, end: number) => ({ name, kind: "function" as const, line, end, indent: 4 });
+    const cls = (name: string, line: number, end: number) => ({ name, kind: "class" as const, line, end, indent: 0 });
+    const declared: Record<string, ReturnType<typeof fn>[]> = {
+      "container.py": [cls("Container", 105, 1121), fn("Container.append", 299, 492), fn("Container._render_table", 703, 774)],
+      "items.py": [fn("item", 202, 364), fn("Array.insert", 1809, 1874)],
+      "parser.py": [cls("Parser", 93, 1313), fn("Parser._parse_table", 1010, 1179)],
+      "toml_file.py": [cls("TOMLFile", 18, 59)],
+    };
+    const measuredFiles = files.map((f) => ({ ...f, declarations: declared[f.path.slice(T.length)] ?? [] }));
+    const at = (path: string, line: number, name: string, end?: number): Point => ({ path: T + path, line, name, note: `About ${name}.`, ...(end !== undefined ? { end } : {}) });
+    // In the readers' order: the whole classes, a small file's point, then the long functions, one of them twice.
+    const points = [
+      at("parser.py", 93, "Parser", 1313),
+      at("container.py", 105, "Container", 1121),
+      at("toml_file.py", 18, "TOMLFile", 59),
+      at("items.py", 1809, "Array.insert", 1874),
+      at("container.py", 703, "Container._render_table", 774),
+      at("parser.py", 1010, "Parser._parse_table", 1179),
+      at("container.py", 299, "Container.append", 492),
+      at("container.py", 299, "Container.append", 492),
+      at("items.py", 202, "item", 364),
+    ];
+    points[7] = { ...points[7]!, note: "A second reader on Container.append." };
+    const sized = surveyRecord(8192, measuredFiles, undefined, [{ share: reads[0]!.share, notes: { files: [], points, dropped: 0 } }], []);
+    expect(sized.long).toEqual([
+      { path: T + "container.py", line: 299, lines: 194 },
+      { path: T + "parser.py", line: 1010, lines: 170 },
+      { path: T + "items.py", line: 202, lines: 163 },
+      { path: T + "container.py", line: 703, lines: 72 },
+      { path: T + "items.py", line: 1809, lines: 66 },
+    ]);
+    const shown = (text: string) => [...text.matchAll(/^- tomlkit\/(\S+):(\d+) [^:]*: (.*)$/gm)].map((m) => `${m[1]}:${m[2]}${m[3]!.startsWith("A second") ? " (second)" : ""}`);
+    const order = shown(digest(sized, 20000, { pointsFirst: true, everyFile: true }));
+    // The long functions by their counted size, one point each; then the rest across the files, the largest file first.
+    expect(order.slice(0, 5)).toEqual(["container.py:299", "parser.py:1010", "items.py:202", "container.py:703", "items.py:1809"]);
+    expect(order.slice(5)).toEqual(["container.py:105", "parser.py:93", "toml_file.py:18", "container.py:299 (second)"]);
+    // With room for a few points, all of them are on long functions: none is a whole class or a small file's point.
+    const few = shown(digest(sized, 1400, { pointsFirst: true, everyFile: true }));
+    expect(few.length).toBeGreaterThan(1);
+    expect(few.length).toBeLessThanOrEqual(5);
+    expect(few).toEqual(order.slice(0, few.length));
+    // A task on code keeps the readers' order, and a record saved before the list keeps the order across files.
+    expect(shown(digest(sized, 20000, { files: [T + "parser.py"] })).slice(0, 2)).toEqual(["parser.py:93", "parser.py:1010"]);
+    const older = { ...sized, long: undefined };
+    expect(shown(digest(older, 20000, { pointsFirst: true, everyFile: true })).slice(0, 3)).toEqual(["items.py:202", "container.py:105", "parser.py:93"]);
+  });
+
   it("gives every note when all of them fit, and says nothing is left out", () => {
     const text = digest(record, 20000, { pointsFirst: true, everyFile: true });
     expect(named(text)).toEqual(bySize);
