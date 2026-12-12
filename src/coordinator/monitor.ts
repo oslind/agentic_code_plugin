@@ -4,7 +4,7 @@ import { dataBlock, DATA_REMINDER, DATA_RULE, untrustedSection } from "../contex
 import { assignmentBlock } from "./assignment";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { ChatMessage, ModelProvider } from "../providers/types";
-import { readsOnly, RunEvent, Task } from "../state/types";
+import { RunEvent, Task } from "../state/types";
 import { ToolCall, WRITE_TOOLS } from "../tools/protocol";
 
 /**
@@ -166,7 +166,7 @@ export class AgentMonitor {
     } else if (task) {
       t.title = task.title;
       t.fileScope = task.fileScope;
-      t.research = readsOnly(task);
+      t.research = task.fileScope.length === 0;
     }
     return t;
   }
@@ -333,7 +333,7 @@ export class AgentMonitor {
         const review = reviewOf?.(x.id);
         const verdict = review === undefined || review === "off" ? "" : review === "accepted" ? ", its review accepted its drafts" : review === "sent_back" ? ", sent back to fix its drafts" : ", its drafts did NOT pass review, so they fix nothing";
         const said = x.summary ? `, reported: ${x.summary.replace(/\s+/g, " ").slice(0, 200)}` : t?.steps.at(-1) ? `, now: ${t.steps.at(-1)!.label}` : "";
-        return `- "${x.title}" (${readsOnly(x) ? `read-only${x.fileScope.length ? `, starts at ${x.fileScope.join(", ")}` : ""}` : x.fileScope.join(", ")}): ${x.status.replace("_", " ")}${steps}${drafts}${verdict}${said}`;
+        return `- "${x.title}" (${x.fileScope.length ? x.fileScope.join(", ") : "read-only"}): ${x.status.replace("_", " ")}${steps}${drafts}${verdict}${said}`;
       });
     return lines.length ? lines.join("\n") : undefined;
   }

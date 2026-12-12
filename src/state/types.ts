@@ -18,14 +18,6 @@ export interface Task {
   dependsOn: string[];
   /** Glob patterns the task may write to. */
   fileScope: string[];
-  /**
-   * Set when the planner said the task only reads ("changes": false) and still gave it files that are not documents
-   * only: it runs read-only, and its files are where it starts reading. Comparison attempt 13: three tasks of the
-   * report were planned so, with globs of Python files as their files, ran as change tasks limited to code, and could write nothing
-   * they were asked for. A task with no file at all only reads too (readsOnly). A document planned as read-only is
-   * not taken at its word: run 4 planned "Write docs/usage.md" so, and its writer has to write it.
-   */
-  readOnly?: boolean;
   /** Skills the planner gave this task. Their text is in the sub-agent's first message. */
   skills?: string[];
   status: TaskStatus;
@@ -52,11 +44,6 @@ export interface Task {
   autoRetries?: number;
   createdAt: string;
   updatedAt: string;
-}
-
-/** Whether a task only reads: it has no file it may write, or the planner said it changes nothing (Task.readOnly). */
-export function readsOnly(task: Pick<Task, "fileScope" | "readOnly">): boolean {
-  return task.readOnly === true || task.fileScope.length === 0;
 }
 
 export interface Run {

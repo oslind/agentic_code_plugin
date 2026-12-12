@@ -1,5 +1,5 @@
 import { TASK_KINDS } from "../coordinator/brief";
-import { readsOnly, RunEvent, Task } from "../state/types";
+import { RunEvent, Task } from "../state/types";
 import { ChatEntry } from "./types";
 
 type FeedEntry = Omit<ChatEntry, "id" | "time">;
@@ -52,7 +52,7 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
             agentName: task?.title ?? event.taskId,
             tag: "sub-agent started",
             text: `Started sub-agent "${task?.title ?? event.taskId}"${attempt}.\n${
-              task && readsOnly(task) ? "Read-only: it may not change any files." : `May change: ${task?.fileScope.join(", ") ?? "its files"}`
+              task && task.fileScope.length === 0 ? "Read-only: it may not change any files." : `May change: ${task?.fileScope.join(", ") ?? "its files"}`
             }${
               task ? `\nTask: ${short(task.instructions, 300)}` : ""
             }`,

@@ -17,16 +17,14 @@ import { compactConversation, compactionNote, planCompaction } from "./compactio
 import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchPurpose, researchQuestions, researchRoundLimit } from "./coordinatorChat";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { detectChecks } from "../checks/detect";
-import { runAllChecks } from "../checks/runner";
-import { failureLines, withoutFolder } from "../checks/failures";
-import { commandEventData, Worker } from "../worker/worker";
+import { Worker } from "../worker/worker";
 import { AnswerCheck, claimOf, Verification, verifyRoundLimit } from "../coordinator/verify";
 import { changedFilesOf, describeOutcome } from "./outcome";
 import { Conversation } from "./types";
 import { resumableTasks, resumeState } from "../state/resume";
 import { ChatHost } from "./host";
 import { ChatSession } from "./session";
-import { CODE_RATE_WHEN_UNKNOWN, splitShare, dealShares, digest, digestChars, fittingPlaces, measureCodeRate, notesText, partName, readerBrief, readerOverhead, readShare, Share, ShareNotes, shareChars, shareTitle, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyRecord, CheckerRecord, checkerRecord } from "./survey";
+import { CODE_RATE_WHEN_UNKNOWN, splitShare, dealShares, digest, digestChars, fittingPlaces, measureCodeRate, notesText, partName, readerBrief, readerOverhead, readShare, Share, ShareNotes, shareChars, shareTitle, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyRecord } from "./survey";
 import { roomLines, targetRoom } from "../coordinator/targets";
 import { measureProject } from "../context/facts";
 import { StructuredOutputError } from "../llm/structured";
@@ -835,64 +833,12 @@ export class RunLoop {
     await Promise.all(Array.from({ length: Math.max(1, Math.min(this.host.researchLimits().maxParallel, added.length)) }, readerLoop));
     await this.s.settle();
     signal.throwIfAborted();
-    const checkers = await this.projectCheckers(c, run.id, root, signal);
-    const record: SurveyRecord = { ...surveyRecord(window, facts.files, facts.incomplete, results, left), ...(checkers.length ? { checkers } : {}) };
+    const record = surveyRecord(window, facts.files, facts.incomplete, results, left);
     await this.tasks.setSurvey(run.id, record);
     this.host.log("info", `Survey: ${results.filter((r) => r.notes).length} of ${results.length} reader(s) gave notes, ${record.points.length} point(s) kept. ${surveyCoverage(record)}`);
     // The notes are the readers' words, so the coordinator model gets this entry as fenced data.
     await this.s.append(c.id, { author: "coordinator", runId: run.id, quoted: true, text: `Research finished.\n\n${digest(record, digestChars(window, 0.2))}` });
     return run.id;
-  }
-
-  /**
-   * The project's own linter and type checker (found from its config files, checks/detect.ts), run once on the code as
-   * it is, in a copy, before the work is planned. What they report goes with the survey to the planner and to each
-   * sub-agent, and a draft is measured against it again (orchestrator.addedFailures). Comparison attempt 13: mypy went
-   * from 10 errors to 48 and ruff from 0 findings to 44, and no step of the run had run either. Asked for like any
-   * command while "Run commands" is off; one that is not allowed, not installed or too slow is left out, and said so.
-   * No model call.
-   */
-  private async projectCheckers(c: Conversation, runId: string, root: string, signal: AbortSignal): Promise<CheckerRecord[]> {
-    const sandbox = await WorkspaceSandbox.create(root);
-    const found = await sandbox
-      .listFiles("**", 2000)
-      .then((files) => detectChecks(files, (p) => sandbox.readFile(p).catch(() => undefined)))
-      .catch(() => []);
-    const commands = found.filter((x) => x.name === "lint" || x.name === "typecheck").map((x) => ({ name: x.name, command: x.command }));
-    if (!commands.length) return [];
-    const [task] = await this.tasks.addTasks(runId, [{ id: "checkers", title: "Run the project's own checkers", instructions: `Run ${commands.map((x) => x.command).join(" and ")} once on the code as it is, before the work is planned.`, fileScope: [] }]);
-    await this.tasks.setStatus(runId, task!.id, "running");
-    this.s.busy = "Running the project's own checkers on the code as it is…";
-    this.s.changed();
-    const scratch = new ScratchCopy(root, [`survey-${runId.slice(0, 8)}`, "checkers"], this.host.scratchLinkDirs?.(c.workspaceRoot) ?? []);
-    let dir: string | undefined;
-    try {
-      const results = await runAllChecks(
-        commands,
-        async () => (dir = await scratch.sync(new Map())),
-        signal,
-        (check) => this.approvals.approveAgentCommand(c.id, runId, task!, { tool: "run_command", command: check.command, reason: "to measure the code as it is before the work is planned" }),
-        this.host.terminal?.(c.workspaceRoot),
-      );
-      signal.throwIfAborted();
-      const out = commands.map((k, i) => {
-        const r = results[i]!;
-        return checkerRecord(k.name, k.command, r, failureLines(withoutFolder(r.compare ?? r.output, dir)));
-      });
-      for (const [i, r] of results.entries()) if (!r.skipped) await this.tasks.log({ runId, taskId: task!.id, type: "command", message: commands[i]!.command, data: { ...commandEventData(commands[i]!.command, r), check: commands[i]!.name } });
-      const summary = out.map((x) => `${x.command}: ${x.ran ? (x.passed ? "passes" : `${x.total} finding(s)`) : `did not run (${x.why})`}`).join("\n");
-      await this.tasks.updateTask(runId, task!.id, { summary, changedFiles: [] });
-      await this.tasks.setStatus(runId, task!.id, "done");
-      await this.tasks.log({ runId, taskId: task!.id, type: "checkers_measured", message: summary, data: { checkers: out.map((x) => ({ name: x.name, command: x.command, ran: x.ran, passed: x.passed, total: x.total })) } });
-      return out;
-    } catch (err) {
-      const stopped = signal.aborted;
-      await this.tasks.setStatus(runId, task!.id, stopped ? "cancelled" : "failed", stopped ? "Stopped" : (err as Error).message);
-      if (stopped) throw err;
-      return [];
-    } finally {
-      await scratch.remove().catch(() => undefined);
-    }
   }
 
   /** Send-backs per batch researcher, for reviewBatch. */

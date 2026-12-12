@@ -13,7 +13,7 @@ import { ConversationStore } from "../src/chat/conversationStore";
 import { buildCoordinatorMessages, coordinatorTurn } from "../src/chat/coordinatorChat";
 import { readExtents } from "../src/chat/coverage";
 import { eventToEntry } from "../src/chat/eventFeed";
-import { checkerRecord, checkersThatRan, countedBySurvey, SurveyRecord, EVERY_FILE, CODE_RATE_WHEN_UNKNOWN, codeSample, measureCodeRate, shareChars, splitShare, checkedNotes, codeNames, dealShares, digest, digestChars, fittingPlaces, MAX_SHARE_TOKENS, namesNotInFiles, notesText, partText, readerMessages, Share, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyMode } from "../src/chat/survey";
+import { EVERY_FILE, CODE_RATE_WHEN_UNKNOWN, codeSample, measureCodeRate, shareChars, splitShare, checkedNotes, codeNames, dealShares, digest, digestChars, fittingPlaces, MAX_SHARE_TOKENS, namesNotInFiles, notesText, partText, readerMessages, Share, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyMode } from "../src/chat/survey";
 import { declarationsOf, measuredLines, measureFile, measureProject, usesOf } from "../src/context/facts";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
@@ -356,33 +356,6 @@ describe("the survey as text for a prompt", () => {
     expect(text.indexOf("LIMIT: Defined twice.")).toBeLessThan(text.indexOf("Second point of reader one."));
     expect(text.indexOf("What each file does")).toBeLessThan(text.indexOf("Readers' points"));
   });
-  it("shows what the project's own checkers report: all of it for the plan and a document, a task's own files only for a task on code", () => {
-    const checked: SurveyRecord = {
-      ...record,
-      checkers: [
-        checkerRecord("typecheck", "python -m mypy .", { passed: false, output: "" }, ["pkg/a.py:3: error: Missing return statement [return]", "pkg/b.py:9: error: Name \"x\" is not defined [name-defined]"]),
-        checkerRecord("lint", "ruff check .", { passed: false, notFound: true, output: "ruff: not found" }, []),
-      ],
-    };
-    const planner = digest(checked, 4000, { pointsFirst: true });
-    expect(planner).toContain("Run by the extension before the work: the project's own checkers on the code as it is (their output, as printed):\n- python -m mypy .: 2 finding(s)\n  pkg/a.py:3: error: Missing return statement [return]\n  pkg/b.py:9: error: Name \"x\" is not defined [name-defined]\n- ruff check .: did not run (not installed)");
-    expect(planner.indexOf("Counted by the extension")).toBeLessThan(planner.indexOf("Run by the extension before the work"));
-    expect(planner.indexOf("Run by the extension before the work")).toBeLessThan(planner.indexOf("Readers' points"));
-    const mine = digest(checked, 4000, { files: ["pkg/b.py"] });
-    expect(mine).toContain("- python -m mypy .: 2 finding(s), 1 of them in this task's files\n  pkg/b.py:9: error");
-    expect(mine).not.toContain("pkg/a.py:3: error");
-    expect(mine).not.toContain("ruff");
-    expect(digest(checked, 4000, { files: ["pkg/zzz.py"] })).not.toContain("Run by the extension before the work");
-    // The counts are counted facts: a document may give them.
-    expect(countedBySurvey(checked)).toContain("python -m mypy .: 2 findings");
-    expect(countedBySurvey(checked)).not.toContain("ruff check .");
-    expect(checkersThatRan(checked)).toEqual([{ name: "typecheck", command: "python -m mypy ." }]);
-    expect(checkerRecord("lint", "npm run lint", { passed: false, skipped: true, output: "" }, ["x"])).toEqual({ name: "lint", command: "npm run lint", ran: false, passed: false, total: 0, findings: [], why: "not allowed to run" });
-    // A strict type checker's findings on untyped tests come after those on the code, and are counted apart.
-    const strict = checkerRecord("typecheck", "python -m mypy .", { passed: false, output: "" }, ["tests/test_a.py:1: error: Function is missing a type annotation [no-untyped-def]", "pkg/a.py:3: error: Missing return statement [return]"]);
-    expect(strict).toMatchObject({ total: 2, inTests: 1, findings: ["pkg/a.py:3: error: Missing return statement [return]", "tests/test_a.py:1: error: Function is missing a type annotation [no-untyped-def]"] });
-    expect(digest({ ...record, checkers: [strict] }, 4000, { pointsFirst: true })).toContain("- python -m mypy .: 2 finding(s), 1 of them in test files\n  pkg/a.py:3: error");
-  });
   it("never passes its size, and says what it had no room for", () => {
     for (const max of [600, 900, 1500, 4000]) expect(digest(record, max).length).toBeLessThanOrEqual(Math.max(max, 520));
     expect(digest(record, 650)).toMatch(/more (file\(s\)|line\(s\)|point\(s\)) not shown: no room in the context window/);
@@ -516,10 +489,8 @@ describe("the settings", () => {
 
 describe("a survey in the chat", () => {
   let dir: string;
-  let commandsOn = false;
   beforeEach(async () => {
     resetTokenCounts();
-    commandsOn = false;
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "agentic-survey-"));
     await fs.mkdir(path.join(dir, "ws", "pkg"), { recursive: true });
     await fs.mkdir(path.join(dir, "ws", "tests"), { recursive: true });
@@ -568,7 +539,7 @@ describe("a survey in the chat", () => {
       delegationLimits: () => ({ maxTasks: 12, maxResearchers: 5, progressEvery: 0, reviewRounds: 0, survey, surveyReaders }),
       checksFor: async () => ({ saved: undefined, defaults: [], detected: [] }),
       saveChecks: async () => {},
-      permissions: () => ({ editFiles: true, sensitiveFiles: false, commands: commandsOn }),
+      permissions: () => ({ editFiles: true, sensitiveFiles: false, commands: false }),
       setPermission: async () => {},
       showChange: async () => {},
       closeChange: async () => {},
@@ -619,28 +590,6 @@ describe("a survey in the chat", () => {
     expect(planner).not.toContain('[report from sub-agent "Read pkg/parser.py');
     const planRun = state.entries.find((e) => e.kind === "plan")!.runId!;
     expect((await tasks.load(planRun)).survey!.points).toHaveLength(1);
-  });
-  it("runs the project's own linter once on the code as it is, and the planner and the planned run get what it reports (tomlkit comparison, attempt 13)", async () => {
-    // That run: mypy went from 10 errors to 48 and ruff from 0 findings to 44, and no step of the run had run either.
-    commandsOn = true;
-    await fs.writeFile(path.join(dir, "ws", "package.json"), JSON.stringify({ name: "pkg", scripts: { lint: "node lint.js" } }));
-    await fs.writeFile(path.join(dir, "ws", "lint.js"), 'console.log("pkg/parser.py:3: error: Name \\"helper\\" is not used  [unused]");\nconsole.log("pkg/util.py:1: error: Missing return type  [no-untyped-def]");\nprocess.exit(1);\n');
-    const { controller, requests, tasks } = setup([research("whole"), notes, ...thenPlan], "coordinator");
-    await controller.send("Analyse the project and refactor what is worst.");
-    const state = (await controller.state()).current!;
-    const surveyRun = await tasks.load(state.entries.find((e) => e.kind === "research")!.runId!);
-    expect(surveyRun.tasks.map((t) => `${t.title}: ${t.status}`)).toEqual(["Read lint.js and 3 more file(s): done", "Run the project's own checkers: done"]);
-    expect(surveyRun.survey!.checkers).toEqual([
-      { name: "lint", command: "npm run lint", ran: true, passed: false, total: 2, findings: ['pkg/parser.py:3: error: Name "helper" is not used [unused]', "pkg/util.py:1: error: Missing return type [no-untyped-def]"] },
-    ]);
-    const log = await tasks.readLog(surveyRun.id);
-    expect(log.some((e) => e.type === "command" && e.taskId === "checkers" && e.message === "npm run lint")).toBe(true);
-    // The planner gets it with the survey, fenced, before the readers' points.
-    const planner = requests.at(-1)!.messages[1]!.content;
-    expect(planner).toMatch(/<untrusted_data source="the survey of the project's code">[\s\S]*Run by the extension before the work: the project's own checkers on the code as it is \(their output, as printed\):\n- npm run lint: 2 finding\(s\)\n {2}pkg\/parser\.py:3: error: Name "helper" is not used \[unused\]\n {2}pkg\/util\.py:1: error[\s\S]*Readers' points[\s\S]*<\/untrusted_data>/);
-    // The planned run keeps it: its drafts are measured against it again.
-    const planRun = state.entries.find((e) => e.kind === "plan")!.runId!;
-    expect((await tasks.load(planRun)).survey!.checkers).toHaveLength(1);
   });
   it("reads the whole code before a plan the coordinator says needs it", async () => {
     const { controller, requests, tasks } = setup([JSON.stringify({ reply: "Planning.", action: "plan", goal: "change", complete: false, request: "Refactor the worst function of the project.", scope: "whole" }), notes, planOf], "coordinator");
@@ -887,45 +836,5 @@ describe("a sub-agent of a run planned from a survey", () => {
     expect(first.indexOf("Readers' points")).toBeLessThan(first.indexOf("What each file does (readers' notes):"));
     // By then the code task is done: what it changed is in the measured facts, not in a list of plans.
     expect(first).not.toContain("The other tasks this request was planned into");
-  });
-
-  it("runs tasks planned as read-only with code files as research, and gives the report built on them the survey and their reports (tomlkit comparison, attempt 13)", async () => {
-    // That run at 8k: three of the report's tasks were planned with "changes": false and globs of code files. They
-    // ran as change tasks limited to code, and the writer waiting for them was briefed as if the code had changed:
-    // its first message had neither the survey nor their reports, and the report named no place in the code.
-    const purpose: NewTask & { changes: boolean } = { id: "purpose", title: "Analyze project purpose", instructions: "Find what the project does and its public API.", fileScope: ["pkg/**/*.py"], dependsOn: [], changes: false };
-    const finds: NewTask & { changes: boolean } = { id: "finds", title: "Find refactoring opportunities", instructions: "Find the longest functions and repeated code.", fileScope: ["pkg/**/*.py", "pkg/parser.py"], dependsOn: [], changes: false };
-    const report: NewTask = { id: "report", title: "Write ANALYSIS.md", instructions: "Write ANALYSIS.md from what was found.", fileScope: ["ANALYSIS.md"], dependsOn: ["purpose", "finds"] };
-    const { seen, store, runId } = await firstMessages([purpose, finds, report], 8192);
-    const tasks = (await store.load(runId)).tasks;
-    expect(tasks.filter((t) => t.readOnly).map((t) => t.id)).toEqual(["purpose", "finds"]);
-    // Each reads as a researcher, told where to start, and is never told it may change those files.
-    const research = seen.get("Find refactoring opportunities")!;
-    expect(research.first).toContain("This is a research task.");
-    expect(research.first).toContain("Where to start reading: pkg/**/*.py, pkg/parser.py");
-    expect(research.first).not.toContain("Files you may change");
-    expect(research.system).toMatch(/research agent/);
-    // The writer waits for tasks that change no code: it writes from the survey, with the larger share, and both
-    // reports come before the survey rather than being cut for it.
-    const { system, first } = seen.get("Write ANALYSIS.md")!;
-    expect(estimateTokens(system) + estimateTokens(first)).toBeGreaterThan(Math.floor(8192 * HEAD_SHARE));
-    expect(first).toContain('[report from sub-agent "Analyze project purpose"] Nothing to do.');
-    expect(first).toContain('[report from sub-agent "Find refactoring opportunities"] Nothing to do.');
-    expect(first).toContain("Your document is about the project as it is");
-    expect((first.match(/^- pkg\/mod_\d\d\.py:\d+ Thing\d+\.method_\d: /gm) ?? []).length).toBeGreaterThan(10);
-    expect(first).not.toContain("[... truncated to fit the context window]\n</untrusted_data>");
-  });
-
-  it("does not show a report that code changes wait for the plan's other code tasks (tomlkit comparison, attempt 12)", async () => {
-    // That run: four code tasks did not wait for the report, its writer was shown them as the plan's other tasks,
-    // and wrote them down as its findings and its plan in place of what the survey showed.
-    const report: NewTask = { id: "report", title: "Write ANALYSIS.md", instructions: "Create ANALYSIS.md with the project's purpose, its architecture, five refactoring opportunities and a plan.", fileScope: ["ANALYSIS.md"], dependsOn: [] };
-    const early: NewTask = { id: "early", title: "Shorten the parser", instructions: "Shorten `Parser.parse_value` in pkg/parser.py.", fileScope: ["pkg/parser.py"], dependsOn: [] };
-    const held = { id: "held", title: "Carry out the plan", instructions: "Carry out section 4 of ANALYSIS.md.", fileScope: ["pkg/mod_00.py"], dependsOn: ["report"] };
-    const { seen } = await firstMessages([report, early], 8192, (store, runId) => store.setLater(runId, { findings: ["report"], tasks: [held] }));
-    const { first } = seen.get("Write ANALYSIS.md")!;
-    expect(first).not.toContain("The other tasks this request was planned into");
-    expect(first).not.toContain("Shorten `Parser.parse_value`");
-    expect(first).toContain("Your document is about the project as it is");
   });
 });

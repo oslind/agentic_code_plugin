@@ -1,4 +1,4 @@
-import { checkersThatRan, digest, digestChars, namesNotInFiles } from "../chat/survey";
+import { digest, digestChars, namesNotInFiles } from "../chat/survey";
 import { GAVE_UP_LEAD } from "./brief";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, tokenRate } from "../context/budget";
 import { userRulesOf } from "../context/userRules";
@@ -18,7 +18,7 @@ import { detectChecks } from "../checks/detect";
 import { ProviderError } from "../providers/openaiCompatible";
 import { ModelProvider } from "../providers/types";
 import { needsWhatFailed, NotAdded, readyTasks, TaskStore } from "../state/taskStore";
-import { PendingChange, readsOnly, Run, Task } from "../state/types";
+import { PendingChange, Run, Task } from "../state/types";
 import { roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
 import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
@@ -288,7 +288,7 @@ export class Orchestrator {
     const drafted = new Set((run.changes ?? []).filter((c) => c.status === "pending" || c.status === "accepted").map((c) => c.path));
     // Looked up inside the workspace only (resolveExisting refuses a path that leaves it).
     const sandbox = await WorkspaceSandbox.create(this.root);
-    for (const t of failed.filter((x) => !readsOnly(x))) {
+    for (const t of failed) {
       const files: string[] = [];
       for (const raw of t.fileScope) {
         const file = /[*?[\]{}]/.test(raw) ? undefined : normalizeWorkspacePath(raw);
@@ -323,15 +323,8 @@ export class Orchestrator {
     const asked = documents ? documentPurpose(`${task.title}\n${task.instructions}`, run.userRequest, digestChars(this.o.provider.contextWindow, HEAD_SHARE * 0.25)) : "";
     if (asked) parts.unshift({ name: "the user's own message", priority: 95, text: asked });
     const facts = documents ? measureRun(run, await this.o.store.readLog(this.o.runId).catch(() => []), task.id) : undefined;
-    // The code is as it was and this task waits only for tasks that change no code: documents (a report planned as one
-    // task per section, attempt 6) or research. Attempt 13: the report's writer waited for three tasks planned as
-    // read-only with code files; it was briefed as if the code had changed, and its first message had neither the
-    // survey nor their reports.
-    const changesNoCode = (id: string) => {
-      const t = run.tasks.find((x) => x.id === id);
-      return !!t && (readsOnly(t) || writesDocumentsOnly(t.fileScope));
-    };
-    const asItIs = documents && onlyDocumentsSoFar(facts!) && task.dependsOn.every(changesNoCode);
+    // The code is as it was and this task waits for documents only (a report planned as one task per section, attempt 6).
+    const asItIs = documents && onlyDocumentsSoFar(facts!) && task.dependsOn.every((id) => writesDocumentsOnly(run.tasks.find((t) => t.id === id)?.fileScope ?? []));
     const fromSurvey = !!run.survey && asItIs;
     // The survey of the code the run was planned from: what bears on this task's files first, sized to the window.
     // Comparison on tomlkit: the report on the whole project was written from four research reports cut to 600
@@ -367,14 +360,7 @@ export class Orchestrator {
     }
     // A document written before any work is often about the plan itself (a report that ends with what will be
     // changed). Attempt 4: the report's plan was made up by its writer, and the tasks that ran were other ones.
-    // Not a document that held changes of code wait for: they are planned again from what it finds (chat/planLater.ts),
-    // so the changes are its to choose. Attempt 12: such a report's writer was shown four code tasks that did not wait
-    // for it, and wrote them down as its findings and its plan in place of what the survey showed.
-    const awaited = !!run.later?.findings.includes(task.id);
-    const planned =
-      documents && !awaited && (asItIs || !hasFacts(facts!))
-        ? run.tasks.filter((t) => t.id !== task.id && !["done", "failed", "cancelled"].includes(t.status) && !readsOnly(t) && t.fileScope.some((f) => !writesDocumentsOnly([f]))).slice(0, 10)
-        : [];
+    const planned = documents && (asItIs || !hasFacts(facts!)) ? run.tasks.filter((t) => t.id !== task.id && !["done", "failed", "cancelled"].includes(t.status) && t.fileScope.some((f) => !writesDocumentsOnly([f]))).slice(0, 10) : [];
     if (planned.length) {
       parts.push({
         name: "the other tasks of the plan",
@@ -401,15 +387,13 @@ export class Orchestrator {
       });
     }
     const done = task.dependsOn.map((id) => run.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && t.status === "done" && !!t.summary);
-    // Each report whole when the window has the room (they share a quarter of the task message's part of it). A
-    // document on the project as it is is written from them and the survey: they come before the survey, which is
-    // put together again for the room they leave, and they have a third of the larger first message.
-    const each = Math.max(600, Math.floor(digestChars(this.o.provider.contextWindow, fromSurvey ? DOCUMENT_HEAD_SHARE * 0.3 : HEAD_SHARE * 0.25) / Math.max(1, done.length)));
+    // Each report whole when the window has the room (they share a quarter of the task message's part of it).
+    const each = Math.max(600, Math.floor(digestChars(this.o.provider.contextWindow, HEAD_SHARE * 0.25) / Math.max(1, done.length)));
     const reports = done.map((t) => {
       const said = t.summary!.replace(/\s+/g, " ");
       return `- [report from sub-agent "${t.title}"] ${said.length > each ? `${said.slice(0, each)} [… cut: no room in the context window]` : said}`;
     });
-    if (reports.length) parts.push({ name: "the reports of the tasks it builds on", priority: fromSurvey ? 68 : 60, text: untrustedSection("The tasks you build on are done. Their reports:", "reports from the tasks you build on", reports.join("\n")) });
+    if (reports.length) parts.push({ name: "the reports of the tasks it builds on", priority: 60, text: untrustedSection("The tasks you build on are done. Their reports:", "reports from the tasks you build on", reports.join("\n")) });
     // A task that writes a document gets the work so far as the extension measured it, not only as the reports tell
     // it (coordinator/runFacts.ts): what each draft changes, how each command last ended, which tasks failed.
     if (facts) {
@@ -449,11 +433,6 @@ export class Orchestrator {
    * on the copy with them, and the failure lines of the two are compared (checks/failures.ts). Until now a failed
    * command was only looked at when the whole request was verified, and one that failed both ways counted as
    * "failed before", however many failures the draft added. Asked about once per command; no model call.
-   *
-   * The project's own linter and type checker, when the survey ran them on the code as it is, are measured the same
-   * way for every draft of code, whether the sub-agent ran them or not: what they report with the drafts and not
-   * without them goes back to it by rule. Comparison attempt 13: kept drafts imported `typing.Float`, which does not
-   * exist, and mypy went from 10 errors to 48; nothing in the run had run it.
    */
   private async addedFailures(
     task: Task,
@@ -473,10 +452,7 @@ export class Orchestrator {
       latest.delete(line);
       latest.set(line, e.data?.passed === false && e.data?.timedOut !== true);
     }
-    const own = [...latest].filter(([, f]) => f).map(([line]) => line).slice(-MAX_COMPARED_COMMANDS);
-    const code = !readsOnly(task) && [...overlay.writes.keys()].some((p) => !writesDocumentsOnly([p]));
-    const checkers = code ? checkersThatRan((await this.o.store.load(this.o.runId)).survey).map((c) => c.command).filter((c) => !own.includes(c)) : [];
-    const failed = [...own, ...checkers];
+    const failed = [...latest].filter(([, f]) => f).map(([line]) => line).slice(-MAX_COMPARED_COMMANDS);
     if (!failed.length) return [];
     const before = new Map<string, string>();
     const created: string[] = [];
@@ -665,10 +641,9 @@ export class Orchestrator {
         terminal: this.o.terminal,
         task,
         context: note,
-        // A task that only reads ("changes": false in the plan, or no file it may write) works and reports as a
-        // researcher, as the review (oversight.ts) and the chat already treat it. Its files, if it has any, are where
-        // it starts reading (brief.ts).
-        readOnly: readsOnly(task),
+        // A task with no file it may write only reads ("changes": false in the plan): it works and reports as a
+        // researcher, as the review (oversight.ts) and the chat already treat it.
+        readOnly: task.fileScope.length === 0,
         // The task is handed over as its template (coordinator/brief.ts): what to do, how to work, the form of the report.
         brief: { check: await this.testCommand() },
         headShare,
@@ -845,7 +820,7 @@ export class Orchestrator {
         // retry. A failure that is the same without this sub-agent's writes is not caused by them, and when another task of
         // the run changes other files the fix can be theirs: after the fix rounds the draft is kept and the failure is
         // left to verification on all drafts together, which sends fix-ups.
-        const othersFix = old.length === failed.length && (await this.o.store.load(this.o.runId)).tasks.some((t) => t.id !== task.id && !readsOnly(t) && t.fileScope.some((f) => !task.fileScope.includes(f)));
+        const othersFix = old.length === failed.length && (await this.o.store.load(this.o.runId)).tasks.some((t) => t.id !== task.id && t.fileScope.some((f) => !task.fileScope.includes(f)));
         if (round >= this.o.maxFixRounds && othersFix) {
           await this.log("checks_preexisting", `Checks still fail (${failed.map((c) => c.name).join(", ")}) after ${round} fix round(s), only the way they failed without this sub-agent's changes; the draft is kept and left to verification`, task.id, { checks: failed.map((c) => c.name), afterFixRounds: round });
           break;
@@ -926,7 +901,7 @@ export class Orchestrator {
     const run = await this.o.store.load(this.o.runId).catch(() => undefined);
     const mine = new Set(task.fileScope);
     return (run?.tasks ?? []).filter(
-      (t) => t.id !== task.id && !["done", "failed", "cancelled"].includes(t.status) && !readsOnly(t) && t.fileScope.some((f) => !mine.has(f)),
+      (t) => t.id !== task.id && !["done", "failed", "cancelled"].includes(t.status) && t.fileScope.length > 0 && t.fileScope.some((f) => !mine.has(f)),
     );
   }
 

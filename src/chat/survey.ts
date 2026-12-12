@@ -450,58 +450,6 @@ export interface SurveyRecord {
   unread: SharePart[];
   /** Why not every code file was measured, if so. */
   incomplete?: string;
-  /** What the project's own linter and type checker report on the code as it is, run once before planning. */
-  checkers?: CheckerRecord[];
-}
-
-/**
- * One of the project's own checkers (its linter or type checker, found from its config files by checks/detect.ts),
- * run once on the code as it is. Its finding lines are the tool's output: project data, fenced wherever they go.
- */
-export interface CheckerRecord {
-  name: string;
-  command: string;
-  /** False when it did not run to an end: not allowed, not installed, or timed out. */
-  ran: boolean;
-  passed: boolean;
-  /** How many findings it printed, counted from its output (checks/failures.ts). */
-  total: number;
-  /** How many of them are in test files. */
-  inTests?: number;
-  /** Its finding lines, those in code files before those in test files, at most MAX_CHECKER_LINES. */
-  findings: string[];
-  /** Why it did not run, when it did not. */
-  why?: string;
-}
-
-/** Finding lines of one checker kept with the survey. */
-export const MAX_CHECKER_LINES = 60;
-const CHECKER_LINE = 220;
-
-/** A checker's result as kept with the survey: what it printed, counted, never more than the room for it. */
-export function checkerRecord(name: string, command: string, r: { passed: boolean; skipped?: boolean; notFound?: boolean; timedOut?: boolean; output: string }, lines: string[]): CheckerRecord {
-  const ran = !r.skipped && !r.notFound && !r.timedOut;
-  const why = r.skipped ? "not allowed to run" : r.notFound ? "not installed" : r.timedOut ? "timed out" : undefined;
-  // What is wrong in the code comes before what is wrong in its tests: a project's type checker set to strict can
-  // print hundreds of findings on untyped tests, and the existing tests are not the work's to change.
-  const inTest = (l: string) => isTestPath(/^(\S+?)[:(]/.exec(l)?.[1] ?? "");
-  const ordered = [...lines.filter((l) => !inTest(l)), ...lines.filter(inTest)];
-  const tests = lines.filter(inTest).length;
-  return {
-    name,
-    command,
-    ran,
-    passed: ran && r.passed,
-    total: ran ? lines.length : 0,
-    ...(ran && tests ? { inTests: tests } : {}),
-    findings: ran ? ordered.slice(0, MAX_CHECKER_LINES).map((l) => (l.length > CHECKER_LINE ? `${l.slice(0, CHECKER_LINE)} …` : l)) : [],
-    ...(why ? { why } : {}),
-  };
-}
-
-/** The checkers of a survey that ran to an end: what a draft is measured against again (orchestrator.addedFailures). */
-export function checkersThatRan(s: Pick<SurveyRecord, "checkers"> | undefined): { name: string; command: string }[] {
-  return (s?.checkers ?? []).filter((c) => c.ran).map((c) => ({ name: c.name, command: c.command }));
 }
 
 export function surveyRecord(window: number, facts: FileFacts[], incomplete: string | undefined, results: { share: Share; notes?: ShareNotes }[], left: SharePart[]): SurveyRecord {
@@ -626,7 +574,6 @@ export function countedBySurvey(s: SurveyRecord): string {
     ...s.files.map((f) => `${f.path}: ${n(f.lines)} lines, uses ${f.uses.length}`),
     ...s.measured.map((l) => `${l} ${l.replace(/(\d),(?=\d{3})/g, "$1")}`),
     ...s.points.map((p) => `${p.path}:${n(p.line)}${p.end !== undefined ? ` to ${n(p.end)}, ${n(p.end - p.line + 1)} lines` : ""}`),
-    ...(s.checkers ?? []).filter((c) => c.ran).map((c) => `${c.command}: ${n(c.total)} findings`),
   ].join("\n");
 }
 
@@ -665,26 +612,15 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
   };
   const measuredBlock = { title: "Counted by the extension, not by a model:", lines: s.measured.map(whole), what: "line(s)" };
   const pointsBlock = { title: "Readers' points, each with the line where what it names begins:", lines: pointLines, what: "point(s)" };
-  // What the project's own checkers report: every finding for the plan and a document, a task's own files' only for a
-  // task on code (those are the ones it can fix, or must not add to).
-  const checkerLines = (s.checkers ?? []).flatMap((c) => {
-    if (!c.ran) return focus.files ? [] : [`- ${c.command}: did not run (${c.why ?? "no result"})`];
-    const found = focus.files ? c.findings.filter((l) => (focus.files ?? []).some((f) => l.startsWith(f.replace(/\*.*$/, "")))) : c.findings;
-    if (focus.files && !found.length) return [];
-    const more = c.total - c.findings.length;
-    const where = focus.files ? `, ${found.length} of them in this task's files` : c.inTests ? `, ${c.inTests} of them in test files` : "";
-    return [`- ${c.command}: ${c.passed ? "passes" : `${c.total} finding(s)${where}`}${more > 0 && !focus.files ? ` (the first ${c.findings.length} below, those in code files first)` : ""}`, ...found.map((l) => `  ${l}`)];
-  });
-  const checkersBlock = { title: "Run by the extension before the work: the project's own checkers on the code as it is (their output, as printed):", lines: checkerLines, what: "line(s)" };
   // Each block may use a share of the room that is left when its turn comes; the last one gets all of it.
   // A document about the whole project is as much about its files as about the points: the files take half of what
   // the counted facts leave, the points the other half, and the files stand after the points as everywhere else.
-  const shown: (typeof filesBlock)[] = focus.pointsFirst ? [measuredBlock, checkersBlock, pointsBlock, filesBlock] : [checkersBlock, filesBlock, measuredBlock, pointsBlock];
+  const shown: (typeof filesBlock)[] = focus.pointsFirst ? [measuredBlock, pointsBlock, filesBlock] : [filesBlock, measuredBlock, pointsBlock];
   const order: [typeof filesBlock, number][] = everyFile
-    ? [[measuredBlock, 0.25], [checkersBlock, 0.15], [filesBlock, 0.5], [pointsBlock, 1]]
+    ? [[measuredBlock, 0.25], [filesBlock, 0.5], [pointsBlock, 1]]
     : focus.pointsFirst
-      ? [[measuredBlock, 0.25], [checkersBlock, 0.15], [pointsBlock, 0.7], [filesBlock, 1]]
-      : [[checkersBlock, 0.2], [filesBlock, 0.45], [measuredBlock, 0.35], [pointsBlock, 1]];
+      ? [[measuredBlock, 0.25], [pointsBlock, 0.7], [filesBlock, 1]]
+      : [[filesBlock, 0.45], [measuredBlock, 0.35], [pointsBlock, 1]];
   let room = Math.max(0, maxChars - head.length - 2);
   const out = new Map<typeof filesBlock, string>();
   for (const [i, [b, share]] of order.entries()) {

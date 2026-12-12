@@ -5,14 +5,10 @@ import { randomUUID } from "crypto";
 import { Mutex } from "../util/mutex";
 import { ChatMessage } from "../providers/types";
 import { combineDrafts } from "../changes/combine";
-import { readOnlyAsPlanned } from "../coordinator/runFacts";
 import { AcceptanceCheck, PendingChange, Run, RunEvent, SetAsideReason, Task, TaskCheckpoint, TaskStatus, TRANSITIONS } from "./types";
 
 export type NewTask = Pick<Task, "title" | "instructions"> &
-  Partial<Pick<Task, "id" | "parentId" | "dependsOn" | "fileScope" | "skills" | "readOnly">> & {
-    /** The planner's own word: false when the task only reads. Kept as Task.readOnly where it has files that are not documents only. */
-    changes?: boolean;
-  };
+  Partial<Pick<Task, "id" | "parentId" | "dependsOn" | "fileScope" | "skills">>;
 
 /**
  * Saves runs as JSON on disk so they survive restarts and can be resumed.
@@ -171,7 +167,6 @@ export class TaskStore {
       dependsOn: t.dependsOn ?? [],
       fileScope: t.fileScope ?? [],
       ...(t.skills?.length ? { skills: [...t.skills] } : {}),
-      ...(t.readOnly === true || readOnlyAsPlanned(t) ? { readOnly: true } : {}),
       status: "pending",
       attempts: 0,
       createdAt: time,
