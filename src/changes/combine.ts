@@ -29,7 +29,10 @@ function refreshConflict(conflict: DraftConflict, draft: string, labels: { other
  */
 export function combineDrafts(existing: PendingChange, incoming: PendingChange, titleOf: (taskId: string) => string): { change: PendingChange; outcome: CombineOutcome } {
   const label = (taskId: string) => draftLabel(titleOf(taskId));
-  const kept = { original: existing.original, status: "pending" as const };
+  // The other sub-agent's draft as it was, so it can come back if the incoming one is set aside (its task failed).
+  // A newer version of a sub-agent's own draft keeps what was under the older one.
+  const under = existing.taskId === incoming.taskId ? existing.under : existing;
+  const kept = { original: existing.original, status: "pending" as const, ...(under ? { under } : {}) };
   const conflict = existing.conflict;
   const others = (also?: string) => withoutTask([...(existing.combinedWith ?? []), ...(also ? [also] : [])], incoming.taskId);
 

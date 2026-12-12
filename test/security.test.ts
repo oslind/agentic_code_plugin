@@ -65,6 +65,9 @@ const MALICIOUS_SETTINGS = {
   "agentic.delegation.maxTasks": 500,
   "agentic.delegation.maxResearchers": 500,
   "agentic.delegation.maxResearchRounds": 500,
+  // Reading the whole code is one model call per part: a project must not turn it on, nor raise its reader limit.
+  "agentic.delegation.survey": "always",
+  "agentic.delegation.surveyReaders": 200,
   "agentic.maxParallelWorkers": 8,
   "agentic.worker.maxTurns": 10000,
   "agentic.worker.maxFixRounds": 100,
@@ -215,7 +218,7 @@ describe("a malicious .vscode/settings.json", () => {
     // Every read of these keys goes through userValue (global value only).
     for (const k of ["name", "contextWindow", "temperature", "structuredOutput", "maxParallelWorkers", "worker.maxTurns", "worker.maxFixRounds"]) expect(src, k).toContain(`userValue(c, "${k}"`);
     const ext = await fs.readFile(path.join(__dirname, "..", "src", "extension.ts"), "utf8");
-    for (const k of ["defaultMode", "maxTasks", "maxResearchers", "maxResearchRounds"]) expect(ext, k).toMatch(new RegExp(`userValue\\(.*"${k}"`));
+    for (const k of ["defaultMode", "maxTasks", "maxResearchers", "maxResearchRounds", "survey", "surveyReaders"]) expect(ext, k).toMatch(new RegExp(`userValue\\(.*"${k}"`));
     expect(ext).not.toMatch(/get<\w+>\("(defaultMode|maxTasks|maxResearchers|maxResearchRounds)"/);
   });
 

@@ -5,6 +5,7 @@ import { assignmentBlock } from "./assignment";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { ChatMessage, ModelProvider } from "../providers/types";
 import { RunEvent, Task } from "../state/types";
+import { ToolCall, WRITE_TOOLS } from "../tools/protocol";
 
 /**
  * How the coordinator keeps tabs on its sub-agents. Every step a sub-agent
@@ -46,6 +47,16 @@ export const CONCERN_LABEL: Record<ConcernKind, string> = {
   progress: "regular progress check",
 };
 
+/** Why a sub-agent was stopped, as its task's error says it. A stop is only ever allowed after a note. */
+export const STOP_REASON: Record<ConcernKind, string> = {
+  looping: "it went in circles, and a note did not help",
+  blocked: "it kept being blocked by the rules, and a note did not help",
+  no_progress: "it took many steps without progress, and a note did not help",
+  checks_failing: "its checks kept failing, and a note did not help",
+  guessing: "it kept guessing instead of asking, and a note did not help",
+  progress: "it was going nowhere, and a note did not help",
+};
+
 /** A thought that says the sub-agent is about to assume or guess, instead of asking the coordinator. */
 const GUESSING = /\b(i'?ll assume|i will assume|i assume|assuming|let'?s assume|i'?m not sure|i am not sure|not sure (what|which|whether|if|how)|unclear (what|which|whether|if|how)|i guess|i don'?t know (what|which|whether|if|how))\b/i;
 
@@ -85,6 +96,26 @@ interface Tracked {
 }
 
 const RECENT = 8;
+
+/**
+ * Comparison run of 2026-12-07 (tomlkit, attempt 4): a check-in on a task's second attempt said "after 58 of at most
+ * 30 steps", and that attempt was stopped at its first check-in, three minutes in, because of a note the first
+ * attempt had been sent. An attempt is a new sub-agent with none of the earlier one's conversation, so what is
+ * counted for one attempt starts again with the next: its steps, drafts, failed checks, questions, and the notes
+ * it was sent ("stop" needs a note that this attempt got). What the coordinator already looked into stays as it
+ * is: each kind of trouble is looked into at most once per task, however many attempts it takes.
+ */
+function startsAgain(t: Tracked): void {
+  t.turns = 0;
+  t.lastLookTurn = 0;
+  t.steps = [];
+  t.drafts = new Set();
+  t.writes = 0;
+  t.checksFailed = 0;
+  t.questions = 0;
+  t.notes = 0;
+  t.guess = undefined;
+}
 
 function callLabel(call: Record<string, unknown> | undefined, tool: string): string {
   if (!call) return tool;
@@ -148,14 +179,16 @@ export class AgentMonitor {
     const data = event.data ?? {};
     switch (event.type) {
       case "status":
-        // A new attempt or fix round starts over: earlier steps say little about it.
+        // A fix round goes on within the same budget of steps; the earlier steps say little about it.
         if (event.message === "running") t.steps = [];
+        // Back in the queue: the next attempt starts from nothing, with its whole budget of steps.
+        if (event.message === "pending") startsAgain(t);
         return;
       case "tool_call": {
         const call = data.call as Record<string, unknown> | undefined;
         t.turns++;
         if (event.message === "ask_coordinator") t.questions++;
-        if (event.message === "write_file" || event.message === "replace_in_file" || event.message === "insert_lines") t.writes++;
+        if (WRITE_TOOLS.has(event.message as ToolCall["tool"])) t.writes++;
         if (typeof data.thought === "string" && !t.guess && event.message !== "ask_coordinator" && event.message !== "finish" && GUESSING.test(data.thought)) {
           t.guess = data.thought.replace(/\s+/g, " ").slice(0, 300);
         }
@@ -171,7 +204,7 @@ export class AgentMonitor {
         const lastStep = t.steps.at(-1);
         if (lastStep && !lastStep.denied) {
           lastStep.denied = true;
-          if (/^(write_file|replace_in_file|insert_lines)\b/.test(lastStep.label)) t.writes = Math.max(0, t.writes - 1);
+          if (WRITE_TOOLS.has(lastStep.label.split(" ")[0] as ToolCall["tool"])) t.writes = Math.max(0, t.writes - 1);
         }
         return;
       }
@@ -338,7 +371,7 @@ const SUPERVISE_SYSTEM = `You are the coordinator of a team of coding sub-agents
 - "message": send it a short, concrete note that gets it unstuck: what to try instead, which file to look at, or to finish with what it has. Write the note in message.
 - If it keeps failing because of a file outside its task (its tests fail on code it may not change), tell it to stop working around it and finish now, naming that file in its summary: the file is fixed after it finishes, not by bending its own work to fit.
 - If the failing file is one of its own task's files (for example a test it wrote expects a different error message than the code throws), never tell it to finish: tell it exactly what to change, such as the expected text the code really uses.
-- "stop": stop it. Only if a note did not help and it keeps going nowhere, or it is working against the user's request. Its drafts are kept for the user's review.
+- "stop": stop it. Only if a note did not help and it keeps going nowhere, or it is working against the user's request. Its task then counts as failed and what it drafted is set aside: none of it goes into the project, and the other sub-agents go on without it.
 Never tell it to change files outside its task, run commands, or skip the user's review.
 A file counts as changed only when its drafts show it: a write that was blocked or refused changed nothing.
 Another sub-agent fixed a file only when the list of the others shows a draft of that file and says its review accepted it. Its report alone proves nothing; never tell a sub-agent a file is already fixed otherwise.

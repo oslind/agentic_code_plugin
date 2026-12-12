@@ -1,17 +1,22 @@
 import { escapeRegExp } from "../context/outline";
+import { changeFact, keptDrafts, pathsNamed } from "../coordinator/runFacts";
 import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
-import { planRequest } from "../coordinator/planner";
+import { planRequest, planSizedMessage, PlanResult } from "../coordinator/planner";
+import { changesCode, DEFAULT_MAX_TASKS, stageAfterFindings } from "../coordinator/plan";
+import { foundText, laterTasks, waitingText } from "./planLater";
 import { RunOutcome } from "../coordinator/orchestrator";
+import { coordinatePart } from "../coordinator/coordinate";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { TaskStore } from "../state/taskStore";
-import { Run, Task } from "../state/types";
+import { PendingChange, Run, Task } from "../state/types";
 import { ConversationStore } from "./conversationStore";
 import { untrustedSection } from "../context/untrusted";
 import { CutOff, describeCutOff, failedCommandsOf, ResearchReport, summarizeRun, synthesizeFindings, withDeniedNotice, withFailedCommandsNotice, withoutModelWarnings } from "./synthesis";
 import { compactConversation, compactionNote, planCompaction } from "./compaction";
 import { asksForEdit, claimsChangeMade, continueChange, namesFile, coordinatorHistoryBudget, coordinatorTurn, CoordinatorResult, isReadOnlyPlan, isGoAhead, researchPurpose, researchQuestions, researchRoundLimit } from "./coordinatorChat";
 import { WorkspaceSandbox } from "../tools/sandbox";
+import { detectChecks } from "../checks/detect";
 import { Worker } from "../worker/worker";
 import { AnswerCheck, claimOf, Verification, verifyRoundLimit } from "../coordinator/verify";
 import { changedFilesOf, describeOutcome } from "./outcome";
@@ -19,6 +24,10 @@ import { Conversation } from "./types";
 import { resumableTasks, resumeState } from "../state/resume";
 import { ChatHost } from "./host";
 import { ChatSession } from "./session";
+import { CODE_RATE_WHEN_UNKNOWN, splitShare, dealShares, digest, digestChars, fittingPlaces, measureCodeRate, notesText, partName, readerBrief, readerOverhead, readShare, Share, ShareNotes, shareChars, shareTitle, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyRecord } from "./survey";
+import { roomLines, targetRoom } from "../coordinator/targets";
+import { measureProject } from "../context/facts";
+import { StructuredOutputError } from "../llm/structured";
 import { DoneBar } from "./viewState";
 import { clip, clipLine, describePlan, isUnstarted, plural, title } from "./helpers";
 import { learnedSoFar, ownRequest, runScope, userMessagesOf, userRequestOf } from "./scope";
@@ -213,6 +222,7 @@ export class RunLoop {
           maxResearchers: this.host.delegationLimits().maxResearchers,
           historyTokens: this.host.coordinatorHistoryTokens?.(),
           continuation,
+          wholeCode: surveyModeFrom(this.host.delegationLimits().survey) === "coordinator",
         },
         { signal: abort.signal, onAttempt: (n, err) => n > 0 && this.host.log("warn", `Coordinator retry ${n}: ${err}`) },
       );
@@ -252,7 +262,13 @@ export class RunLoop {
           await this.s.append(c.id, { author: "coordinator", text: `Your question is about ${codeFiles(tooMany, askedCut)} of the project, too many to read one by one. The researchers will search instead, and the answer will say that not every file was read. Name a folder to have every file in it read.` });
           if (!t.questions?.length) t = { ...t, questions: [userRequest ?? text] };
         }
-        researchRuns.push(await this.research(c, t, abort.signal, round > 1 ? learnedSoFar(c.entries) : undefined, userRequest));
+        // The whole code, read once in parts sized to the model's window (chat/survey.ts), when the user's settings
+        // ask for it: always, or when the coordinator said its research needs the whole code. A question about
+        // named files keeps its own file-by-file reading above.
+        const mode = surveyModeFrom(this.host.delegationLimits().survey);
+        const surveyed = round === 1 && !unread?.length && (mode === "always" || (mode === "coordinator" && t.scope === "whole")) ? await this.survey(c, t, abort.signal, userRequest ?? text) : undefined;
+        if (mode !== "off" && round === 1 && !surveyed && !unread?.length) this.host.log("info", mode === "coordinator" ? `The coordinator gave its research the scope "${t.scope ?? "none"}", so the code is not read as a whole.` : "No code files were found to read as a whole.");
+        researchRuns.push(surveyed ?? (await this.research(c, t, abort.signal, round > 1 ? learnedSoFar(c.entries) : undefined, userRequest)));
         c = await this.conversations.load(c.id);
         // Files still unopened get another round before the coordinator answers, while rounds are left.
         if (files && round < maxRounds && coverageOf(files, await this.checkedIn(researchRuns, files)).unread.length) {
@@ -320,7 +336,10 @@ export class RunLoop {
         this.s.changed();
         let planThinking: string | undefined;
         c = await this.conversations.load(c.id);
-        const learned = learnedSoFar(c.entries);
+        // A survey of the code made for this message: its readers' reports are not repeated one by one as "learned";
+        // the planner gets the survey itself, the measured facts and the points first, sized to its window.
+        const survey = await this.surveyOf(researchRuns);
+        const learned = learnedSoFar(survey ? c.entries.filter((e) => e.runId !== survey.runId || e.kind !== "report") : c.entries);
         // Run 53: the coordinator's request for "returns celsius + 273.15, and export it" was "returns celsius +
         // 27.315 and exports it as default" (only-this-file), and for "Make sure toCelsius(212) returns 100" it took
         // "Add input validation" from a research report (already-done). The plan made tasks of both, and reviews and
@@ -335,6 +354,7 @@ export class RunLoop {
           this.host.log("info", "This is the conversation's first message, so the plan is made from the user's own words and not from the coordinator's rewrite of them.");
           t = { ...t, request: own };
         }
+        const projectFiles = await WorkspaceSandbox.create(c.workspaceRoot).catch(() => undefined);
         const result = await planRequest(
           provider,
           {
@@ -342,11 +362,13 @@ export class RunLoop {
             userWords: userRequest,
             earlierUserWords: userMessagesOf(c.entries).filter((m) => m.trim() !== userRequest?.trim()).slice(-3),
             references: await this.renameReferences(c.workspaceRoot, userRequest ?? t.request),
-            outlines: await WorkspaceSandbox.create(c.workspaceRoot)
-              .then((files) => outlinesOfNamedFiles(files, fileTree, [t.request, userRequest ?? ""]))
-              .catch(() => undefined),
+            outlines: projectFiles && (await outlinesOfNamedFiles(projectFiles, fileTree, [t.request, userRequest ?? ""]).catch(() => undefined)),
+            // Each task's place in the code is measured against what one sub-agent can have in front of it.
+            project: projectFiles,
             fileTree,
             learned,
+            survey: survey && digest(survey.record, digestChars(provider.contextWindow, 0.2), { pointsFirst: true, roomLines: roomLines(targetRoom(provider.contextWindow)) }),
+            fits: survey && fittingPlaces(survey.record, roomLines(targetRoom(provider.contextWindow))),
             maxTasks: this.host.delegationLimits().maxTasks,
             skills: await this.skillsFor(c.workspaceRoot),
           },
@@ -378,14 +400,29 @@ export class RunLoop {
           return;
         }
         const run = await this.tasks.createRun(recorded, c.workspaceRoot, undefined, learned, userRequest);
+        // Each sub-agent of the run gets the part of the survey that bears on its files (orchestrator.briefingFor).
+        if (survey) await this.tasks.setSurvey(run.id, survey.record);
         planned = true;
         this.s.runOwner.set(run.id, c.id);
         await this.conversations.update(c.id, (x) => x.runIds.push(run.id));
-        await this.tasks.addTasks(run.id, result.plan.tasks);
+        // Code tasks that wait for research or a document are planned again once it is done (plan.ts stageAfterFindings).
+        const staged = stageAfterFindings(result.plan.tasks);
+        await this.tasks.addTasks(run.id, staged.now);
+        if (staged.later.length) {
+          await this.tasks.setLater(run.id, { findings: staged.findings, tasks: staged.later });
+          await this.tasks.log({ runId: run.id, type: "plan_staged", message: `${staged.later.length} task(s) wait for ${staged.findings.join(", ")} and are planned again once it is done`, data: { findings: staged.findings, later: staged.later.map((x) => x.id) } });
+        }
         for (const r of result.repairs) {
           await this.tasks.log({ runId: run.id, taskId: r.taskId, type: "plan_repair", message: `${r.taskId} now waits for ${r.addedDependency}: ${r.reason}` });
         }
+        for (const j of result.joined ?? []) {
+          await this.tasks.log({ runId: run.id, taskId: j.into, type: "plan_joined", message: `${j.taskId} was joined into ${j.into}: both write the same document` });
+        }
+        const sized = planSizedMessage(result.sizes);
+        if (sized) await this.tasks.log({ runId: run.id, type: "plan_sized", message: sized, data: { sentBack: result.sizes!.sentBack.map((x) => x.taskId), left: result.sizes!.left.map((x) => x.taskId) } });
         const n = result.plan.tasks.length;
+        const findingTitles = staged.findings.map((id) => `"${staged.now.find((x) => x.id === id)?.title ?? id}"`).join(", ");
+        const later = staged.later.length ? ` ${staged.later.length} of them wait${staged.later.length === 1 ? "s" : ""} for what ${findingTitles} find${staged.findings.length === 1 ? "s" : ""}, and will be planned again from that.` : "";
         await this.s.append(c.id, {
           author: "coordinator",
           kind: "plan",
@@ -393,8 +430,8 @@ export class RunLoop {
           thinking: clip(planThinking),
           text:
             this.s.mode === "act"
-              ? `Plan: ${n} task(s), each for one sub-agent. Starting now.`
-              : `Proposed plan: ${n} task(s), each for one sub-agent. Press "Run it" (or say "go") to start, or tell me what to change.`,
+              ? `Plan: ${n} task(s), each for one sub-agent.${later} Starting now.`
+              : `Proposed plan: ${n} task(s), each for one sub-agent.${later} Press "Run it" (or say "go") to start, or tell me what to change.`,
         });
         if (result.droppedContext.length) this.host.log("warn", `Left out of the plan prompt: ${result.droppedContext.join(", ")}`);
         for (const x of result.snappedScopes ?? []) this.host.log("warn", `Plan task ${x.taskId}: the file "${x.from}" is not in the project; using "${x.to}".`);
@@ -403,7 +440,13 @@ export class RunLoop {
       };
 
       if (turn.action === "plan") {
-        await makePlan(turn, false);
+        // A plan the coordinator says needs the whole code: every line is read first, and the plan is made from that.
+        const surveyed = surveyModeFrom(this.host.delegationLimits().survey) === "coordinator" && turn.scope === "whole" ? await this.survey(c, { ...turn, questions: [] }, abort.signal, userRequest ?? text) : undefined;
+        if (surveyed) {
+          researchRuns.push(surveyed);
+          c = await this.conversations.load(c.id);
+        }
+        await makePlan(turn, !!surveyed);
       } else if (turn.action === "run" && pending) {
         startRun = pending.id;
       } else if (turn.action === "research") {
@@ -590,6 +633,12 @@ export class RunLoop {
     // Researchers' commands run in their own copy of the project, made when the first one runs.
     const scratches: ScratchCopy[] = [];
     const provider = this.host.provider(c.workspaceRoot);
+    // The project's own test command, found by the extension from the project's files: the example researchers are shown.
+    const exampleCommand = await sandbox
+      .listFiles("**", 2000)
+      .then((files) => detectChecks(files, (p) => sandbox.readFile(p).catch(() => undefined)))
+      .then((found) => found.find((x) => x.name === "test")?.command)
+      .catch(() => undefined);
     const queue = [...added];
     this.oversight.supervise(run.id, c.id, maxTurns);
     const workerLoop = async () => {
@@ -612,11 +661,19 @@ export class RunLoop {
             maxTurns,
             signal,
             readOnly: true,
+            // The question is handed over as the research template (coordinator/brief.ts). Not to a researcher that
+            // answers per file: its form is its own.
+            brief: batchFilesOf(task.instructions) ? undefined : {},
             compactSteps: this.host.compactSubAgents?.() ?? false,
             skills,
             terminal,
             checkDir: () => scratch.sync(new Map()),
-            context: [researchPurpose(task.instructions, asked), learned ? untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) : ""].filter(Boolean).join("\n\n") || undefined,
+            // The user's question stays whole; what earlier researchers found gives way first in a small context window.
+            context: [
+              { name: "the user's question", priority: 95, text: researchPurpose(task.instructions, asked) },
+              ...(learned ? [{ name: "what earlier researchers found", priority: 40, text: untrustedSection("What earlier researchers found (build on it, do not repeat it):", "earlier research and sub-agent reports", learned) }] : []),
+            ],
+            exampleCommand,
             // Only commands reach this: a researcher's empty file scope refuses every write.
             approve: async (_reason, call) => call.tool === "run_command" && (await this.approvals.approveAgentCommand(c.id, run.id, task!, call)),
             inbox: () => this.s.drainInbox(run.id, task!.id),
@@ -650,6 +707,137 @@ export class RunLoop {
     signal.throwIfAborted();
     // The reports are the sub-agents' words, so the coordinator model gets this entry as fenced data (Gemini audit, F-10).
     await this.s.append(c.id, { author: "coordinator", runId: run.id, quoted: true, text: `Research finished.${await this.reports(run.id)}` });
+    return run.id;
+  }
+
+  /** The newest survey among these research runs, if one was made. */
+  private async surveyOf(runIds: string[]): Promise<{ runId: string; record: SurveyRecord } | undefined> {
+    for (const id of [...runIds].reverse()) {
+      const record = (await this.tasks.load(id).catch(() => undefined))?.survey;
+      if (record) return { runId: id, record };
+    }
+    return undefined;
+  }
+
+  /**
+   * Reads the whole code once (chat/survey.ts): the extension measures it, deals it out in parts that fit the
+   * model's context window, and gives each part to a reader, a model call with those lines in its prompt and no
+   * tools. Each reader is a task of a research run, so the user sees it, its thinking and its notes like any
+   * sub-agent's. Returns the run, or undefined when the project has no code files to read (ordinary research
+   * then runs instead).
+   */
+  async survey(c: Conversation, turn: CoordinatorResult, signal: AbortSignal, asked?: string): Promise<string | undefined> {
+    const root = await this.host.openFolder(c.workspaceRoot);
+    if (!root) throw new Error(`${c.workspaceRoot} is not open in VS Code, so the sub-agents cannot read it.`);
+    this.s.busy = "Measuring the project's code…";
+    this.s.changed();
+    const { facts, texts } = await measureProject(await WorkspaceSandbox.create(root));
+    if (!facts.files.length) return undefined;
+    const provider = this.host.provider(c.workspaceRoot);
+    const questions = researchQuestions(turn, this.host.delegationLimits().maxResearchers);
+    const brief = readerBrief(questions, asked);
+    const window = provider.contextWindow;
+    // The parts are sized by how this model counts this project's code, measured with one short call (survey.ts).
+    this.s.busy = "Measuring how the model counts the project's code…";
+    this.s.changed();
+    const rate = await measureCodeRate(provider, facts.files, texts, signal);
+    this.host.log("info", rate !== undefined ? `Survey: the model counts about ${rate.toFixed(2)} characters of this project's code per token (measured with one short call), and the readers' parts are sized by that.` : `Survey: the model server gave no token count to measure the code by, so the readers' parts are sized at ${CODE_RATE_WHEN_UNKNOWN} characters per token.`);
+    const { shares, left } = dealShares(facts.files, texts, shareChars(window, readerOverhead(brief), rate), surveyReaderLimit(this.host.delegationLimits().surveyReaders));
+    const run = await this.tasks.createRun(turn.request.trim() || questions.join(" "), c.workspaceRoot, "research");
+    this.s.runOwner.set(run.id, c.id);
+    await this.conversations.update(c.id, (x) => x.runIds.push(run.id));
+    const added = await this.tasks.addTasks(
+      run.id,
+      shares.map((s, i) => ({
+        id: `read-${i + 1}`,
+        title: shareTitle(s),
+        instructions: `Read ${s.parts.map(partName).join("; ")} and write notes: what these lines do, and what in them matters for: ${questions.join(" ")}`.slice(0, 1200),
+        fileScope: [],
+      })),
+    );
+    const lines = facts.files.reduce((n, f) => n + f.lines, 0);
+    const leftLines = left.reduce((n, p) => n + p.to - p.from + 1, 0);
+    await this.s.append(c.id, {
+      author: "coordinator",
+      kind: "research",
+      runId: run.id,
+      text: `The project's code is ${lines.toLocaleString("en-US")} lines in ${facts.files.length} file(s). Sending ${added.length} reader(s), each with a part of it that fits the model's context window (${window.toLocaleString("en-US")} tokens), so every line is read once. They only read.${
+        left.length ? ` ${leftLines.toLocaleString("en-US")} lines are left over at the limit of ${added.length} readers (agentic.delegation.surveyReaders) and will not be read; the result says which.` : ""
+      }${facts.incomplete ? ` Not every code file could be measured: ${facts.incomplete}.` : ""}`,
+    });
+    this.s.busy = `${added.length} reader(s) are reading the code…`;
+    this.s.runningRunId = run.id;
+    this.s.changed();
+    const byPath = new Map(facts.files.map((f) => [f.path, f]));
+    const results: { share: Share; notes?: ShareNotes }[] = shares.map((share) => ({ share }));
+    const queue = added.map((task, i) => ({ task, i }));
+    const readerLoop = async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        const { task, i } = next;
+        if (signal.aborted) {
+          await this.tasks.setStatus(run.id, task.id, "cancelled", "Stopped");
+          continue;
+        }
+        await this.tasks.setStatus(run.id, task.id, "running");
+        const share = shares[i]!;
+        try {
+          let thinking: string | undefined;
+          const read = async (sh: Share) =>
+            (
+              await readShare(this.s.agentProvider(provider, run.id, task.id), sh, texts, byPath, brief, {
+                signal,
+                onThinking: (x) => (thinking = x),
+                onAttempt: (n, err) => n > 0 && this.host.log("warn", `Reader "${task.title}" retry ${n}: ${err}`),
+              })
+            ).notes;
+          let got: { share: Share; notes?: ShareNotes }[];
+          try {
+            got = [{ share, notes: await read(share) }];
+          } catch (err) {
+            // A reader whose reply could not be used reads its part again as two halves (survey.splitShare). In the
+            // final rerun of the 2026-12-07 comparison three readers gave nothing twice, and 1,431 lines went unread.
+            const halves = !signal.aborted && err instanceof StructuredOutputError ? splitShare(share, texts, byPath) : undefined;
+            if (!halves) throw err;
+            await this.tasks.log({ runId: run.id, taskId: task.id, type: "share_split", message: `Its reply could not be used (${(err as Error).message.replace(/\s+/g, " ").slice(0, 200)}), so it reads its part again as two halves: ${halves.map((h) => h.parts.map(partName).join("; ")).join(" | ")}`, data: { halves: halves.map((h) => h.parts.map(partName)) } });
+            got = [];
+            let last: unknown = err;
+            for (const half of halves) {
+              try {
+                got.push({ share: half, notes: await read(half) });
+              } catch (e) {
+                if (signal.aborted) throw e;
+                last = e;
+                got.push({ share: half });
+              }
+            }
+            if (got.every((g) => !g.notes)) throw last;
+          }
+          // The first result takes this reader's place; a second half is one more result of the survey.
+          results[i] = got[0]!;
+          results.push(...got.slice(1));
+          const readParts = got.filter((g) => g.notes).flatMap((g) => g.share.parts);
+          const unreadParts = got.filter((g) => !g.notes).flatMap((g) => g.share.parts);
+          const summary = [...got.filter((g) => g.notes).map((g) => notesText(g.share, g.notes!)), ...(unreadParts.length ? [`Not read (its reply for these lines could not be used): ${unreadParts.map(partName).join("; ")}.`] : [])].join("\n\n");
+          // The lines were in its prompt: counted as read the way a read_file result is.
+          await this.tasks.log({ runId: run.id, taskId: task.id, type: "files_read", message: readParts.map((p) => p.path).join(", "), data: { reads: readParts.map((p) => ({ path: p.path, from: p.from, to: p.to, total: p.total })), survey: true } });
+          await this.tasks.log({ runId: run.id, taskId: task.id, type: "tool_call", message: "finish", data: { call: { tool: "finish", summary }, thinking: clip(thinking) } });
+          await this.tasks.updateTask(run.id, task.id, { summary, changedFiles: [] });
+          await this.tasks.setStatus(run.id, task.id, "done");
+        } catch (err) {
+          const stopped = signal.aborted;
+          await this.tasks.setStatus(run.id, task.id, stopped ? "cancelled" : "failed", stopped ? "Stopped" : (err as Error).message);
+          if (!stopped) await this.tasks.log({ runId: run.id, taskId: task.id, type: "task_failed", message: (err as Error).message });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(this.host.researchLimits().maxParallel, added.length)) }, readerLoop));
+    await this.s.settle();
+    signal.throwIfAborted();
+    const record = surveyRecord(window, facts.files, facts.incomplete, results, left);
+    await this.tasks.setSurvey(run.id, record);
+    this.host.log("info", `Survey: ${results.filter((r) => r.notes).length} of ${results.length} reader(s) gave notes, ${record.points.length} point(s) kept. ${surveyCoverage(record)}`);
+    // The notes are the readers' words, so the coordinator model gets this entry as fenced data.
+    await this.s.append(c.id, { author: "coordinator", runId: run.id, quoted: true, text: `Research finished.\n\n${digest(record, digestChars(window, 0.2))}` });
     return run.id;
   }
 
@@ -715,6 +903,12 @@ export class RunLoop {
     const reports: ResearchReport[] = [];
     for (const id of runIds) {
       const run = await this.tasks.load(id).catch(() => undefined);
+      // A survey is one report, put together by rule from its readers' notes and sized to the window: a report
+      // per reader would not fit a small one, and the answer would be written from whichever came first.
+      if (run?.survey) {
+        reports.push({ title: "Survey of the project's code", status: "done", text: digest(run.survey, digestChars(this.s.coordinatorProvider(c.workspaceRoot).contextWindow, 0.35)) });
+        continue;
+      }
       for (const t of run?.tasks ?? []) {
         reports.push({ title: t.title, status: t.status.replace("_", " "), text: t.summary ?? (t.error ? `No report: ${t.error}` : "") });
       }
@@ -872,9 +1066,15 @@ export class RunLoop {
     const c = await this.conversations.load(conversationId);
     const question = [...runScope(c.entries, run.id)].reverse().find((e) => e.author === "user" && e.kind !== "direct")?.text ?? run.request;
     const changes = run.changes ?? [];
-    const of = (status: string) => [...new Set(changes.filter((ch) => ch.status === status).map((ch) => ch.path))];
+    const of = (status: string, aside?: PendingChange["setAside"]) => [...new Set(changes.filter((ch) => ch.status === status && ch.setAside === aside).map((ch) => ch.path))];
     // The commands whose latest run in this request failed: given to the model, and named by rule if it leaves one out.
     const failed = failedCommandsOf(runScope(c.entries, run.id));
+    // What each task's kept drafts change, measured: the reply is written from the reports, and a report can say more.
+    const measured = new Map<string, string[]>();
+    for (const ch of keptDrafts(changes)) {
+      const f = changeFact(ch);
+      measured.set(ch.taskId, [...(measured.get(ch.taskId) ?? []), `${ch.path}: ${f.text}`]);
+    }
     const result = await summarizeRun(
       this.s.coordinatorProvider(workspaceRoot),
       {
@@ -885,10 +1085,12 @@ export class RunLoop {
           status: outcome.blocked.includes(t.id) ? "did not start" : t.status.replace("_", " "),
           text: t.summary ?? (t.error ? `No report: ${t.error}` : ""),
           files: [...new Set(changes.filter((ch) => ch.taskId === t.id && ch.status !== "rejected").map((ch) => ch.path))],
+          ...(measured.has(t.id) ? { measured: measured.get(t.id)!.slice(0, 6) } : {}),
         })),
-        drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected") },
+        drafts: { pending: of("pending"), accepted: of("accepted"), rejected: of("rejected"), setAside: of("rejected", "task_failed"), testsFailed: of("rejected", "tests_failed") },
         failedCommands: failed,
         verification: verification && { verified: verification.verified, verdict: claimOf(verification).verdict, evidence: verification.evidence, summary: verification.summary, missing: verification.missing, manualReview: verification.manualReview },
+        howTo: coordinatePart("final reply", run.request, await this.skillsFor(workspaceRoot)),
       },
       { signal, onError: (m) => this.host.log("warn", m) },
     );
@@ -902,13 +1104,21 @@ export class RunLoop {
       });
     }
     if (result.cutOff) await this.s.append(conversationId, { author: "system", tone: "warning", runId: run.id, text: describeCutOff(result.cutOff, "The final reply below") });
+    // The paths the reply itself names (not the notices added below), looked up in the project and the run's drafts.
+    const said = withoutModelWarnings(result.text);
+    const project = result.cutOff ? undefined : await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined);
+    const listed = await project?.listFiles("**", 5000).catch(() => undefined);
+    const notThere =
+      project && listed
+        ? await filesNotThere(said, changes.map((ch) => ch.path), listed, (p) => project.resolveExisting(p).then(() => false, (err: { missing?: boolean }) => err?.missing === true)).catch(() => [])
+        : [];
     await this.s.append(conversationId, {
       author: "coordinator",
       kind: "answer",
       tag: "final reply",
       ...(result.cutOff ? { tone: "warning" as const, cutOff: true } : {}),
       runId: run.id,
-      text: result.cutOff ? `${result.text}\n\n… (cut off here)` : withNotVerifiedNotice(withRejectedNotice(withNoChangeNotice(withFailedCommandsNotice(withDeniedNotice(withoutModelWarnings(result.text), [...this.s.deniedFor(run.id)].filter((d) => question.includes(d))), failed), changes), changes), verification),
+      text: result.cutOff ? `${result.text}\n\n… (cut off here)` : withNotVerifiedNotice(withRejectedNotice(withMissingFilesNotice(withNoChangeNotice(withFailedCommandsNotice(withDeniedNotice(said, [...this.s.deniedFor(run.id)].filter((d) => question.includes(d))), failed), changes), notThere), changes), verification),
       thinking: clip(result.thinking),
     });
     return result.cutOff;
@@ -987,6 +1197,85 @@ export class RunLoop {
   }
 
   /** Runs a plan's sub-agents, or resumes the ones left, then verifies and reports. */
+  /**
+   * Plans the run's held work (Run.later) from what the tasks it waited for found, and adds it to the run. Returns
+   * whether tasks were added. The planner gets the request, the user's words and the survey as for the first plan,
+   * and in place of the first plan's guesses the documents and reports of the finished work (planLater.ts). If no
+   * plan can be made, the held tasks go in as first planned. Stopped while planning: the work stays held, and
+   * Resume plans it.
+   */
+  private async planLater(conversationId: string, workspaceRoot: string, runId: string): Promise<boolean> {
+    const run = await this.tasks.load(runId);
+    const later = run.later;
+    if (!later?.tasks.length) return false;
+    const planning = new AbortController();
+    this.s.abort = planning;
+    this.s.busy = "Coordinator is planning the changes from what was found…";
+    this.s.changed();
+    const held = later.tasks.filter(changesCode);
+    const kept = later.tasks.length - held.length;
+    const provider = this.s.coordinatorProvider(workspaceRoot, runId);
+    let result: PlanResult | undefined;
+    let why = "";
+    try {
+      if (held.length) {
+        const limit = this.host.delegationLimits().maxTasks || DEFAULT_MAX_TASKS;
+        result = await planRequest(
+          provider,
+          {
+            request: run.request,
+            userWords: run.userRequest,
+            found: foundText(run, later.findings, digestChars(provider.contextWindow, 0.25)),
+            waiting: waitingText(held),
+            learned: run.briefing,
+            fileTree: await this.host.fileTree(workspaceRoot, planning.signal).catch(() => undefined),
+            project: await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined),
+            ...(run.survey
+              ? {
+                  survey: digest(run.survey, digestChars(provider.contextWindow, 0.2), { pointsFirst: true, roomLines: roomLines(targetRoom(provider.contextWindow)) }),
+                  fits: fittingPlaces(run.survey, roomLines(targetRoom(provider.contextWindow))),
+                }
+              : {}),
+            // The room the plan has left, and never less than the work was first planned as.
+            maxTasks: Math.max(held.length, limit - run.tasks.length - kept),
+            skills: await this.skillsFor(workspaceRoot),
+          },
+          { signal: planning.signal, onAttempt: (n, err) => n > 0 && this.host.log("warn", `Plan retry ${n}: ${err}`) },
+        );
+      }
+    } catch (err) {
+      if (planning.signal.aborted || this.s.stopping) return false;
+      why = (err as Error).message;
+      this.host.log("warn", `The held tasks could not be planned again (${why}); they run as first planned.`);
+    } finally {
+      if (this.s.abort === planning) this.s.abort = undefined;
+    }
+    if (this.s.stopping) return false;
+    const { tasks, replanned, leftOut } = laterTasks(run, later, result?.plan.tasks);
+    await this.tasks.addTasks(runId, tasks);
+    await this.tasks.setLater(runId, undefined);
+    const ids = new Set(tasks.map((t) => t.id));
+    for (const r of (replanned ? result?.repairs : []) ?? []) {
+      if (ids.has(r.taskId)) await this.tasks.log({ runId, taskId: r.taskId, type: "plan_repair", message: `${r.taskId} now waits for ${r.addedDependency}: ${r.reason}` });
+    }
+    const sized = replanned ? planSizedMessage(result?.sizes) : undefined;
+    if (sized) await this.tasks.log({ runId, type: "plan_sized", message: sized, data: { sentBack: result!.sizes!.sentBack.map((x) => x.taskId), left: result!.sizes!.left.map((x) => x.taskId) } });
+    await this.tasks.log({ runId, type: "plan_later", message: replanned ? `planned again: ${tasks.length} task(s)` : `added as first planned${why ? ` (${why})` : ""}`, data: { replanned, tasks: tasks.map((t) => t.id), leftOut } });
+    const found = later.findings.map((id) => `"${run.tasks.find((t) => t.id === id)?.title ?? id}"`).join(", ");
+    // Task titles are the planner's words: fenced for the coordinator like a report.
+    await this.s.append(conversationId, {
+      author: "coordinator",
+      runId,
+      quoted: true,
+      text: replanned
+        ? `Planned the changes again from what ${found} found: ${plural(tasks.length, "task")}.${leftOut.length ? ` Left out ${leftOut.length} task(s) for files that are done or planned already.` : ""}`
+        : `The changes run as first planned${why ? `: planning them again from what ${found} found did not work (${why})` : ""}.`,
+    });
+    this.s.busy = `Sub-agents are working on ${plural(tasks.length, "task")}…`;
+    this.s.changed();
+    return tasks.length > 0;
+  }
+
   async startRun(conversationId: string, run: Run, resume: boolean): Promise<void> {
     const runId = run.id;
     if (this.s.mode !== "act") await this.s.setMode("act");
@@ -1035,7 +1324,8 @@ export class RunLoop {
       if (resume) {
         // Checked again: the user may have answered the checks card after something else changed the run.
         const left = resumableTasks(await this.tasks.load(runId));
-        if (left.length === 0 || resumeState(await this.tasks.load(runId), process.pid) === "elsewhere") {
+        const held = (await this.tasks.load(runId)).later?.tasks.length ?? 0;
+        if ((left.length === 0 && held === 0) || resumeState(await this.tasks.load(runId), process.pid) === "elsewhere") {
           await this.s.append(conversationId, { author: "system", text: "There is nothing left to resume in that run.", tone: "warning" });
           return;
         }
@@ -1074,6 +1364,11 @@ export class RunLoop {
       if (!outcome) {
         await this.s.append(conversationId, { author: "system", text: "The run was not started.", tone: "warning" });
         return;
+      }
+      // The changes that waited for what research or a document would find are planned now, from what it found.
+      if (!this.s.stopping && (await this.tasks.load(runId)).later && (await this.planLater(conversationId, workspaceRoot, runId))) {
+        outcome = (await this.host.runPlan(runId, hooks)) ?? outcome;
+        await this.s.settle();
       }
       // A sub-agent saying "done" is not the end: the coordinator verifies the request and sends sub-agents back for what is left.
       let verification: Verification | undefined;
@@ -1128,9 +1423,12 @@ export class RunLoop {
  * decided). Run 15, old-test-pins-value: every attempt failed, nothing was drafted, and the reply said "The night
  * mode adjustment was changed from 3 to 4 degrees". It now starts with what is true.
  */
-export function withNoChangeNotice(text: string, changes: { status: string }[]): string {
+export function withNoChangeNotice(text: string, changes: { status: string; setAside?: string }[]): string {
   if (changes.some((c) => c.status !== "rejected") || !claimsChangeMade(text)) return text;
-  return `Nothing in your project was changed in this run: no sub-agent left a draft${changes.length ? " you kept" : ""}, so where the reply below says something was changed, that did not happen.\n\n${text}`;
+  // Drafts the run set aside itself (their task failed, or the tests failed with them) were never the user's to keep.
+  const yours = changes.some((c) => !c.setAside);
+  const why = changes.every((c) => c.setAside === "tests_failed") ? "when the project's tests failed with it" : changes.some((c) => c.setAside === "tests_failed") ? "when its task failed, or when the project's tests failed with it" : "when its task failed";
+  return `Nothing in your project was changed in this run: no sub-agent left a draft${yours ? " you kept" : changes.length ? ` (what was drafted was set aside ${why})` : ""}, so where the reply below says something was changed, that did not happen.\n\n${text}`;
 }
 
 /**
@@ -1138,14 +1436,59 @@ export function withNoChangeNotice(text: string, changes: { status: string }[]):
  * that fact, by rule. Run 27, validate-input: the test.js draft was rejected at review, and the reply still said
  * "test.js: Adds passing test for 'day' mode".
  */
-export function withRejectedNotice(text: string, changes: { path: string; status: string }[]): string {
+export function withRejectedNotice(text: string, changes: { path: string; status: string; setAside?: string }[]): string {
   const kept = new Set(changes.filter((c) => c.status !== "rejected").map((c) => c.path));
-  const rejected = [...new Set(changes.filter((c) => c.status === "rejected" && !kept.has(c.path)).map((c) => c.path))];
-  if (/\breject/i.test(text)) return text;
-  const named = rejected.filter((p) => new RegExp(`(?<![\\w./-])${escapeRegExp(p)}(?![\\w-])|(?<![\\w./-])${escapeRegExp(p.split("/").pop()!)}(?![\\w-])`).test(text));
-  if (!named.length) return text;
-  const list = named.map((p) => `\`${p}\``).join(", ");
-  return `You rejected the draft of ${list}, so ${named.length === 1 ? "it is" : "they are"} not in your project: where the reply below describes ${named.length === 1 ? "that change" : "those changes"}, ${named.length === 1 ? "it was" : "they were"} not made.\n\n${text}`;
+  const gone = changes.filter((c) => c.status === "rejected" && !kept.has(c.path));
+  const isNamed = (p: string) => new RegExp(`(?<![\\w./-])${escapeRegExp(p)}(?![\\w-])|(?<![\\w./-])${escapeRegExp(p.split("/").pop()!)}(?![\\w-])`).test(text);
+  const notMade = (n: number) => `${n === 1 ? "it is" : "they are"} not in your project: where the reply below describes ${n === 1 ? "that change" : "those changes"}, ${n === 1 ? "it was" : "they were"} not made.`;
+  const list = (paths: string[]) => paths.map((p) => `\`${p}\``).join(", ");
+  // A file whose newest draft the user rejected is theirs; one whose only drafts the run set aside (the task failed) is not.
+  const yours = new Set(gone.filter((c) => !c.setAside).map((c) => c.path));
+  const rejected = /\breject/i.test(text) ? [] : [...yours].filter(isNamed);
+  // Comparison run of 2026-12-07: the reply and CHANGES.md described a container.py change whose task had failed.
+  const said = /\bset aside\b/i.test(text);
+  const asideFor = (why: string) => (said ? [] : [...new Set(gone.filter((c) => c.setAside === why && !yours.has(c.path)).map((c) => c.path))].filter(isNamed));
+  const aside = asideFor("task_failed");
+  // Taken back where the run ended, because the tests failed with the fix-up rounds' drafts (verifier.ts).
+  const broke = asideFor("tests_failed").filter((p) => !aside.includes(p));
+  const lines = [
+    rejected.length ? `You rejected the draft of ${list(rejected)}, so ${notMade(rejected.length)}` : "",
+    aside.length ? `The draft of ${list(aside)} was set aside because its task failed, so ${notMade(aside.length)}` : "",
+    broke.length ? `The draft of ${list(broke)} was set aside because the project's tests failed with it, so ${notMade(broke.length)}` : "",
+  ].filter(Boolean);
+  return lines.length ? `${lines.join("\n")}\n\n${text}` : text;
+}
+
+/**
+ * The files a final reply names by a path that are not there: not a file of the project, and not a draft of the
+ * run in any state (a rejected or set-aside draft has its own notice). A lookup, never a reading. A path counts as
+ * there when the project or the drafts have it by another letter case, with folders above it left out
+ * ("tomlkit/parser.py" for "src/tomlkit/parser.py"), or with a folder in front of the project's own path. Only a
+ * path that `missing` says is not on disk is named: one that cannot be looked up is left alone.
+ */
+export async function filesNotThere(text: string, drafted: string[], listed: string[], missing: (path: string) => Promise<boolean>): Promise<string[]> {
+  const known = [...drafted, ...listed].map((p) => p.toLowerCase());
+  const out: string[] = [];
+  for (const p of pathsNamed(text).slice(0, 12)) {
+    const low = p.toLowerCase();
+    if (known.some((k) => k === low || k.endsWith(`/${low}`) || (k.includes("/") && low.endsWith(`/${k}`)))) continue;
+    // Named once, as the reply first wrote it ("Tests/x.py" at the start of a sentence is "tests/x.py" again).
+    if (out.some((o) => o.toLowerCase() === low)) continue;
+    if (await missing(p).catch(() => false)) out.push(p);
+  }
+  return out.slice(0, 4);
+}
+
+/**
+ * A final reply that names a file which is neither in the project nor drafted starts with that fact, by rule.
+ * Comparison attempt 5: "Created tests/test_container.py (basic imports/tests)" stood in the final reply, taken from
+ * a sub-agent's report; no such file existed and no draft of it was ever made. The reply is not read for what it
+ * claims: the notice says what was looked up, and what follows from it if the reply says the file was made.
+ */
+export function withMissingFilesNotice(text: string, missing: string[]): string {
+  if (!missing.length) return text;
+  const one = missing.length === 1;
+  return `${missing.map((p) => `\`${p}\``).join(", ")} ${one ? "is" : "are"} not in your project, and no draft of this run creates ${one ? "it" : "them"}: where the reply below says ${one ? "it was" : "they were"} created or changed, that did not happen.\n\n${text}`;
 }
 
 /**

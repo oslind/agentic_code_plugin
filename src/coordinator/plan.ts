@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { normalizeWorkspacePath, scopesOverlap } from "../tools/paths";
+import { writesDocumentsOnly } from "./runFacts";
 
 /** Hard cap on tasks per plan. The setting agentic.delegation.maxTasks picks a lower limit. */
 export const MAX_TASKS = 30;
@@ -19,11 +20,11 @@ const taskSchema = z.object({
     .describe("What the worker must do, written so it can be done without seeing the other tasks"),
   // Defaults to none: a one-task plan without it was rejected four times in e2e run 6.
   dependsOn: z.array(z.string()).default([]).describe("ids of tasks that must finish first"),
+  // An empty list is allowed only for a task that only reads ("changes": false); superRefine holds the others to it.
   fileScope: z
     .array(z.string())
-    .min(1)
     .max(10)
-    .describe("Workspace-relative files or globs this task may write, for example src/auth/**"),
+    .describe('Workspace-relative files or globs this task may write, for example src/auth/**; [] for a task that only reads ("changes": false)'),
   changes: z
     .boolean()
     .optional()
@@ -52,6 +53,13 @@ export const planSchema = z
         ctx.addIssue({ code: "custom", path: ["tasks", i, "id"], message: `Duplicate id '${t.id}'` });
       }
       ids.add(t.id);
+      if (t.fileScope.length === 0 && t.changes !== false) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["tasks", i, "fileScope"],
+          message: 'A task that creates or changes files lists them in fileScope; a task that only reads sets "changes": false',
+        });
+      }
       t.fileScope.forEach((g, j) => {
         if (!normalizeWorkspacePath(g)) {
           ctx.addIssue({
@@ -96,9 +104,34 @@ export function dropUnknownDependencies(value: unknown): unknown {
 }
 
 /**
- * A plan with more tasks than allowed, with the extra tasks merged into the last allowed one. Run 14 repeat 2,
+ * Takes out fileScope entries that name no file at all (empty or only spaces). Comparison on tomlkit, attempt 11: the
+ * fix-up plan's second task, "Run tests after Container fix" ("changes": false), had `fileScope: [""]`; the plan was
+ * refused for that path three times with the same reply, and the fix-up round never ran. A blank entry gives a task
+ * no file it could write, so taking it out changes nothing the task may do. A task left with no file is then held
+ * to the schema like any other: allowed when it only reads, sent back when it changes files.
+ */
+export function dropBlankPaths(value: unknown): unknown {
+  const plan = value as { tasks?: unknown };
+  if (!plan || typeof plan !== "object" || !Array.isArray(plan.tasks)) return value;
+  const blank = (g: unknown) => typeof g === "string" && g.trim() === "";
+  return {
+    ...plan,
+    tasks: (plan.tasks as { fileScope?: unknown }[]).map((t) =>
+      t && typeof t === "object" && Array.isArray(t.fileScope) && t.fileScope.some(blank) ? { ...t, fileScope: t.fileScope.filter((g) => !blank(g)) } : t,
+    ),
+  };
+}
+
+/**
+ * A plan with more tasks than allowed, with the extra tasks merged into one. Run 14 repeat 2,
  * python-project: a fix-up round allows one task, qwen planned two four times in a row, and the fix-up never ran.
  * Merging keeps every instruction and file; tasks that are not well-formed objects are left for validation.
+ *
+ * The tasks that are joined are the last ones none of which waits for another of them: a task is planned after
+ * others because it needs what they leave, and one sub-agent that does both has nothing to wait for. Comparison on
+ * tomlkit, attempt 8: three code tasks and "Write CHANGES.md", which waited for all of them, became one task on four
+ * files; it gave up on the code, and the results file was never written. With no such run of tasks (every task
+ * waits for the one before it), the last ones are joined as before.
  */
 export function mergeExtraTasks(value: unknown, limit: number): unknown {
   const plan = value as { tasks?: unknown };
@@ -106,10 +139,21 @@ export function mergeExtraTasks(value: unknown, limit: number): unknown {
   type Raw = { id?: unknown; title?: unknown; instructions?: unknown; dependsOn?: unknown; fileScope?: unknown; changes?: unknown; skills?: unknown };
   const tasks = plan.tasks as Raw[];
   if (!tasks.every((t) => t && typeof t === "object" && typeof t.instructions === "string" && Array.isArray(t.fileScope))) return value;
-  const kept = tasks.slice(0, limit - 1);
-  const merged = tasks.slice(limit - 1);
-  const mergedIds = new Set(merged.map((t) => t.id).filter((id) => typeof id === "string"));
   const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  // How many tasks become one, and where that run of tasks ends: as late in the plan as none of them waits for another.
+  const size = tasks.length - limit + 1;
+  const apart = (run: Raw[]) => {
+    const ids = new Set(run.map((t) => t.id));
+    return run.every((t) => strings(t.dependsOn).every((d) => d === t.id || !ids.has(d)));
+  };
+  let end = tasks.length;
+  while (end > size && !apart(tasks.slice(end - size, end))) end--;
+  if (!apart(tasks.slice(end - size, end))) end = tasks.length;
+  const before = tasks.slice(0, end - size);
+  const merged = tasks.slice(end - size, end);
+  const after = tasks.slice(end);
+  const kept = [...before, ...after];
+  const mergedIds = new Set(merged.map((t) => t.id).filter((id) => typeof id === "string"));
   const first = merged[0]!;
   const one: Raw = {
     ...first,
@@ -122,7 +166,108 @@ export function mergeExtraTasks(value: unknown, limit: number): unknown {
   const keptIds = new Set(kept.map((t) => t.id));
   // A kept task that waited for a merged one now waits for the merged task, unless that would point at itself.
   const remap = (t: Raw): Raw => ({ ...t, dependsOn: [...new Set(strings(t.dependsOn).map((d) => (mergedIds.has(d) ? (first.id as string) : d)))].filter((d) => d !== t.id && (keptIds.has(d) || d === first.id)) });
-  return { ...plan, tasks: [...kept.map(remap), one] };
+  return { ...plan, tasks: [...before.map(remap), one, ...after.map(remap)] };
+}
+
+/**
+ * A plan that was sent back for some of its tasks, with the reply put into it: the tasks that were not sent back stay
+ * as they were, whatever the reply holds, and the reply's other tasks take the place of the ones that were.
+ *
+ * Comparison run of 2026-12-07 (tomlkit, the final rerun): the first plan had four tasks that write ANALYSIS.md, three
+ * code tasks, the tests and CHANGES.md. Three code tasks named a function larger than a sub-agent can hold, so the
+ * plan was sent back with "Keep the other tasks as they are". The reply was cut off, and the next one held the code
+ * tasks only: the report was never written, in a run whose survey had read the code for it. The second fix-up round
+ * lost its "Write ANALYSIS.md" task the same way. What a check did not object to is not the model's to write again.
+ *
+ * - A task of the reply with the id of a kept task is ignored: the kept one stands.
+ * - A task that was sent back is replaced by the reply's tasks on its files, in the reply's order. With none, it
+ *   stays as it was (its sub-agent is told the measured size), so no part of the plan is lost.
+ * - A reply task on other files (a new helper file) follows the last replaced task.
+ * - Whoever waited for a replaced task waits for all of its parts.
+ * - Over `limit`, the reply's tasks on other files are left out first, from the end (not one that another task of
+ *   the reply waits for); then the parts of one replaced task are joined from the end until the plan fits, so the
+ *   plan's other tasks are not the ones merged away.
+ * A reply that is not a list of well-formed tasks is returned as it is, for validation to answer.
+ */
+export function putBackKeptTasks(first: Plan, sentBack: ReadonlySet<string>, reply: unknown, limit: number): unknown {
+  const value = reply as { tasks?: unknown };
+  if (!value || typeof value !== "object" || !Array.isArray(value.tasks)) return reply;
+  type Raw = { id?: unknown; title?: unknown; instructions?: unknown; dependsOn?: unknown; fileScope?: unknown; changes?: unknown; skills?: unknown };
+  const raw = value.tasks as Raw[];
+  if (!raw.every((t) => t && typeof t === "object" && typeof t.id === "string" && typeof t.instructions === "string" && Array.isArray(t.fileScope))) return reply;
+  const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  const replaced = first.tasks.filter((t) => sentBack.has(t.id));
+  const keptIds = new Set(first.tasks.filter((t) => !sentBack.has(t.id)).map((t) => t.id));
+  const fresh = raw.filter((t) => !keptIds.has(t.id as string));
+  // The parts that take each replaced task's place: a reply task with its id, then the reply's other tasks on its files.
+  const partsOf = new Map<string, Raw[]>(replaced.map((t) => [t.id, []]));
+  const others: Raw[] = [];
+  for (const r of fresh) {
+    const host = partsOf.get(r.id as string) ?? partsOf.get(replaced.find((t) => scopesOverlap(strings(r.fileScope), t.fileScope))?.id ?? "");
+    (host ?? others).push(r);
+  }
+  // Two replaced tasks on the same file: the parts are under one of them, and they stand for both.
+  const coveredBy = new Map<string, string>();
+  for (const t of replaced) {
+    if (partsOf.get(t.id)!.length) continue;
+    const host = replaced.find((e) => e.id !== t.id && partsOf.get(e.id)!.length > 0 && scopesOverlap(e.fileScope, t.fileScope));
+    if (host) coveredBy.set(t.id, host.id);
+  }
+  // Over the limit: the parts of one replaced task are joined, last two first, the task with the most parts first.
+  const total = () => keptIds.size + replaced.reduce((n, t) => n + (partsOf.get(t.id)!.length || (coveredBy.has(t.id) ? 0 : 1)), 0) + others.length;
+  // Over the limit, a task the reply added on other files goes first, the last one first, unless another task of the
+  // reply waits for it: the plan was sent back for the size of some tasks, not for more work, and what it already
+  // held is not joined together to make room for what nobody asked for. Comparison on tomlkit, attempt 8: sent back
+  // for two functions, the planner added six tasks on other places; with the nine it had that was fifteen, and the
+  // last four of the first plan were joined into one, the task for CHANGES.md among them.
+  const waitedFor = (id: unknown) => [...partsOf.values(), others].some((list) => list.some((t) => t.id !== id && strings(t.dependsOn).includes(id as string)));
+  while (limit >= 1 && total() > limit) {
+    const i = others.map((t) => !waitedFor(t.id)).lastIndexOf(true);
+    if (i < 0) break;
+    others.splice(i, 1);
+  }
+  while (limit >= 1 && total() > limit) {
+    const most = [...partsOf.values()].filter((p) => p.length > 1).sort((x, y) => y.length - x.length)[0];
+    if (!most) break;
+    const b = most.pop()!;
+    const a = most[most.length - 1]!;
+    const gone = b.id as string;
+    most[most.length - 1] = {
+      ...a,
+      instructions: `${String(a.instructions).trim()} Then: ${String(b.instructions).trim()}`.slice(0, 1200),
+      fileScope: [...new Set([...strings(a.fileScope), ...strings(b.fileScope)])].slice(0, 10),
+      dependsOn: [...new Set([...strings(a.dependsOn), ...strings(b.dependsOn)])].filter((d) => d !== a.id && d !== gone),
+      ...(a.changes !== undefined || b.changes !== undefined ? { changes: a.changes === true || b.changes === true } : {}),
+      ...(Array.isArray(a.skills) || Array.isArray(b.skills) ? { skills: [...new Set([...strings(a.skills), ...strings(b.skills)])].slice(0, 6) } : {}),
+    };
+    // Whoever waited for the part that is gone waits for the one it was joined to.
+    for (const list of [...partsOf.values(), others]) list.forEach((t, i) => (list[i] = { ...t, dependsOn: [...new Set(strings(t.dependsOn).map((d) => (d === gone ? (a.id as string) : d)))].filter((d) => d !== t.id) }));
+  }
+  const lastReplaced = replaced[replaced.length - 1]?.id;
+  const out: Raw[] = [];
+  for (const t of first.tasks) {
+    if (keptIds.has(t.id)) out.push(t);
+    else if (partsOf.get(t.id)!.length) out.push(...partsOf.get(t.id)!);
+    else if (!coveredBy.has(t.id)) out.push(t);
+    if (t.id === lastReplaced) out.push(...others);
+  }
+  const ids = new Set(out.map((t) => t.id as string));
+  // The id of a replaced task that is gone stands for its parts: whoever waited for it waits for all of them.
+  const standsFor = new Map<string, string[]>();
+  for (const t of replaced) {
+    if (ids.has(t.id)) continue;
+    const parts = partsOf.get(t.id)!.length ? partsOf.get(t.id)! : (partsOf.get(coveredBy.get(t.id) ?? "") ?? []);
+    if (parts.length) standsFor.set(t.id, parts.map((p) => p.id as string));
+  }
+  const tasks = out.map((t) => ({
+    ...t,
+    // A part does not wait for the task it is a part of.
+    dependsOn: [...new Set(strings(t.dependsOn).flatMap((d) => (standsFor.has(d) ? (standsFor.get(d)!.includes(t.id as string) ? [] : standsFor.get(d)!) : [d])))].filter((d) => d !== t.id),
+  }));
+  const graph = tasks as unknown as Pick<PlannedTask, "id" | "dependsOn">[];
+  // Known ids only for the cycle check; an unknown one is left for dropUnknownDependencies.
+  const known = graph.map((t) => ({ ...t, dependsOn: t.dependsOn.filter((d) => ids.has(d)) }));
+  return { ...value, tasks: findCycle(known) ? breakCycles(known) : tasks };
 }
 
 export function findCycle(tasks: Pick<PlannedTask, "id" | "dependsOn">[]): string[] | undefined {
@@ -215,6 +360,89 @@ export function mergeSameFileTasks(tasks: PlannedTask[]): PlannedTask[] {
   }
   for (const t of out) t.dependsOn = [...new Set(t.dependsOn.map((d) => into.get(d) ?? d))].filter((d) => d !== t.id);
   return breakCycles(out);
+}
+
+/**
+ * Joins the tasks that write the same document into the first of them, so one sub-agent writes it whole.
+ * Comparison on tomlkit: the report was planned as four tasks on ANALYSIS.md, one per section, in attempts 6, 9 and
+ * 11. Each writer sent the whole file again: in attempt 6 they rewrote each other's sections, in attempt 11 the first
+ * was not accepted and sections 3 and 4 are in the file twice. Attempts 8 and 10 planned it as one task and the file
+ * came out whole. A document task is one whose files are all documents (runFacts.ts writesDocumentsOnly); code
+ * tasks on one file keep waiting for each other as before (repairPlan), each on its own measured part.
+ *
+ * A task is not joined where a task that is not a writer of that document lies between the two (a plan written
+ * first, the code, then the plan brought up to date): joining them would undo that order.
+ */
+export function joinDocumentWriters(plan: Plan): { plan: Plan; joined: { taskId: string; into: string }[] } {
+  const byId = new Map(plan.tasks.map((t) => [t.id, t]));
+  const out: PlannedTask[] = [];
+  const into = new Map<string, string>();
+  for (const t of plan.tasks) {
+    const host = writesDocumentsOnly(t.fileScope)
+      ? out.find((h) => {
+          if (!writesDocumentsOnly(h.fileScope) || !scopesOverlap(h.fileScope, t.fileScope)) return false;
+          const writers = new Set([h.id, ...[...into].filter(([, to]) => to === h.id).map(([from]) => from)]);
+          // Something else between them: t waits for a task that is not a writer and that waits for h.
+          return !plan.tasks.some((x) => !writers.has(x.id) && x.id !== t.id && dependsTransitively(byId, t.id, x.id) && dependsTransitively(byId, x.id, h.id));
+        })
+      : undefined;
+    if (!host) {
+      out.push({ ...t, dependsOn: [...t.dependsOn], fileScope: [...t.fileScope] });
+      continue;
+    }
+    into.set(t.id, host.id);
+    // Bounded: a task's text is never cut from its sub-agent's first message, and the writer of a document also gets
+    // the user's own message whole (orchestrator.ts briefingFor).
+    host.instructions = clipText(`${host.instructions}\n\nIn the same file, also: ${t.instructions}`, 2400);
+    host.fileScope = [...new Set([...host.fileScope, ...t.fileScope])];
+    host.dependsOn = [...new Set([...host.dependsOn, ...t.dependsOn])];
+    if (t.skills?.length) host.skills = [...new Set([...(host.skills ?? []), ...t.skills])].slice(0, 6);
+    if (t.changes) host.changes = true;
+  }
+  if (!into.size) return { plan, joined: [] };
+  const hosts = new Set(into.values());
+  for (const t of out) {
+    // Named for what it writes now: one part's title would tell its writer to write only that part.
+    if (hosts.has(t.id)) t.title = `Write ${t.fileScope.join(", ")}`.slice(0, 80);
+    t.dependsOn = [...new Set(t.dependsOn.map((d) => into.get(d) ?? d))].filter((d) => d !== t.id);
+  }
+  return { plan: { tasks: breakCycles(out) }, joined: [...into].map(([taskId, to]) => ({ taskId, into: to })) };
+}
+
+function clipText(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 2)} …` : text;
+}
+
+/** Whether a planned task changes code: it may write files, and not only documents. */
+export function changesCode(t: Pick<PlannedTask, "fileScope" | "changes">): boolean {
+  return t.changes !== false && t.fileScope.length > 0 && !writesDocumentsOnly(t.fileScope);
+}
+
+/**
+ * Splits a plan into the tasks that run now and the ones that are planned again once what they wait for is known.
+ * A task that changes code and waits, directly or not, for a task that changes no code (one that only reads, or one
+ * that writes a document) was planned before that task found anything: its place in the code was chosen from what
+ * the planner had then. It is held, with every task that waits for it, and planned again from the finished tasks'
+ * reports and documents (chat/runLoop.ts planLater). The coordinate skill's plan says to find out first and change
+ * after; this is that order kept by the extension, whatever the planner wrote.
+ *
+ * Comparison on tomlkit, attempt 11: the plan made every code task wait for the report, as the skill says, but the
+ * planner had already named their targets from the readers' notes. The report's first plan named the two largest
+ * functions (two answer-key findings); its second plan was written to match the tasks already planned, and the
+ * two functions were never worked on. Attempts 7 to 10 picked the code tasks before the report existed, too.
+ *
+ * `findings`: the tasks of `now` that a held task waits for directly, whose results the next plan is made from.
+ */
+export function stageAfterFindings(tasks: PlannedTask[]): { now: PlannedTask[]; later: PlannedTask[]; findings: string[] } {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const finds = new Set(tasks.filter(changesCode).flatMap((t) => t.dependsOn).filter((id) => byId.has(id) && !changesCode(byId.get(id)!)));
+  if (!finds.size) return { now: tasks, later: [], findings: [] };
+  const held = new Set(tasks.filter((t) => changesCode(t) && [...finds].some((f) => dependsTransitively(byId, t.id, f))).map((t) => t.id));
+  const later = new Set(tasks.filter((t) => held.has(t.id) || [...held].some((h) => dependsTransitively(byId, t.id, h))).map((t) => t.id));
+  const now = tasks.filter((t) => !later.has(t.id));
+  // A finding is what a held task waits for directly; one that is itself held is planned again with it.
+  const findings = [...finds].filter((f) => !later.has(f) && tasks.some((t) => held.has(t.id) && t.dependsOn.includes(f)));
+  return { now, later: tasks.filter((t) => later.has(t.id)), findings };
 }
 
 /**

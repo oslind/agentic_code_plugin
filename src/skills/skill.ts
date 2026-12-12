@@ -9,9 +9,32 @@ import { createHash } from "node:crypto";
  * Kept free of the vscode module so it can be tested directly.
  */
 
-/** Who a skill is for: coding sub-agents, read-only research sub-agents, or the coordinator's planner. */
-export type SkillRole = "coder" | "research" | "coordinator";
-export const SKILL_ROLES: readonly SkillRole[] = ["coder", "research", "coordinator"];
+/**
+ * Who a skill is for: coding sub-agents, read-only research sub-agents, or the coordinator's planner. "task" is a
+ * skill the extension gives with the work written into it (GIVEN_SKILLS): a task skill, the form a task is handed to
+ * a sub-agent in (TASK_SKILLS), or the coordinator's own skill (COORDINATE_SKILL). It is never picked by the planner
+ * and never loaded with load_skill.
+ */
+export type SkillRole = "coder" | "research" | "coordinator" | "task";
+export const SKILL_ROLES: readonly SkillRole[] = ["coder", "research", "coordinator", "task"];
+
+/**
+ * The two task skills, by name: every task is handed to its sub-agent as one of them (coordinator/brief.ts).
+ * "research" for a task that may change nothing, "change" for any other, of code or of text. A skill of the
+ * user's own with one of these names replaces the built-in one, like any skill.
+ */
+export const TASK_SKILLS = ["research", "change"] as const;
+export type TaskSkill = (typeof TASK_SKILLS)[number];
+
+/**
+ * The coordinator's own skill, by name: how it plans a request, reviews a task's result and writes its final reply
+ * (coordinator/coordinate.ts). Given like a task skill, never picked or loaded, and replaced by a skill of the
+ * user's own with this name.
+ */
+export const COORDINATE_SKILL = "coordinate";
+
+/** Every skill the extension gives with the work written into it: the task skills and the coordinator's own. */
+export const GIVEN_SKILLS: readonly string[] = [...TASK_SKILLS, COORDINATE_SKILL];
 
 /**
  * Where a skill came from. Built-in and user skills are trusted. Project

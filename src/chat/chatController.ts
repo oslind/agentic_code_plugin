@@ -302,6 +302,16 @@ export class ChatController {
     }
   }
 
+  /**
+   * A note of the extension's own in the open conversation, such as which context window the model server runs
+   * the model with. Without an open conversation it is only in the log, where the caller put it too.
+   */
+  async notice(text: string, tone: "info" | "warning" = "info"): Promise<void> {
+    const id = this.s.currentId;
+    if (!id || !text.trim()) return;
+    await this.s.append(id, { author: "system", tone, text }).catch(() => undefined);
+  }
+
   /** Handles one message from the user: the coordinator answers, and may plan or run. */
   async send(text: string, attachments: string[] = []): Promise<void> {
     if (!text.trim() || this.s.busy) return;

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Task } from "../state/types";
-import { ToolCall, toolCallSchema } from "../tools/protocol";
+import { replaceLinesCall, replaceLinesSent, ToolCall, toolCallSchema } from "../tools/protocol";
 
 /**
  * The harness a sub-agent runs in. One loop (Worker) runs every role; the role
@@ -49,8 +49,8 @@ type ToolName = ToolCall["tool"];
 /** The tools each role may use. A call to any other gets a plain "not available" step, never a retry. */
 const ROLE_TOOLS: Record<AgentRole, readonly ToolName[]> = {
   researcher: ["list_files", "read_file", "read_files", "search", "run_command", "ask_coordinator", "load_skill", "finish"],
-  editor: ["read_file", "list_files", "search", "write_file", "replace_in_file", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "load_skill", "finish", "read_files"],
-  tester: ["read_file", "list_files", "search", "write_file", "replace_in_file", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "load_skill", "finish", "read_files"],
+  editor: ["read_file", "list_files", "search", "write_file", "replace_in_file", "replace_lines", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "load_skill", "finish", "read_files"],
+  tester: ["read_file", "list_files", "search", "write_file", "replace_in_file", "replace_lines", "insert_lines", "run_check", "run_command", "request_check", "ask_coordinator", "ask_user", "load_skill", "finish", "read_files"],
 };
 
 export function roleAllows(role: AgentRole, tool: ToolName): boolean {
@@ -76,7 +76,8 @@ export function offeredTools(role: AgentRole, has: ToolAvailability): Set<ToolNa
  * schema, so a model that ignores the format (plain JSON mode) gets a normal step back, not a retry.
  */
 export function offeredTurnSchema(tools: Set<ToolName>) {
-  const options = toolCallSchema.options.filter((o) => tools.has(o.shape.tool.value));
+  // replace_lines is asked for with "last" every time (replaceLinesSent); a reply without it is still a normal step.
+  const options = toolCallSchema.options.filter((o) => tools.has(o.shape.tool.value)).map((o) => (o === replaceLinesCall ? replaceLinesSent : o));
   return z.object({
     thought: z.string().max(600).describe("One or two sentences on what you are doing next"),
     // At least two options always remain (finish plus a reading tool), as discriminatedUnion needs.

@@ -1,12 +1,15 @@
 import { z } from "zod";
 import { lineDiff } from "../changes/lineDiff";
 import { estimateTokens, truncateToTokens } from "../context/budget";
-import { docInsideBody, droppedCalls, duplicateFunctions, unusedImports, unaskedFunctionChanges, DRAFT_PROBLEMS_HEADING, exportStyleHints, halfIndexHints, ModuleStyle, moduleStyleProblems, unexportedProblems, untestedFunctions } from "../changes/moduleStyle";
+import { calledInDrafts, docInsideBody, droppedCalls, duplicateFunctions, unusedImports, unaskedFunctionChanges, DRAFT_PROBLEMS_HEADING, exportStyleHints, halfIndexHints, ModuleStyle, moduleStyleProblems, unexportedProblems, untestedFunctions } from "../changes/moduleStyle";
 import { dataBlock, DATA_REMINDER, DATA_RULE, untrustedSection } from "../context/untrusted";
 import { callStructured, VERDICT_MAX_TOKENS } from "../llm/structured";
 import { assignmentBlock } from "./assignment";
 import { matchesAny, normalizeWorkspacePath } from "../tools/paths";
 import { ChatMessage, ModelProvider } from "../providers/types";
+import { hollowHints } from "./runFacts";
+import { namesNotInFiles } from "../chat/survey";
+import { escapeRegExp } from "../context/outline";
 import { PendingChange } from "../state/types";
 
 /**
@@ -69,6 +72,33 @@ export type ReviewSkip = "out_of_turns" | "limit_reached";
  * when there was no review: `outcome` says which, so callers never mistake a
  * missing review for a passed one.
  */
+/**
+ * What a command the sub-agent ran itself reports with its drafts and not without them, counted by the extension
+ * from two runs of the command (orchestrator.addedFailures). Comparison on tomlkit, 2026-12-07: a sub-agent's
+ * `mypy tomlkit` went from 10 errors to 53 with its draft, its report said the tests passed, and the review
+ * accepted the draft.
+ */
+export interface AddedFailures {
+  command: string;
+  /** Failure lines printed with the drafts and not without them. Command output: untrusted. */
+  added: string[];
+  /** How many more there are than `added` shows. */
+  more: number;
+  /** Failures it printed without the drafts too. */
+  before: number;
+  /** The command passed without the drafts. */
+  passedBefore: boolean;
+}
+
+/** What a sub-agent is told when its drafts add failures to a command it ran. Said as a fact; the lines are fenced as command output. */
+export function addedFailuresFeedback(added: AddedFailures[]): string {
+  const parts = added.map((a) => {
+    const lines = a.added.length ? untrustedSection(`\`${a.command}\` ${a.passedBefore ? "passes without your drafts and fails with them" : `reports ${a.added.length + a.more} failure(s) with your drafts that it does not report without them`}${a.added.length ? `. ${a.more ? "The first of them" : "They are"}:` : "."}`, "command output", a.added.join("\n")) : `\`${a.command}\` passes without your drafts and fails with them.`;
+    return `${lines}${a.before ? `\nIt reports ${a.before} failure(s) without your drafts too: those were there before and are not yours to fix.` : ""}`;
+  });
+  return `Checked by rule, by running ${added.length === 1 ? "the command" : "each command"} once without your drafts and once with them:\n${parts.join("\n")}\nFix what your drafts added, or take that part of your change back. Then run the command again and finish.`;
+}
+
 export interface ReviewVerdict {
   accept: boolean;
   feedback?: string;
@@ -92,6 +122,13 @@ export interface ReviewContext {
   conventions?: string;
   /** Commands the user declined in this run. A fact. */
   declined?: string[];
+  /**
+   * For a task whose files are documents: what the request has changed so far, measured by the extension
+   * (coordinator/runFacts.ts). Paths, command lines and output in it are model- or project-written: fenced.
+   */
+  measured?: string;
+  /** The review part of the coordinator's own skill (coordinate.ts). Trusted: a built-in or the user's own skill. */
+  howTo?: string;
   /** Times it was already sent back in this task. */
   round: number;
   /** Set when it cannot be sent back this time, and why. A "revise" then goes to the user instead. */
@@ -121,7 +158,7 @@ Reply with JSON only. Examples:
 const REPLY_RESERVE = 1024;
 
 /** A sub-agent's drafts as compact diffs for the reviewer, longest files cut first. */
-export function draftsForReview(changes: Pick<PendingChange, "path" | "original" | "proposed">[], maxChars = 6000, style?: ModuleStyle, tests?: string, said?: string, extra: string[] = []): string {
+export function draftsForReview(changes: Pick<PendingChange, "path" | "original" | "proposed">[], maxChars = 6000, style?: ModuleStyle, tests?: string, said?: string, extra: string[] = [], noted: string[] = [], asked: string[] = []): string {
   if (changes.length === 0) return "";
   const per = Math.max(600, Math.floor(maxChars / changes.length));
   const parts = changes.map((c) => {
@@ -143,11 +180,89 @@ export function draftsForReview(changes: Pick<PendingChange, "path" | "original"
     ...changes.flatMap((c) => [...halfIndexHints(c.path, c.proposed), ...exportStyleHints(c.path, c.original, c.proposed)]),
     ...unaskedFunctionChanges(changes, said),
     ...droppedCalls(changes, said),
-    ...(untested.length ? [`No test file mentions ${untested.join(", ")}, so a passing test command says nothing about ${untested.length === 1 ? "it" : "them"}. Only a command that called ${untested.length === 1 ? "it" : "them"} (for example node -e) shows ${untested.length === 1 ? "it" : "them"} working; never say the tests checked ${untested.length === 1 ? "it" : "them"}.`] : []),
+    // A function a draft adds that does nothing when called (comparison on tomlkit: "Split parser.py into tokenizer
+    // and parser" was a new file whose `tokenize` had the body `pass`, and three reviews accepted the report).
+    ...hollowHints(changes),
+    // And what the caller looked up, such as a file path a drafted document names that the project does not have.
+    ...noted,
+    ...untestedHints(untested, changes),
   ];
   const withHints = hints.length ? `${text}\n\nChecked by rule, look at these before you accept:\n${hints.map((h) => `- ${h}`).join("\n")}` : text;
-  const facts = keepsOriginalLines(changes) ? `${withHints}\n\n${KEEPS_ORIGINAL_FACT}` : withHints;
+  // What the task was to add, and did (`asked`, from addedAsAsked): a fact in the drafts' favour, like the next one.
+  const added = asked.length ? `${withHints}\n\n${addedAsAskedFact(asked)}` : withHints;
+  const facts = keepsOriginalLines(changes) ? `${added}\n\n${KEEPS_ORIGINAL_FACT}` : added;
   return problems.length ? `${facts}\n\n${DRAFT_PROBLEMS_HEADING}\n${problems.map((p) => `- ${p}`).join("\n")}` : facts;
+}
+
+/**
+ * The code names a task's own text gives that its files did not have before and its drafts have now: what the
+ * task was to add. Comparison attempt 6 (2026-12-08): a task to split `Array._group_values` into the helpers
+ * `_handle_comment` and `_format_value` was done after nine steps with the tests passing. Its review said the
+ * task "did not ask to introduce new methods like _handle_comment or _format_value" and sent it back to remove
+ * them; the sub-agent's steps ran out, and the one finished change of the run was set aside. Whether a name is
+ * in the task's text and new in the drafts is looked up, not read: the review is given it as a fact.
+ */
+export function addedAsAsked(taskText: string, changes: Pick<PendingChange, "path" | "original" | "proposed">[]): string[] {
+  if (!changes.length) return [];
+  const after = changes.map((c) => c.proposed).join("\n");
+  return namesNotInFiles(taskText, new Map(changes.map((c) => [c.path, c.original ?? ""])))
+    .filter((n) => new RegExp(`(^|[^\\w$])${escapeRegExp(n)}(?![\\w$])`).test(after))
+    .slice(0, 8);
+}
+
+/**
+ * Files of the task that its report says it changed and that it has no draft of. The report's "Changed:" part
+ * (the form of the task skills) is read for paths, and only paths of files the task may change count, so a name
+ * in a sentence or a file of another task is never taken for one. Comparison attempt 10: "Changed:
+ * tomlkit/_utils.py: Added `_INTEGER_RE` ...; tomlkit/api.py: Updated integer function to use shared regex" was
+ * accepted as "moved from tomlkit/api.py's integer function", with no draft of api.py; CHANGES.md then said so,
+ * and it was the run's one false claim. Said to the review as a fact, never decided by rule.
+ */
+export function reportedWithoutDraft(summary: string, changes: Pick<PendingChange, "path">[], fileScope: string[]): string[] {
+  const drafted = new Set(changes.map((c) => c.path));
+  const mayChange = (p: string) => fileScope.some((f) => p === f || p.startsWith(`${f.replace(/\/$/, "")}/`));
+  const lines = summary.split(/\\n|\r?\n/);
+  const out = new Set<string>();
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^\s*Changed\s*:(.*)$/i.exec(lines[i]!);
+    if (!m) continue;
+    // The Changed part runs until the next label of the form.
+    let text = m[1]!;
+    for (let j = i + 1; j < lines.length && !/^\s*(Result|Checked|Left out)\s*:/i.test(lines[j]!); j++) text += `\n${lines[j]}`;
+    for (const p of text.matchAll(/(?:^|[\s`'"(;,])((?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]{1,8})(?=[\s`'":;,)]|$)/g)) {
+      const path = p[1]!.replace(/^\.\//, "");
+      if (mayChange(path) && !drafted.has(path)) out.add(path);
+    }
+  }
+  return [...out].slice(0, 5);
+}
+
+/** Said under the drafts for the files of reportedWithoutDraft(). Checked by rule. */
+export function reportedWithoutDraftHint(paths: string[]): string {
+  const files = paths.join(", ");
+  return `The report says it changed ${files}, and this task has no draft of ${paths.length === 1 ? "that file" : "those files"}: nothing was written to ${paths.length === 1 ? "it" : "them"}. Judge the change by the drafts above; a report that claims a change the drafts do not have is "revise".`;
+}
+
+/** Said under the drafts for the names of addedAsAsked(). Checked by rule. */
+export function addedAsAskedFact(names: string[]): string {
+  const them = names.length === 1 ? "it" : "them";
+  return `Checked by rule: the task's own text names ${names.join(", ")}. The files did not have ${them} before, and the drafts add ${them}. Adding ${them} is what the task asked for: it is never an unrequested change, and never a reason to send the drafts back.`;
+}
+
+/**
+ * What the review is told of new functions that no test file names. One that nothing in the drafts calls is
+ * shown working only by a command that called it. One that the drafts' own code calls (a helper split out of a
+ * function) is reached by the tests through that code, which is all that can be said of it by rule.
+ */
+export function untestedHints(untested: string[], changes: Pick<PendingChange, "path" | "proposed">[]): string[] {
+  const called = untested.filter((n) => calledInDrafts(changes, n));
+  const alone = untested.filter((n) => !called.includes(n));
+  const it = (names: string[]) => (names.length === 1 ? "it" : "them");
+  const command = changes.length && changes.every((c) => /\.py$/i.test(c.path)) ? "python -c" : "node -e";
+  return [
+    ...(alone.length ? [`No test file mentions ${alone.join(", ")}, so a passing test command says nothing about ${it(alone)}. Only a command that called ${it(alone)} (for example ${command}) shows ${it(alone)} working; never say the tests checked ${it(alone)}.`] : []),
+    ...(called.length ? [`No test file mentions ${called.join(", ")} by name. The drafts' own code calls ${it(called)}, so the tests reach ${it(called)} through that code and only there: a passing test command covers ${it(called)} as far as it covers the code that calls ${it(called)}.`] : []),
+  ];
 }
 
 /** Said under the drafts when they only add lines. Checked by rule. */
@@ -367,7 +482,8 @@ export function onlyRunsOrChecks(instructions: string): boolean {
 
 /** Builds the review prompt. Trusted parts are plain; everything a model wrote is fenced. */
 export function buildReviewMessages(ctx: ReviewContext, contextWindow: number): ChatMessage[] {
-  let budget = Math.max(1024, contextWindow - REPLY_RESERVE) - estimateTokens(SYSTEM);
+  const howTo = ctx.howTo?.trim();
+  let budget = Math.max(1024, contextWindow - REPLY_RESERVE) - estimateTokens(SYSTEM) - (howTo ? estimateTokens(howTo) : 0);
   const fit = (text: string | undefined, max: number): string | undefined => {
     if (!text?.trim()) return undefined;
     const cut = truncateToTokens(text.trim(), Math.max(0, Math.min(max, budget - 200)));
@@ -405,6 +521,14 @@ export function buildReviewMessages(ctx: ReviewContext, contextWindow: number): 
   if (team) notes.push(dataBlock("what the other sub-agents are doing", team));
   if (notes.length) parts.push(`Your notes:\n${DATA_RULE}\n${notes.join("\n")}`);
 
+  // A document about the work is checked against the work as measured, not against the reports it was written from.
+  const measured = a.research ? undefined : fit(ctx.measured, 700);
+  if (measured) {
+    parts.push(
+      `What this request has changed so far, measured by the extension from the drafts and the run's own log. These are facts, not a report:\n${dataBlock("what the request has changed so far, measured", measured)}\nThis sub-agent's drafts are a document. Where the document says what was changed, in which files, or how a command ended, compare each such statement with these facts. A statement the facts do not show (a change that is not listed, a file that has no draft, a result no command printed) is "revise": quote the statement and give the fact. A document that says plainly what was not done is right.`,
+    );
+  }
+
   // Fixed source labels: the title is model-written and stays inside the fence above.
   const result: string[] = [dataBlock("the sub-agent's report", fit(ctx.summary, 1000) ?? "(empty report)")];
   if (!a.research) {
@@ -412,6 +536,8 @@ export function buildReviewMessages(ctx: ReviewContext, contextWindow: number): 
     result.push(dataBlock("the sub-agent's drafts", drafts ?? "(no drafts: it changed no files)"));
   }
   parts.push(`Its result:\n${DATA_RULE}\n${result.join("\n")}`);
+  // The coordinator's own skill says how to review: last before the decision, so that a small model reads it with the result in front of it.
+  if (howTo) parts.push(howTo);
   parts.push(`Decide with JSON only. ${DATA_REMINDER}`);
   return [
     { role: "system", content: SYSTEM },

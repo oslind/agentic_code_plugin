@@ -5,6 +5,7 @@ import { tmpdir } from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { acceptChange, changeKind, rejectChange, resolveConflict, revertChange } from "../src/changes/review";
+import { eventToEntry } from "../src/chat/eventFeed";
 import { CheckConfig } from "../src/checks/runner";
 import { mentionsFile, Orchestrator, OrchestratorOptions } from "../src/coordinator/orchestrator";
 import { ProviderError } from "../src/providers/openaiCompatible";
@@ -200,6 +201,43 @@ describe("Orchestrator without git", () => {
     expect(log.some((e) => e.type === "checks_preexisting" && e.taskId === "a")).toBe(true);
   });
 
+  it("does not fail a sub-agent that created a file for a check failure that is the same without that file (comparison attempt 7)", async () => {
+    // The tests fail on another task's draft, whatever CHANGES.md holds.
+    const checks: CheckConfig[] = [{ name: "tests", command: node("console.log('ERROR tests/test_api.py - IndentationError: unexpected indent');process.exit(1)") }];
+    const runId = await setup([task("a", ["CHANGES.md"])]);
+    const outcome = await make(runId, scripted({ a: [write("CHANGES.md", "what changed\n"), finish] }), { checks, maxFixRounds: 0 }).o.run();
+    expect(outcome.done).toContain("a");
+    expect((await changesOf(runId)).map((c) => [c.path, c.status, c.original])).toEqual([["CHANGES.md", "pending", null]]);
+    expect((await store.readLog(runId)).some((e) => e.type === "checks_preexisting" && e.taskId === "a")).toBe(true);
+    expect(onDisk("CHANGES.md")).toBeUndefined();
+  });
+
+  it("still counts a failure as the sub-agent's own when it is not there without the file it created", async () => {
+    const checks: CheckConfig[] = [{ name: "tests", command: node("if(require('fs').existsSync('new.txt')){console.log('FAIL new.txt is wrong');process.exit(1)}") }];
+    const runId = await setup([task("a", ["new.txt"])]);
+    const outcome = await make(runId, scripted({ a: [write("new.txt", "x"), finish] }), { checks, maxFixRounds: 0 }).o.run();
+    expect(outcome.done).not.toContain("a");
+    const log = await store.readLog(runId);
+    expect(log.some((e) => e.type === "checks_preexisting")).toBe(false);
+    expect(log.some((e) => e.type === "task_failed" && /Checks failed: tests/.test(e.message))).toBe(true);
+  });
+
+  it("compares a new file's failure with the project that has an earlier task's draft of another file, and without the new file", async () => {
+    // Fails while a.txt (an earlier task's draft) says "broken", with or without the new file.
+    const checks: CheckConfig[] = [{ name: "tests", command: node("const fs=require('fs');if(fs.existsSync('a.txt')&&fs.readFileSync('a.txt','utf8')==='broken'){console.log('FAIL a.txt cannot be loaded');process.exit(1)}") }];
+    const runId = await setup([task("b", ["CHANGES.md"])]);
+    await store.addChanges(runId, [{ path: "a.txt", taskId: "earlier", original: null, proposed: "broken", status: "pending" }]);
+    const outcome = await make(runId, scripted({ b: [write("CHANGES.md", "a.txt was changed\n"), finish] }), { checks, maxFixRounds: 0 }).o.run();
+    const log = await store.readLog(runId);
+    expect(outcome.done).toContain("b");
+    expect(log.some((e) => e.type === "checks_preexisting" && e.taskId === "b")).toBe(true);
+    expect((await changesOf(runId)).some((c) => c.path === "CHANGES.md" && c.status === "pending")).toBe(true);
+    // Without the earlier draft the same check passes: the comparison was made on the copy that holds it.
+    const clean = await setup([task("b", ["CHANGES.md"])]);
+    expect((await make(clean, scripted({ b: [write("CHANGES.md", "nothing\n"), finish] }), { checks, maxFixRounds: 0 }).o.run()).done).toContain("b");
+    expect((await store.readLog(clean)).some((e) => e.type === "checks_preexisting")).toBe(false);
+  });
+
   it("decides whether an old failure is the task's work from the user's words, not a fix-up's instructions (run 17)", async () => {
     await writeFile(path.join(repo, "a.txt"), "old\n");
     const checks: CheckConfig[] = [{ name: "test", command: node("console.log('FAIL average of three');process.exit(1)") }];
@@ -265,13 +303,44 @@ describe("Orchestrator without git", () => {
 
   it("leaves a failing check to verification while another task that changes the failing file is unfinished", async () => {
     // e2e run 11B, rename-everywhere: the rename in one file failed npm test until another task updated test.js.
-    const checks: CheckConfig[] = [{ name: "test", command: node("console.log('FAIL: b.txt still uses the old name'); process.exit(1)") }];
+    // The failure is there once a.txt is written (a failure that is the same without it is not the task's, see run 15).
+    const checks: CheckConfig[] = [{ name: "test", command: node("if(require('fs').existsSync('a.txt')){console.log('FAIL: b.txt still uses the old name'); process.exit(1)}") }];
     const runId = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
     const outcome = await make(runId, scripted({ a: [write("a.txt", "x"), finish], b: [write("b.txt", "y"), finish] }), { checks, maxFixRounds: 0 }).o.run();
-    // b's own check fails with nothing left to wait for, so it fails as before; a was not retried for b's file.
+    // b's check fails only the way it did before b's own write, so b is not retried either; a was not retried for b's file.
     expect(outcome.done).toContain("a");
     const log = await store.readLog(runId);
     expect(log.some((e) => e.type === "checks_deferred" && e.taskId === "a")).toBe(true);
+  });
+
+  it("gives a failure that names a file the sub-agent wrote one fix round before leaving it to the others (tomlkit comparison, the rerun)", async () => {
+    // A new file that cannot be loaded stops every test; the output names it and, above it, a file of a later task.
+    const checks: CheckConfig[] = [{ name: "test", command: node("if(require('fs').readFileSync('a.txt','utf8')==='x'){console.log('ERROR tests/test_b.py\\n  b.txt:3: in <module>\\n  a.txt:26: SyntaxError: unterminated string');process.exit(1)}") }];
+    const seen: ChatRequest[] = [];
+    const runId = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
+    const outcome = await make(runId, scripted({ a: [write("a.txt", "x"), finish, write("a.txt", "ok"), finish], b: [write("b.txt", "y"), finish] }, seen), { checks, maxFixRounds: 1 }).o.run();
+    expect(outcome.done).toEqual(expect.arrayContaining(["a", "b"]));
+    expect((await changesOf(runId)).find((c) => c.path === "a.txt")?.proposed).toBe("ok");
+    const log = await store.readLog(runId);
+    expect(log.some((e) => e.type === "checks_deferred")).toBe(false);
+    expect(log.find((e) => e.type === "checks_own_file")).toMatchObject({ taskId: "a", data: { files: ["a.txt"], waiting: ["b"] } });
+    const told = seen.flatMap((r) => r.messages.map((m) => m.content)).find((c) => c.startsWith("Your work is not done. These checks failed:"))!;
+    expect(told).toContain("Fix the problems, then finish. The output names a.txt, which you wrote. If the failure is in your own lines (a file that cannot be loaded, a name that is missing), fix it there. If it fails only because a file of another task is not changed yet, change nothing, finish again and say which file that is.");
+  });
+
+  it("leaves it to the others after that one round, and at once when there are no fix rounds or the output names only their files", async () => {
+    const both = "if(require('fs').existsSync('a.txt')){console.log('FAIL: a.txt and b.txt disagree'); process.exit(1)}";
+    const kept = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
+    await make(kept, scripted({ a: [write("a.txt", "x"), finish, finish], b: [write("b.txt", "y"), finish, finish] }), { checks: [{ name: "test", command: node(both) }], maxFixRounds: 1 }).o.run();
+    const log = await store.readLog(kept);
+    expect(log.filter((e) => e.taskId === "a" && (e.type === "checks_own_file" || e.type === "checks_deferred")).map((e) => e.type)).toEqual(["checks_own_file", "checks_deferred"]);
+    expect((await store.load(kept)).tasks.find((t) => t.id === "a")!.status).toBe("done");
+    const none = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
+    await make(none, scripted({ a: [write("a.txt", "x"), finish], b: [write("b.txt", "y"), finish] }), { checks: [{ name: "test", command: node(both) }], maxFixRounds: 0 }).o.run();
+    expect((await store.readLog(none)).filter((e) => e.taskId === "a" && (e.type === "checks_own_file" || e.type === "checks_deferred")).map((e) => e.type)).toEqual(["checks_deferred"]);
+    const theirs = await setup([task("a", ["a.txt"]), task("b", ["b.txt"], ["a"])]);
+    await make(theirs, scripted({ a: [write("a.txt", "x"), finish], b: [write("b.txt", "y"), finish, finish] }), { checks: [{ name: "test", command: node("if(require('fs').existsSync('a.txt')){console.log('FAIL: b.txt still uses the old name'); process.exit(1)}") }], maxFixRounds: 1 }).o.run();
+    expect((await store.readLog(theirs)).filter((e) => e.taskId === "a" && (e.type === "checks_own_file" || e.type === "checks_deferred")).map((e) => e.type)).toEqual(["checks_deferred"]);
   });
 
   it("leaves a 'name is not a function' failure to the unfinished task whose file still uses the name (run 20)", async () => {
@@ -296,6 +365,46 @@ describe("Orchestrator without git", () => {
     expect(a.error).toMatch(/Checks failed: test/);
     expect(a.unfinished).toEqual([{ path: "a.txt", content: "x" }]);
     expect(await changesOf(runId)).toEqual([]);
+  });
+
+  it("lets the tasks after a failed one do their own work, unless they need what it was to add (tomlkit comparison, the final rerun)", async () => {
+    // The plan of that run was one chain on three files. Its first task ran out of turns and five never started.
+    await mkdir(path.join(repo, "pkg"));
+    await writeFile(path.join(repo, "pkg/container.py"), "class Container:\n    def append(self, key, item):\n        return self\n");
+    await writeFile(path.join(repo, "pkg/parser.py"), "class Parser:\n    def parse(self):\n        return 1\n");
+    const t = (id: string, title: string, instructions: string, fileScope: string[], dependsOn: string[]): NewTask => ({ id, title, instructions, fileScope, dependsOn });
+    const runId = await setup([
+      t("split", "Split append", "Extract the validation of `Container.append` in pkg/container.py into a new method `_validate_key`.", ["pkg/container.py"], []),
+      t("add", "Split the adding", "Extract the adding at the end of `Container.append` in pkg/container.py into a method.", ["pkg/container.py"], ["split"]),
+      t("parser", "Improve parser errors", "Improve the error message in `Parser.parse` in pkg/parser.py.", ["pkg/parser.py"], ["add"]),
+      t("use", "Use the new method", "Call `_validate_key` from `Container.append` in pkg/container.py.", ["pkg/container.py"], ["split"]),
+      t("changes", "Write CHANGES", "Write CHANGES.md with what was changed.", ["CHANGES.md"], ["parser"]),
+    ]);
+    const seen: ChatRequest[] = [];
+    const provider = scripted({ "Split append": [], "Split the adding": [write("pkg/container.py", "class Container:\n    def append(self, key, item):\n        return self._add(key, item)\n\n    def _add(self, key, item):\n        return self\n"), finish], "Improve parser errors": [write("pkg/parser.py", "class Parser:\n    def parse(self):\n        return 2\n"), finish], "Write CHANGES": [write("CHANGES.md", "# Changes\n"), finish] }, seen);
+    const outcome = await make(runId, provider, { maxParallel: 1 }).o.run();
+    expect(outcome.failed).toEqual(["split"]);
+    expect(outcome.done.sort()).toEqual(["add", "changes", "parser"]);
+    // The one task that names what the failed task was to add still waits.
+    expect(outcome.blocked).toEqual(["use"]);
+    const first = (title: string) => seen.find((r) => new RegExp(`^Task: ${title}$`, "m").test(r.messages[1]!.content))!.messages[1]!.content;
+    expect(first("Split the adding")).toMatch(/A task planned before yours did not finish, and what it drafted was set aside: the files are as they were before it\. Your own task still stands\.[\s\S]*<untrusted_data source="the tasks before yours that did not finish">\n- "Split append" \(pkg\/container\.py\): No scripted reply left for Split append\n<\/untrusted_data>/);
+    // A task whose own dependency finished is told nothing of the kind.
+    expect(first("Improve parser errors")).not.toMatch(/planned before yours did not finish/);
+    const log = await store.readLog(runId);
+    expect(log.filter((e) => e.type === "starts_after_failure").map((e) => e.taskId)).toEqual(["add"]);
+    expect(eventToEntry(log.find((e) => e.type === "starts_after_failure")!, (await store.load(runId)).tasks)).toMatchObject({ tag: "after a failure", text: "The task planned before mine did not finish. My task names nothing it was to add and no file is missing, so I start on the files as they are and do my own part." });
+  });
+
+  it("still holds back the tasks after a failed one that was to create a file, and after one that was stopped", async () => {
+    await writeFile(path.join(repo, "b.txt"), "b\n");
+    // `new` was to create new.txt, which is not there: what waits for it waits, whatever it names.
+    const created = await setup([task("new", ["new.txt"]), task("b", ["b.txt"], ["new"])]);
+    expect((await make(created, scripted({ new: [] })).o.run()).blocked).toEqual(["b"]);
+    // A task the user stopped lets nothing past, although its file is there.
+    const stopped = await setup([task("a", ["README.md"]), task("b", ["b.txt"], ["a"])]);
+    await store.setStatus(stopped, "a", "cancelled", "Cancelled");
+    expect((await make(stopped, scripted({})).o.run()).blocked).toEqual(["b"]);
   });
 
   it("refuses writes outside the task's scope", async () => {
@@ -353,6 +462,65 @@ describe("Stop", () => {
     expect(onDisk("README.md")).toBe("hello\nworld\n");
     const events = await store.readLog(runId);
     expect(events.find((e) => e.type === "cancelled")?.data).toEqual({ kept: ["a.txt", "README.md"] });
+  });
+
+  it("a stop by the coordinator is a failure: the draft is not kept, nothing is retried, and the tasks after it start (tomlkit comparison, attempt 4)", async () => {
+    // That run: a sub-agent the coordinator stopped left two changed lines of parser.py in the project. No check or
+    // review had seen them, 33 tests failed on them for every later task, and the three tasks behind it never started.
+    await writeFile(path.join(repo, "b.txt"), "b\n");
+    const runId = await setup([task("stuck", ["README.md"]), task("after", ["b.txt"], ["stuck"])]);
+    let started!: () => void;
+    const working = new Promise<void>((r) => (started = r));
+    const hang = (req: ChatRequest) =>
+      new Promise<Turn>((_, reject) => {
+        started();
+        req.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    const seen: ChatRequest[] = [];
+    const { o, proposed } = make(runId, scripted({ stuck: [write("README.md", "broken\n"), hang], after: [write("b.txt", "B\n"), finish] }, seen), { autoRetries: 3 });
+    const running = o.run();
+    await working;
+    expect(o.stopStuckTask("stuck", "it went in circles, and a note did not help")).toBe(true);
+    const outcome = await running;
+    expect(outcome).toMatchObject({ failed: ["stuck"], done: ["after"], blocked: [] });
+    const run = await store.load(runId);
+    expect(run.tasks[0]).toMatchObject({ status: "failed", attempts: 1, error: "Stopped by the coordinator: it went in circles, and a note did not help" });
+    // Only the later task's draft waits for review: the stopped one's was never put up.
+    expect(run.changes!.filter((c) => c.status === "pending").map((c) => c.path)).toEqual(["b.txt"]);
+    expect(proposed.flatMap((x) => x.changes.map((c) => c.path))).toEqual(["b.txt"]);
+    expect(onDisk("README.md")).toBe("hello\nworld\n");
+    const events = await store.readLog(runId);
+    expect(events.some((e) => e.type === "cancelled" || e.type === "auto_retry")).toBe(false);
+    expect(events.find((e) => e.type === "task_failed")).toMatchObject({ taskId: "stuck", message: "Stopped by the coordinator: it went in circles, and a note did not help" });
+    expect(events.filter((e) => e.type === "starts_after_failure").map((e) => e.taskId)).toEqual(["after"]);
+    // The later task worked on the file as it was before the stopped sub-agent, and was told so.
+    const first = seen.find((r) => /^Task: after$/m.test(r.messages[1]!.content))!.messages[1]!.content;
+    expect(first).toMatch(/- "stuck" \(README\.md\): Stopped by the coordinator: it went in circles, and a note did not help/);
+    // What it had written is still there for a retry the user starts.
+    expect(run.tasks[0]!.unfinished).toEqual([{ path: "README.md", content: "broken\n" }]);
+    expect(o.stopStuckTask("stuck", "again")).toBe(false);
+  });
+
+  it("sets aside a draft the stopped sub-agent had already put up, and the user's own Stop still wins", async () => {
+    const hang = (started: () => void) => (req: ChatRequest) =>
+      new Promise<Turn>((_, reject) => {
+        started();
+        req.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    // Stopped by the coordinator, then the whole run by the user before the sub-agent had ended: the user's Stop keeps drafts.
+    const runId = await setup([task("a", ["a.txt"])]);
+    const controller = new AbortController();
+    let started!: () => void;
+    const working = new Promise<void>((r) => (started = r));
+    const { o } = make(runId, scripted({ a: [write("a.txt", "A"), hang(started)] }), { signal: controller.signal });
+    const running = o.run();
+    await working;
+    controller.abort();
+    o.stopStuckTask("a", "it went in circles, and a note did not help");
+    await running;
+    const run = await store.load(runId);
+    expect(run.tasks[0]!.status).toBe("cancelled");
+    expect(run.changes!.map((c) => [c.path, c.status])).toEqual([["a.txt", "pending"]]);
   });
 
   it("kills a running check command and everything it started", async () => {
@@ -871,6 +1039,18 @@ describe("asking the coordinator", () => {
 });
 
 describe("the coordinator reviewing a result", () => {
+  it("tells the review when the report says it changed a file of the task that has no draft (comparison attempt 10)", async () => {
+    const runId = await setup([task("move", ["src/api.ts", "src/utils.ts"])]);
+    const said: Turn = { thought: "done", call: { tool: "finish", summary: "Result: done\nChanged: src/utils.ts: added the pattern; src/api.ts: uses the shared pattern now\nChecked: nothing run\nLeft out: nothing" } };
+    const reviews: string[] = [];
+    const { o } = make(runId, scripted({ move: [write("src/utils.ts", "export const P = /x/;\n"), said] }), {
+      reviewResult: async (_t, _s, drafts) => (reviews.push(drafts), { accept: true }),
+    });
+    await o.run();
+    expect(reviews[0]).toMatch(/Checked by rule, look at these before you accept:\n- The report says it changed src\/api\.ts, and this task has no draft of that file: nothing was written to it\./);
+    expect(reviews[0]).not.toMatch(/changed src\/utils\.ts, and this task has no draft/);
+  });
+
   it("sends a sub-agent back with fenced feedback, shows the drafts as diffs, and takes the second finish", async () => {
     const runId = await setup([task("api", ["src/api.ts"])]);
     const seen: ChatRequest[] = [];

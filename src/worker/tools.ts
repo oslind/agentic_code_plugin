@@ -6,6 +6,7 @@ import { ProjectFiles, readIfThere } from "../tools/sandbox";
 import { ToolCall } from "../tools/protocol";
 import { isSecretPath } from "../tools/policy";
 import { DATA_REMINDER, neutralize, restoreNeutralized, safeFileName, toolDataBlock } from "../context/untrusted";
+import { codeRate, tokenRate } from "../context/budget";
 import { renameLeftovers } from "../coordinator/review";
 
 const MAX_READ_LINES = 300;
@@ -31,6 +32,22 @@ export interface ToolContext {
   onCommand?: (command: string, result: CheckResult) => void;
   /** The task's instructions, for rule checks that compare a draft with what was asked. */
   said?: string;
+  /**
+   * Most tokens one result may take: a share of the model's context window. A read then shows the lines that
+   * fit and says where to read on. Comparison run 2026-12-07 (8k window): a read of 300 lines was up to 3.7k
+   * tokens, nearly half the window, whatever else the conversation held. Unset: only the fixed limits apply.
+   */
+  maxResultTokens?: number;
+}
+
+/**
+ * Characters a result's project text may take under `maxResultTokens`, or `fixed` when that is smaller or nothing
+ * is set. `numbered`: the text is code shown with its line numbers, which takes more tokens per character.
+ */
+export function resultChars(maxResultTokens: number | undefined, fixed: number, numbered = false): number {
+  if (!(maxResultTokens && maxResultTokens > 0)) return fixed;
+  // The fence, the header line and the note on where to read on take a little of the same room.
+  return Math.max(400, Math.min(fixed, Math.floor(maxResultTokens * (numbered ? codeRate() : tokenRate())) - 300));
 }
 
 /** The lines of a file a read actually showed the model, so coverage counts what was seen, not what was asked for. */
@@ -107,11 +124,19 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         // The last line of a cut file may be cut too.
         if (head.truncated && lines.length > 1) lines.pop();
         const start = Math.max(1, call.startLine ?? 1);
-        const end = Math.min(lines.length, call.endLine ?? start + MAX_READ_LINES - 1, start + MAX_READ_LINES - 1);
-        const body = lines
-          .slice(start - 1, end)
-          .map((l, i) => `${String(start + i).padStart(4)}| ${shownLine(l)}`)
-          .join("\n");
+        const wanted = Math.min(lines.length, call.endLine ?? start + MAX_READ_LINES - 1, start + MAX_READ_LINES - 1);
+        // As many of the lines asked for as fit the result's share of the context, and always the first one.
+        const room = resultChars(ctx.maxResultTokens, Number.MAX_SAFE_INTEGER, true);
+        const shown: string[] = [];
+        let used = 0;
+        for (let n = start; n <= wanted; n++) {
+          const line = `${String(n).padStart(4)}| ${shownLine(lines[n - 1]!)}`;
+          if (used + line.length > room && shown.length) break;
+          shown.push(line);
+          used += line.length + 1;
+        }
+        const end = start + shown.length - 1;
+        const body = shown.join("\n");
         const more = end < lines.length ? `\n[lines ${end + 1}-${lines.length} not shown; read again with startLine=${end + 1}]` : "";
         const big = head.truncated ? `\n[the file is ${Math.round(head.size / (1024 * 1024))} MB; only its first ${lines.length} lines can be read. Use search to find something further on]` : "";
         const read: FileRead[] = end >= start ? [{ path: call.path, from: start, to: end, total: lines.length, cut: head.truncated }] : [];
@@ -124,7 +149,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         // Benchmark pass 1, find-throwing: a researcher given 15 files spent a model call (about 30 s) on each.
         // One call reads them all, each cut to its share of a fixed budget so the reply stays small.
         const paths = call.paths.map((x) => x.trim()).filter(Boolean);
-        const share = Math.max(400, Math.floor(MAX_READ_FILES_CHARS / Math.max(1, paths.length)));
+        const share = Math.max(400, Math.floor(resultChars(ctx.maxResultTokens, MAX_READ_FILES_CHARS, true) / Math.max(1, paths.length)));
         const parts: Part[] = [];
         const read: FileRead[] = [];
         for (const p of paths) {
@@ -163,9 +188,10 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
               : "No files match.",
           };
         }
-        const more = files.length > MAX_LIST ? "\n[more files not shown; use a narrower glob]" : "";
         // Secret files are never readable; their names are left out too (second audit of PR #55).
-        return { ok: true, output: [{ source: "file names", data: files.slice(0, MAX_LIST).filter((f) => !isSecretPath(f)).map(safeFileName).join("\n") }, more] };
+        const names = fitLines(files.slice(0, MAX_LIST).filter((f) => !isSecretPath(f)).map(safeFileName), resultChars(ctx.maxResultTokens, Number.MAX_SAFE_INTEGER));
+        const more = files.length > MAX_LIST || names.left ? "\n[more files not shown; use a narrower glob]" : "";
+        return { ok: true, output: [{ source: "file names", data: names.lines.join("\n") }, more] };
       }
       case "search": {
         const files = await ctx.sandbox.listFiles(call.glob ?? "**", 5000);
@@ -196,7 +222,9 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
           });
         }
         const partial = stoppedEarly ? `\n[search stopped after reading ${MAX_SEARCH_TOTAL_BYTES / (1024 * 1024)} MB; use a narrower glob]` : "";
-        return { ok: true, output: hits.length ? [{ source: "search results", data: hits.join("\n") }, partial] : `No matches for '${call.query}'.${partial}` };
+        const fit = fitLines(hits, resultChars(ctx.maxResultTokens, Number.MAX_SAFE_INTEGER));
+        const cut = fit.left ? `\n[${fit.left} more matches not shown; add a "glob" or search for something more specific]` : "";
+        return { ok: true, output: hits.length ? [{ source: "search results", data: fit.lines.join("\n") }, `${cut}${partial}`] : `No matches for '${call.query}'.${partial}` };
       }
       case "write_file": {
         // Null only when no file is there: one that cannot be read whole must not be replaced unseen (Gemini audit, F-11).
@@ -220,27 +248,33 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         await ctx.sandbox.writeFile(call.path, edited);
         return { ok: true, output: draftNote(call.path, `${added.length} line(s) inserted at line ${call.line}`) + note + (await writeWarning(ctx, call.path, text, edited)), wrote: call.path };
       }
+      case "replace_lines": {
+        const text = await ctx.sandbox.readFile(call.path);
+        const { text: written, note } = realBreaks(restoreNeutralized(call.text, text));
+        const r = replaceLines(text, { from: call.from, to: call.to, first: restoreNeutralized(call.first, text), last: call.last === undefined ? undefined : restoreNeutralized(call.last, text), text: written });
+        if (!r.ok) {
+          const name = safeFileName(call.path);
+          return { ok: false, output: r.show ? [`Nothing was changed in ${name}. ${r.why} The file has these lines there now:\n`, { source: `file ${name}`, data: r.show }, `\nTake the line numbers and the two texts from these lines and send the call again.`] : `Nothing was changed in ${name}. ${r.why}` };
+        }
+        await ctx.sandbox.writeFile(call.path, r.edited);
+        const what = r.added ? `lines ${r.from}-${r.to} replaced with ${r.added} line(s)` : `lines ${r.from}-${r.to} deleted`;
+        const moved = r.block
+          ? ` Your "first" held the whole block of old lines, and the file has them at ${r.from}-${r.to}, not at ${call.from}-${call.to}: those lines were replaced.`
+          : r.moved
+            ? ` Your line numbers were from before an earlier change: the lines that read as your "first" and "last" are at ${r.from}-${r.to} now, and were replaced there.`
+            : r.blank
+              ? ` Line ${r.to !== call.to ? call.to : call.from} of the file is empty: the lines that read as your "first" and "last" are ${r.from} and ${r.to}, so lines ${r.from}-${r.to} were replaced.`
+              : "";
+        const delta = r.added - (r.to - r.from + 1);
+        const shift = delta && r.to < r.total ? ` The lines that were after line ${r.to} are now ${Math.abs(delta)} line(s) further ${delta > 0 ? "down" : "up"}: read them again before you use their line numbers.` : "";
+        return { ok: true, output: draftNote(call.path, what) + moved + shift + note + (await writeWarning(ctx, call.path, text, r.edited)), wrote: call.path };
+      }
       case "replace_in_file": {
         const text = await ctx.sandbox.readFile(call.path);
         // Text the model copied from a neutralized read gets the file's own tokens back, so it still matches.
-        let search = restoreNeutralized(call.search, text);
-        let replace = restoreNeutralized(call.replace, text);
-        let count = occurrences(text, search);
-        let note = "";
         // A rename: every occurrence at once (run 10: a rename cost 9 minutes of exact-match retries).
         const every = call.all === true;
-        // Without structured output, qwen3:8b wrote "\\n" in its JSON, so the search had the two characters
-        // backslash and n where the file has line breaks, and never matched (e2e run 5: 30 minutes of retries).
-        if (count === 0 && writtenOutBreaks(search)) {
-          const unescaped = unescapeBreaks(search);
-          const found = occurrences(text, unescaped);
-          if (found === 1 || (every && found > 0)) {
-            search = unescaped;
-            replace = unescapeBreaks(replace);
-            count = found;
-            note = " Your search and replace text had \\n written out instead of line breaks; they were read as line breaks.";
-          }
-        }
+        const { search, replace, count, note } = searchAsRead(text, restoreNeutralized(call.search, text), restoreNeutralized(call.replace, text), every);
         if (count === 0 || (count > 1 && !every)) {
           // Run 10: the hint about written-out \n came three times although the text with real line breaks did
           // not match either; the hint now only comes when real line breaks would have matched.
@@ -250,7 +284,11 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
             ok: false,
             output:
               count === 0
-                ? `The search text was not found in ${call.path}.${breaksHint}${nearestMatch(text, unescaped ?? search) ?? " Read the file again and copy the text exactly, including indentation."}${
+                ? `The search text was not found in ${call.path}.${breaksHint}${patternHint(search)}${nearestMatch(text, unescaped ?? withoutPatternEscapes(search)) ??" Read the file again and copy the text exactly, including indentation."}${
+                    // Final rerun of the 2026-12-07 comparison: 20 of one sub-agent's 30 edit calls were refused here,
+                    // on blocks of 10 to 40 lines copied nearly right, until its steps ran out.
+                    search.includes("\n") ? ` For a change of several lines, replace_lines needs no exact copy of them: it takes their line numbers and the text of the first and the last line.` : ""
+                  }${
                     // Run 10B, parallel-changes: the median task timed out re-reading a 20-line file to get a replace right.
                     text.split("\n").length <= 60 ? ` ${call.path} is short: you can also read it once and write it whole with write_file, keeping every line you do not need to change exactly as it is.` : ""
                   }`
@@ -272,7 +310,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
       case "run_check": {
         const check = ctx.checks.find((c) => c.name === call.name);
         if (!check) return { ok: false, output: `Unknown check '${call.name}'.` };
-        const res = await runCheck(check, ctx.checkDir ? await ctx.checkDir() : ctx.sandbox.root, ctx.signal, undefined, ctx.terminal);
+        const res = await runCheck(check, ctx.checkDir ? await ctx.checkDir() : ctx.sandbox.root, ctx.signal, ctx.maxResultTokens ? resultChars(ctx.maxResultTokens, 4000) : undefined, ctx.terminal);
         ctx.onCommand?.(check.command, res);
         if (res.notFound) return { ok: false, output: `${check.name}: could not run, its command does not exist in this project (${res.output}). It is not a check of your work; do not run it again.` };
         return { ok: res.passed, output: [`${check.name}: ${res.passed ? "passed" : "FAILED"}\n`, { source: `output of check ${check.name}`, data: withAssertNotes(res.output) }] };
@@ -290,6 +328,18 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
   } catch (err) {
     return { ok: false, output: (err as Error).message };
   }
+}
+
+/** The first lines that fit `chars` (always the first one), and how many were left out. */
+function fitLines(lines: string[], chars: number): { lines: string[]; left: number } {
+  const out: string[] = [];
+  let used = 0;
+  for (const l of lines) {
+    if (used + l.length > chars && out.length) break;
+    out.push(l);
+    used += l.length + 1;
+  }
+  return { lines: out, left: lines.length - out.length };
 }
 
 /**
@@ -329,6 +379,167 @@ export function loadWarning(path: string, before: string | null, after: string, 
   return `${hint}\nWarning: ${problems.join(" ")} ${small ? `Read the whole file with read_file, then write it again whole with write_file, correct from top to bottom, instead of patching it further.` : "Read the file and fix it before you finish."}${exportNote}`;
 }
 
+/** A replace_lines call as the tool reads it. */
+export interface LineEdit {
+  from: number;
+  to: number;
+  /** The text of line `from`, and of line `to` (needed when `to` is after `from`). Compared without the spaces at their ends. */
+  first: string;
+  last?: string;
+  /** The new lines; empty deletes the range. */
+  text: string;
+}
+
+export type LineEditResult =
+  | {
+      ok: true;
+      edited: string;
+      from: number;
+      to: number;
+      added: number;
+      total: number;
+      moved: boolean;
+      /** The whole old block stood in "first", and it is these lines, not the range of the call. */
+      block?: boolean;
+      /** A number of the call was on an empty line beside the line whose text it gave: these are the lines with text. */
+      blank?: boolean;
+    }
+  | { ok: false; why: string; show?: string };
+
+/** Lines `from`-`to` as a read shows them, with one line either side; of a long range only its two ends. */
+function numberedAround(lines: string[], from: number, to: number): string {
+  const row = (n: number) => `${String(n).padStart(4)}| ${shownLine(lines[n - 1]!)}`;
+  const span = (a: number, b: number) => Array.from({ length: Math.max(0, Math.min(lines.length, b) - Math.max(1, a) + 1) }, (_, i) => row(Math.max(1, a) + i));
+  return to - from <= 12 ? span(from - 1, to + 1).join("\n") : [...span(from - 1, from + 2), "   …", ...span(to - 2, to + 1)].join("\n");
+}
+
+/**
+ * Replaces lines by their numbers, for a model that cannot copy a block of lines exactly (final rerun of the
+ * 2026-12-07 comparison: 20 of one sub-agent's 30 replace_in_file calls were refused on a search text that was
+ * nearly right, and the task ran out of steps). The numbers alone would be unsafe: they go stale with every
+ * earlier change to the file. So the call also gives the text of the first and of the last line, compared
+ * without the spaces at their ends, and nothing is replaced unless both lines read as it says:
+ * - at the numbers given, or
+ * - at the one other place where both read so, the same distance apart: numbers from before an earlier change
+ *   that moved the lines as a block. More than one such place, or a range that grew or shrank, is refused.
+ * A refusal says which line differs and where the two texts are, and shows the lines as they are now.
+ *
+ * Comparison attempt 4 (2026-12-07): of 70 calls 25 were refused because "last" was left out, and in 13 of
+ * those the model had put the whole old block in "first". A block of lines given whole is a stronger guard
+ * than its two ends, so it is taken as one: when "last" is not given and the lines of "first" stand in the
+ * file one after another (blank lines aside) from line `from`, or at one other place, those lines are
+ * replaced. If they end before line `to`, "first" was only the start of the range, and the call is refused
+ * as before. For one line (`to` equal to `from`) an empty "last" is the same as none.
+ */
+export function replaceLines(text: string, edit: LineEdit): LineEditResult {
+  const lines = text.split("\n");
+  const { from, to } = edit;
+  if (to < from || to > lines.length) return { ok: false, why: `The file has ${lines.length} lines: "from" and "to" must be between 1 and ${lines.length}, and "from" not after "to".` };
+  // One line of text each: the first line with text of "first", the last of "last", as a read shows a line
+  // (a "  12| " in front of it is the read's line number, not the line's text).
+  const oneLine = (s: string, end: boolean) => {
+    const rows = s.split("\n").map((l) => l.trim()).filter(Boolean);
+    return (end ? rows.at(-1) : rows[0]) ?? "";
+  };
+  const first = oneLine(edit.first, false);
+  const given = edit.last !== undefined && (to > from || edit.last.trim() !== "");
+  const last = given ? oneLine(edit.last!, true) : to === from ? first : undefined;
+  const reads = (n: number, want: string) => {
+    const line = lines[n - 1];
+    if (line === undefined) return false;
+    const has = shownLine(line).trim();
+    return has === want || has === want.replace(/^\d+\|\s?/, "").trim();
+  };
+  const added = edit.text === "" ? [] : edit.text.replace(/\n$/, "").split("\n");
+  const replace = (at: number, end: number, moved: boolean, block?: boolean): LineEditResult => {
+    const old = lines.slice(at - 1, end);
+    if (added.length === old.length && added.every((l, i) => l === old[i])) return { ok: false, why: `Your text is the same as lines ${at}-${end} are now, so there is nothing to change.` };
+    const edited = [...lines.slice(0, at - 1), ...added, ...lines.slice(end)].join("\n");
+    return { ok: true, edited, from: at, to: end, added: added.length, total: lines.length, moved, ...(block ? { block } : {}) };
+  };
+  if (to > from && !edit.last?.trim()) {
+    // No "last" (or an empty one), and "first" holds several lines: the old block given whole.
+    const rows = edit.first.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (rows.length >= 2) {
+      /** The line where the block that starts at line `start` ends, when the file has the rows there one after another. */
+      const blockEnd = (start: number): number | undefined => {
+        let n = start;
+        for (const [i, row] of rows.entries()) {
+          if (i > 0) {
+            n++;
+            while (n <= lines.length && !lines[n - 1]!.trim()) n++;
+          }
+          if (!reads(n, row)) return undefined;
+        }
+        return n;
+      };
+      let at = from;
+      let end = blockEnd(from);
+      if (end === undefined) {
+        const places = lines.map((_, i) => i + 1).filter((n) => blockEnd(n) !== undefined);
+        if (places.length === 1) {
+          at = places[0]!;
+          end = blockEnd(at);
+        }
+      }
+      // As long as the range of the call, or longer: the lines to replace are the ones it wrote out.
+      if (end !== undefined && end - at >= to - from) return replace(at, end, at !== from, end - at !== to - from);
+    }
+  }
+  // An empty "last" may still be right: the range can end at an empty line.
+  if (last === undefined || (to > from && !last && lines[to - 1]!.trim() !== "")) {
+    return { ok: false, why: `"last" is missing: give the text of line ${to}, the last line you replace, so that a line number from before an earlier change is caught.`, show: numberedAround(lines, from, to) };
+  }
+  if (!first && !last) {
+    return { ok: false, why: `"first" and "last" are both empty, and an empty line cannot show that the line numbers are right. Start or end the range at a line with text, or add lines with insert_lines.` };
+  }
+  const span = to - from;
+  const fits = (at: number) => at >= 1 && at + span <= lines.length && reads(at, first) && reads(at + span, last);
+  let at = from;
+  let moved = false;
+  if (!fits(from)) {
+    const places = lines.map((_, i) => i + 1).filter(fits);
+    // An end of the range given on an empty line next to the line whose text was given (attempt 6: lines
+    // 1010-1067 with the text of line 1066, where 1067 is the empty line after the function). Only empty lines
+    // lie between the number and the text, so the two say the same lines: the ones with text are replaced.
+    if (places.length !== 1) {
+      const start = acrossBlank(lines, from, (n) => reads(n, first), 1);
+      const end = acrossBlank(lines, to, (n) => reads(n, last), -1);
+      if (start !== undefined && end !== undefined && start <= end && (start !== from || end !== to)) {
+        const r = replace(start, end, false);
+        return r.ok ? { ...r, blank: true } : r;
+      }
+    }
+    if (places.length !== 1) {
+      const where = (want: string) => {
+        const found = lines.map((_, i) => i + 1).filter((n) => reads(n, want));
+        return found.length === 0 ? "at no line" : `at line ${found.slice(0, 6).join(", ")}${found.length > 6 ? " and more" : ""}`;
+      };
+      const differs = [reads(from, first) ? "" : `line ${from} does not read as your "first"`, reads(to, last) ? "" : `line ${to} does not read as your "last"`].filter(Boolean).join(" and ");
+      const found = `Your "first" is ${where(first)} of the file${to === from ? "" : `, your "last" ${where(last)}`}.`;
+      return { ok: false, why: `${differs.charAt(0).toUpperCase()}${differs.slice(1)}. ${found}`, show: numberedAround(lines, from, to) };
+    }
+    at = places[0]!;
+    moved = true;
+  }
+  return replace(at, at + span, moved);
+}
+
+/**
+ * The line that `is` true of, reached from line `n` over empty lines only: line `n` itself, or the first line
+ * with text in direction `dir`, or else in the other direction. Undefined when a line with other text is nearer.
+ */
+function acrossBlank(lines: string[], n: number, is: (n: number) => boolean, dir: 1 | -1): number | undefined {
+  if (is(n)) return n;
+  if (lines[n - 1] === undefined || lines[n - 1]!.trim()) return undefined;
+  for (const d of [dir, -dir]) {
+    let at = n + d;
+    while (at >= 1 && at <= lines.length && !lines[at - 1]!.trim()) at += d;
+    if (at >= 1 && at <= lines.length && is(at)) return at;
+  }
+  return undefined;
+}
+
 /**
  * What a sub-agent is told after a write. Small models repeat this back to the
  * user, so it must not say the file was written: it is only a draft.
@@ -362,6 +573,70 @@ export function nearestMatch(text: string, search: string): string | undefined {
       ? ` Line ${differs + 1} of your search differs: you wrote ${JSON.stringify(want[differs]!.slice(0, 160))}, the file has ${lines[start + differs] === undefined ? "nothing (the file ends)" : JSON.stringify(lines[start + differs]!.slice(0, 160))}.`
       : "";
   return `${diff} The file has these lines there (line ${Math.max(0, start) + 1} on); copy them exactly:\n${shown.join("\n").slice(0, 2000)}`;
+}
+
+/**
+ * The two texts of a replace_in_file call as the tool takes them, and how often the search is in the file. A
+ * search that is in the file as written is taken as written. One that is not is read two ways, each only when
+ * the file then has it exactly once (or at all, for "all"), and the model is told:
+ * - Line breaks written out. Without structured output, qwen3:8b wrote "\\n" in its JSON, so the search had the
+ *   two characters backslash and n where the file has line breaks, and never matched (e2e run 5: 30 minutes of
+ *   retries).
+ * - A regular expression's backslashes. Comparison attempt 6 (2026-12-08): 20 of the 28 searches that were not
+ *   found were written as a regular expression of the text (`def _group_values\(self, value: list\[Item\]\)`),
+ *   one of them twelve times in a row. The tool takes text, never a pattern; a search with wildcards in it
+ *   cannot be read so, and is told (patternHint).
+ * The approval's preview reads a call the same way, so that it shows what will be drafted.
+ */
+export function searchAsRead(text: string, search: string, replace: string, every: boolean): { search: string; replace: string; count: number; note: string } {
+  const count = occurrences(text, search);
+  if (count > 0) return { search, replace, count, note: "" };
+  const fits = (found: number) => found === 1 || (every && found > 0);
+  if (writtenOutBreaks(search)) {
+    const unescaped = unescapeBreaks(search);
+    const found = occurrences(text, unescaped);
+    if (fits(found)) return { search: unescaped, replace: unescapeBreaks(replace), count: found, note: " Your search and replace text had \\n written out instead of line breaks; they were read as line breaks." };
+  }
+  if (patternEscapes(search)) {
+    // With its line breaks written out as well, it is read without both.
+    const bare = withoutPatternEscapes(search);
+    const breaks = writtenOutBreaks(bare) && occurrences(text, bare) === 0;
+    const plain = breaks ? unescapeBreaks(bare) : bare;
+    const found = occurrences(text, plain);
+    if (fits(found)) {
+      return {
+        search: plain,
+        replace: breaks ? unescapeBreaks(withoutPatternEscapes(replace)) : withoutPatternEscapes(replace),
+        count: found,
+        note: " Your search text had a backslash before characters such as ( ) [ ] and . as a regular expression has, and the file has the text without them. replace_in_file takes the text itself, never a pattern, so both of your texts were read without those backslashes.",
+      };
+    }
+  }
+  return { search, replace, count, note: "" };
+}
+
+/** A backslash before a character that only a regular expression escapes. Never before a letter: \n and \t are not these. */
+const PATTERN_ESCAPE = /\\([()[\]{}.*+?|^$])/;
+
+/** True when a text has such escapes: a search written as a regular expression of the text it means. */
+export function patternEscapes(text: string): boolean {
+  return PATTERN_ESCAPE.test(text);
+}
+
+/** The text without the backslashes a regular expression would need: `list\[Item\]` is `list[Item]`. */
+export function withoutPatternEscapes(text: string): string {
+  return text.replace(new RegExp(PATTERN_ESCAPE.source, "g"), "$1");
+}
+
+/**
+ * Said when a search that was not found reads as a pattern: wildcards, or the escapes of one. Only a few
+ * unmistakable forms are looked for (`.*`, `.+`, `\s`, `\d`, `\w`, an escaped bracket or dot). The search was
+ * not in the file as written, which is what makes them a pattern and not code.
+ */
+export function patternHint(search: string): string {
+  const sign = search.match(/\.[*+]\??|\\[sdwSDW][*+]?/)?.[0] ?? search.match(PATTERN_ESCAPE)?.[0];
+  if (!sign) return "";
+  return ` Your search text is written as a pattern (it has ${sign}): replace_in_file takes the text itself, character for character as the file has it, never a pattern.${search.includes("\n") ? "" : " Where you cannot copy a line exactly, replace_lines takes line numbers and the text of the first and the last line."}`;
 }
 
 /** True when a text has line breaks written out as backslash-n and no real ones. */

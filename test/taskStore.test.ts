@@ -2,7 +2,7 @@ import { mkdtemp, rm, appendFile } from "fs/promises";
 import { tmpdir } from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { readyTasks, TaskStore } from "../src/state/taskStore";
+import { needsWhatFailed, readyTasks, TaskStore } from "../src/state/taskStore";
 
 let dir: string;
 let store: TaskStore;
@@ -33,6 +33,40 @@ describe("TaskStore", () => {
       await store.setStatus(run.id, "a", s);
     }
     expect(readyTasks(await store.load(run.id)).map((t) => t.id)).toEqual(["b"]);
+  });
+
+  it("offers a task that waits for a failed one only when told it may pass, and never one that waits for a stopped task", async () => {
+    const run = await store.createRun("r");
+    await store.addTasks(run.id, [
+      { id: "a", title: "A", instructions: "" },
+      { id: "b", title: "B", instructions: "", dependsOn: ["a"] },
+      { id: "c", title: "C", instructions: "", dependsOn: ["a", "b"] },
+    ]);
+    await store.setStatus(run.id, "a", "running");
+    await store.setStatus(run.id, "a", "failed", "ran out of steps");
+    const ids = async (passable?: Parameters<typeof readyTasks>[1], id = run.id) => readyTasks(await store.load(id), passable).map((t) => t.id);
+    expect(await ids()).toEqual([]);
+    expect(await ids(() => false)).toEqual([]);
+    // `c` also waits for `b`, which has not run.
+    expect(await ids(() => true)).toEqual(["b"]);
+    expect(await ids((failed, waiting) => failed.id === "a" && waiting.id === "c")).toEqual([]);
+    await store.setStatus(run.id, "b", "running");
+    await store.setStatus(run.id, "b", "done");
+    expect(await ids(() => true)).toEqual(["c"]);
+    const other = await store.createRun("r2");
+    await store.addTasks(other.id, [{ id: "a", title: "A", instructions: "" }, { id: "b", title: "B", instructions: "", dependsOn: ["a"] }]);
+    await store.setStatus(other.id, "a", "cancelled", "Cancelled");
+    expect(await ids(() => true, other.id)).toEqual([]);
+  });
+
+  it("says a waiting task needs a failed one when a file it was to create is missing, or the waiting task names what it was to add", () => {
+    const waiting = { title: "Use the helper", instructions: "Call `_validate_key` from Container.append in pkg/container.py." };
+    expect(needsWhatFailed(waiting, undefined)).toBe(false);
+    expect(needsWhatFailed(waiting, { files: [], names: [] })).toBe(false);
+    expect(needsWhatFailed(waiting, { files: ["pkg/helper.py"], names: [] })).toBe(true);
+    expect(needsWhatFailed(waiting, { files: [], names: ["_validate_key"] })).toBe(true);
+    // A name is a whole word: `_validate` is not `_validate_key`, and `append` in another task's own words is not it either.
+    expect(needsWhatFailed(waiting, { files: [], names: ["_validate", "validate_key", "_add"] })).toBe(false);
   });
 
   it("rejects cycles and unknown dependencies", async () => {

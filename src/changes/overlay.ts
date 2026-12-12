@@ -129,3 +129,21 @@ export class OverlayFiles implements ProjectFiles {
 export function pendingBase(changes: PendingChange[] | undefined): Map<string, string> {
   return new Map((changes ?? []).filter((c) => c.status === "pending").map((c) => [c.path, c.proposed]));
 }
+
+/**
+ * The pending changes as they would be with the drafts of `tasks` taken back, by path: where one of those tasks'
+ * drafts is the one that waits for a file, the other sub-agent's draft it replaced or was combined with waits again
+ * (`under`), and a file with nothing under it is left out, so it reads as it is on disk. This is what
+ * TaskStore.setAsideDrafts leaves when it is called for those tasks until none of their drafts waits, without
+ * changing anything.
+ */
+export function pendingWithout(changes: PendingChange[] | undefined, tasks: ReadonlySet<string>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const c of changes ?? []) {
+    if (c.status !== "pending") continue;
+    let kept: PendingChange | undefined = c;
+    while (kept && tasks.has(kept.taskId)) kept = kept.under;
+    if (kept) out.set(c.path, kept.proposed);
+  }
+  return out;
+}

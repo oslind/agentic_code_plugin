@@ -6,7 +6,90 @@ import { hashText, Skill, SkillRole } from "./skill";
  * Each stays well under MAX_SKILL_CHARS.
  */
 const BUILTIN: { name: string; description: string; roles: SkillRole[]; body: string }[] = [
-  // ---- task skills ----
+  // ---- the two skills a task is handed over as (coordinator/brief.ts) ----
+  // {{task}} is the task as the coordinator's plan wrote it, {{files}} the files it may change, {{check}} the
+  // project's test command. What stands between {{#code}} and {{/code}} is given only when a file of the task is
+  // code: a change of text only has nothing to run. Nothing in them names a language, a project or a kind of
+  // refactoring.
+  {
+    name: "research",
+    description: "Find something out about the project by reading its files, and report it back with sources. Changes nothing.",
+    roles: ["task"],
+    body: `This is a research task. Find out what is asked under "Your task", and report back. You change nothing.
+
+## Your task
+{{task}}
+
+## How to work
+1. Read what the question is about in the project's files. Run a command when running tells you more than reading.
+2. Report only what you read or ran. What you could not find out goes under "Not found", never a guess.
+
+## Report
+Your finish summary, in exactly this form. The coordinator and later tasks read it as it is:
+Result: <done, partly done or not done>
+Answer: <the answer, in one or two sentences>
+Findings: one per line, each followed by its source on a line of its own, written as path:line: the line of code
+Not found: <what you looked for and could not find out, or "nothing">`,
+  },
+  {
+    name: "change",
+    description: "Make one change to the project's files, code or text, check it, and report back what changed.",
+    roles: ["task"],
+    body: `This is a change task. Make the change described under "Your task", in code or in text, and report back.
+
+## Your task
+{{task}}
+
+Files you may change: {{files}}
+
+## How to work
+1. Read what you are going to change with read_file first.
+2. Make the change with the smallest edit that does it. A file that has text in it is never sent again as a whole, and neither is a whole function, to change or add a few lines.
+3. Use only what you were given or have read in the files. What you could not find out, say so (in what you write, or under "Left out") instead of guessing.
+{{#code}}
+4. Run {{check}} with run_command after your last change.
+
+## When to stop
+A failure your change caused is yours to fix. If it is still there after your second try at fixing it, do not try a third time: report "Result: not done", with the last line of the failing output under "Checked". The same if what the task asks cannot work in this code. The extension then takes your drafts back, so the project stays as it was. That is a complete result, and better than a draft that breaks the project.
+A test that fails only because it still expects what your task asked to change, or a failure that was there before your change, is no reason to stop: keep your change, and name it under "Left out".
+{{/code}}
+
+## Report
+Your finish summary, in exactly this form. The coordinator and later tasks read it as it is:
+Result: <done, partly done or not done>
+Changed: <file>: <what is different now, in one sentence>
+Checked: <what you ran and the last line it printed, or "nothing run">
+Left out: <what the task asked that you did not do, or "nothing">`,
+  },
+  // ---- the coordinator's own skill (coordinator/coordinate.ts) ----
+  // Each "## " part is given only to the step it is named for: "Plan" to the planner (with "The request", where
+  // {{request}} is the request), "Review" to the review of a sub-agent's result, "Final reply" to the reply at the
+  // end of a run. The line before the first heading goes to every step. Like the task skills, nothing in it names a
+  // language, a project or a kind of refactoring.
+  {
+    name: "coordinate",
+    description: "How the coordinator plans a request as tasks, reviews each task's result, and writes its final reply.",
+    roles: ["task"],
+    body: `You are the coordinator. You split the request into tasks, a sub-agent of its own does each task, you review each sub-agent's result, and at the end you answer the user.
+
+## The request
+{{request}}
+
+## Plan
+1. What a change depends on and is not known yet (a cause, a fact about the code, a report or plan the request asks for) is found out first, by a task of its own. The tasks that change things depend on it and carry out what it found; they are planned again from what it found once it is done.
+2. Each sub-agent works alone from its task's instructions, the files it may change and the reports of the tasks it depends on. So the instructions say everything it needs: one goal, the files, and what done looks like.
+3. Plan only what the request asks for.
+
+## Review
+You are reviewing one sub-agent's result: its report and its drafts.
+1. Find each change the report lists under "Changed" in the drafts. A change the drafts do not show is "revise": quote the report's line.
+2. A draft that takes out something the old code had (a parameter, a branch, a check) that its task did not ask to take out is "revise": quote the removed lines.
+
+## Final reply
+1. Say only what the kept drafts and the last test run show. Where a report says more, that is the sub-agent's account, not a result.
+2. Name each part of the request that was not done.`,
+  },
+  // ---- skills for a kind of work ----
   {
     name: "run-tests",
     description: "Find the project's test command, run the tests that cover a change, and read the failures",

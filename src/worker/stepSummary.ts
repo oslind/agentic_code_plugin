@@ -29,6 +29,8 @@ export const STEP_KEEP_SHARE = 0.3;
 export const MIN_STEPS = 4;
 /** Fewest messages kept word for word. */
 export const MIN_RECENT = 4;
+/** The steps a summary replaces are at least this many times its own size limit. */
+export const STEP_NOTES_GAIN = 2;
 
 /** Starts the notes in the first message. The task text before it is never changed. */
 export const NOTES_HEADING = "Your notes on your earlier steps";
@@ -75,6 +77,11 @@ export function planStepCompaction(messages: ChatMessage[], budget: number): Ste
     if (messages[i]!.role === "assistant") keepFrom = i;
   }
   if (keepFrom - 2 < MIN_STEPS || messages.length - keepFrom < 1) return undefined;
+  // Notes are worth their model call only when they are much smaller than what they replace. Comparison run
+  // 2026-12-07 (8k window): the task message alone filled most of the room, so 78 of 397 sub-agent calls
+  // (23 minutes) wrote notes that freed next to nothing. Until then the free trimming of compactHistory does it.
+  const replaced = messages.slice(2, keepFrom).reduce((n, m) => n + cost(m), 0);
+  if (replaced < STEP_NOTES_GAIN * stepSummaryLimit(budget)) return undefined;
   return { from: 2, keepFrom };
 }
 

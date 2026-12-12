@@ -49,6 +49,8 @@ export function liveProvider(c: LiveConfig, log: (message: string) => void): Mod
       model: c.model,
       apiKey: c.apiKey,
       contextWindow: c.contextWindow,
+      // As the extension does: the smaller of this and what the server runs the model with.
+      detectWindow: true,
       temperature: c.temperature,
       requestTimeoutMs: 0,
       silenceWarningMs: 120000,
@@ -60,6 +62,7 @@ export function liveProvider(c: LiveConfig, log: (message: string) => void): Mod
     fetch,
     (from, to, error) => log(`server rejected structured output "${from}" (${error}); using "${to}"`),
     (e) => log(e.resumed ? `server answered again after ${Math.round(e.silentMs / 1000)} s` : `server silent for ${Math.round(e.silentMs / 1000)} s`),
+    (n) => log(`context window (${n.tone}): ${n.text}`),
   );
   return new RetryingProvider(inner, 3, 1000, (n, ms, err) => log(`model request failed (${err.message.slice(0, 200)}); retry ${n + 1} in ${Math.round(ms / 1000)} s`));
 }
@@ -116,7 +119,17 @@ export class RecordingProvider implements ModelProvider {
    * model, so its calls show in the transcript and a long verdict is not taken for a stall.
    */
   also(other: ModelProvider): ModelProvider {
-    return { model: other.model, contextWindow: other.contextWindow, chat: (request) => this.chat(request, other) };
+    // Read when asked: the window can change once the server has said which one it runs the model with.
+    const chat = (request: ChatRequest) => this.chat(request, other);
+    return {
+      get model() {
+        return other.model;
+      },
+      get contextWindow() {
+        return other.contextWindow;
+      },
+      chat,
+    };
   }
 
   async chat(request: ChatRequest, via: ModelProvider = this.inner): Promise<ChatResponse> {

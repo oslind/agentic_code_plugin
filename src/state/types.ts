@@ -1,4 +1,5 @@
 import { ChatMessage } from "../providers/types";
+import type { SurveyRecord } from "../chat/survey";
 
 export type TaskStatus =
   | "pending"
@@ -28,6 +29,17 @@ export interface Task {
   error?: string;
   /** The most recent error, kept after the task is retried. */
   lastError?: string;
+  /**
+   * Set when the task failed because its sub-agent used every step it had without finishing, with no automatic
+   * retry left. A fix-up round does not start such a task again: the same task with the same steps ends the same way.
+   */
+  outOfSteps?: boolean;
+  /**
+   * Set when the task failed because its sub-agent said it could not do it (a report that begins "Result: not done",
+   * as the brief of a change task allows). Its drafts were taken back. Like a task out of steps, a fix-up round does
+   * not start it again.
+   */
+  gaveUp?: boolean;
   /** Times the task was retried automatically after it failed (agentic.delegation.autoRetries). */
   autoRetries?: number;
   createdAt: string;
@@ -46,6 +58,11 @@ export interface Run {
   workspaceRoot?: string;
   /** What the coordinator had learned when the run was planned. Every sub-agent of the run gets it. */
   briefing?: string;
+  /**
+   * The survey of the project's code this run made (a research run) or was planned from (chat/survey.ts): what
+   * readers noted about every part of the code, and what the extension counted. Model-written notes: untrusted.
+   */
+  survey?: SurveyRecord;
   /** File changes the sub-agents propose. Nothing is written to the project until one is accepted. */
   changes?: PendingChange[];
   /**
@@ -59,6 +76,13 @@ export interface Run {
    */
   acceptanceLeftOut?: { what: string; why: string }[];
   /**
+   * Tasks of the plan that change code and wait for work that changes none (research, or a document such as a
+   * report): held out of `tasks` until that work is done, then planned again from what it found (coordinator/plan.ts
+   * stageAfterFindings, chat/runLoop.ts planLater). `findings` are the ids of the tasks they are planned from.
+   * Written by the planner model: untrusted in prompts.
+   */
+  later?: { findings: string[]; tasks: LaterTask[] };
+  /**
    * The VS Code extension host running this run right now. Set while its
    * sub-agents work and cleared when they stop, so a run left with this set
    * by a process that no longer exists was cut off by a restart.
@@ -67,6 +91,17 @@ export interface Run {
   createdAt: string;
   updatedAt: string;
   tasks: Task[];
+}
+
+/** A planned task held until what it waits for is done (Run.later). */
+export interface LaterTask {
+  id: string;
+  title: string;
+  instructions: string;
+  dependsOn: string[];
+  fileScope: string[];
+  changes?: boolean;
+  skills?: string[];
 }
 
 /**
@@ -94,6 +129,9 @@ export interface AcceptanceCheck {
  * text when the sub-agent first read it (null for a new file), so the review
  * can show a side-by-side diff and notice if the file changed on disk since.
  */
+/** Why the run took a draft back itself. See {@link PendingChange.setAside}. */
+export type SetAsideReason = "task_failed" | "tests_failed";
+
 export interface PendingChange {
   path: string;
   taskId: string;
@@ -117,6 +155,19 @@ export interface PendingChange {
   combinedWithDisk?: boolean;
   /** Two versions changed the same lines. The draft cannot be accepted until the user picks how to resolve it. */
   conflict?: DraftConflict;
+  /**
+   * Another sub-agent's draft of this file that this one replaced or was combined with, as it was then. Kept only
+   * while this draft waits, so that draft comes back if this one is set aside.
+   */
+  under?: PendingChange;
+  /**
+   * Set on a rejected draft that the run took back itself, not the user. "task_failed": its sub-agent's task failed,
+   * so the draft was never checked or reviewed. "tests_failed": where the run ended and no round was left to repair
+   * it, the project's tests failed more with the fix-up rounds' drafts than before them, or no test passed any more
+   * with a draft that no review accepted (chat/verifier.ts, takeBackWhatBrokeTheTests). Either way it is out of the copy later tasks and checks work in, and out of
+   * "Accept all".
+   */
+  setAside?: SetAsideReason;
 }
 
 /**

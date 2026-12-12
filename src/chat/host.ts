@@ -1,3 +1,4 @@
+import type { SurveyMode } from "./survey";
 import type { OversightLevel } from "../userSettings";
 import { ChangesWhen, RunOutcome } from "../coordinator/orchestrator";
 import { ModelProvider } from "../providers/types";
@@ -8,7 +9,7 @@ import { DetectedCheck } from "../checks/detect";
 import { ToolCall } from "../tools/protocol";
 import { AutoApprove } from "../tools/policy";
 import { CoordinatorReply, InboxMessage } from "../worker/worker";
-import { ReviewSkip, ReviewVerdict } from "../coordinator/review";
+import { ReviewSkip, ReviewVerdict, AddedFailures } from "../coordinator/review";
 import { ChatMode } from "./types";
 import { SkillCatalog } from "../skills/catalog";
 import { SkillsView } from "../skills/service";
@@ -60,6 +61,14 @@ export interface ChatHost {
     maxTasks: number;
     maxResearchers: number;
     maxResearchRounds?: number;
+    /**
+     * When the whole code is read before the work (chat/survey.ts): "off", "coordinator" (when the coordinator says
+     * its research needs the whole code) or "always" (every first research round). One model call per part of the
+     * code, so it comes from the user's own settings. Unset: off.
+     */
+    survey?: SurveyMode;
+    /** Most readers one survey may use. */
+    surveyReaders?: number;
     checkIns?: number;
     progressEvery?: number;
     reviewRounds?: number;
@@ -119,7 +128,7 @@ export interface RunHooks {
   /** A sub-agent's question to the coordinator. The coordinator answers, or asks the user. */
   askCoordinator: (task: Task, question: string, signal: AbortSignal) => Promise<CoordinatorReply>;
   /** The coordinator reviews a sub-agent's result (its report and drafts as diffs) before it counts as done. */
-  reviewResult?: (task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[]) => Promise<ReviewVerdict>;
+  reviewResult?: (task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[], added?: AddedFailures[]) => Promise<ReviewVerdict>;
   inbox: (taskId: string) => InboxMessage[];
   /** Called once the run has started, with what the coordinator may do to its sub-agents while it supervises them. */
   attach?: (control: RunControl) => void;
@@ -133,8 +142,11 @@ export interface RunHooks {
 
 /** What the coordinator can do to a running sub-agent of a plan. */
 export interface RunControl {
-  /** Stops one sub-agent. Its drafts are kept for review. */
-  cancelTask(taskId: string): boolean;
+  /**
+   * Stops one sub-agent that is going nowhere. Its task ends as failed and its drafts are set aside, so the run
+   * goes on without them. `why` is shown as the task's error: the extension's own words, never a model's.
+   */
+  stopTask(taskId: string, why: string): boolean;
   /** A sub-agent's step budget. */
   maxTurns?: number;
 }

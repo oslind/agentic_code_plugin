@@ -1,4 +1,4 @@
-import { estimateTokens } from "../context/budget";
+import { estimateTokens, recordTokenCount, resetTokenCounts, tokenRate, weighedLength } from "../context/budget";
 import { ChatPhase, ChatProgress, ChatRequest, ChatResponse, ModelProvider, StructuredOutputMode } from "./types";
 
 /** Reports a request's phase to its listener, if it has one. Display only, so a listener's error is ignored. */
@@ -22,7 +22,19 @@ export interface OpenAICompatibleConfig {
   baseUrl: string;
   model: string;
   apiKey?: string;
+  /**
+   * The context window in tokens. With `detectWindow`, an upper limit: the smaller of this and what the server
+   * runs the model with is used. 0 or less: no limit of the user's, so the server's value is used, or
+   * DEFAULT_CONTEXT_WINDOW when the server does not say.
+   */
   contextWindow: number;
+  /**
+   * Ask the server which context window it runs the model with (Ollama, LM Studio, llama.cpp, vLLM), and
+   * size prompts to that. Comparison run 2026-12-07: the window was a setting the user had to keep equal to
+   * the server's by hand; where the server's was smaller, it dropped part of every long prompt without a word.
+   * Off unless set: only the extension's own providers ask.
+   */
+  detectWindow?: boolean;
   temperature: number;
   /**
    * How long the server may stay silent, in ms, before the request is
@@ -46,6 +58,17 @@ export interface OpenAICompatibleConfig {
   maxOutputTokens?: number;
   /** Where the model name came from, named in errors so a wrong setting is easy to find. */
   source?: string;
+}
+
+/** The window used when neither the user nor the server says: what the setting's default was before the server was asked. */
+export const DEFAULT_CONTEXT_WINDOW = 32768;
+/** Sub-agents need about this much to hold their rules, their task and one file read. */
+export const SMALL_WINDOW = 8192;
+
+/** Something the user should know about the model's context window. Each is reported once per server and model. */
+export interface WindowNotice {
+  tone: "info" | "warning";
+  text: string;
 }
 
 export interface SilenceEvent {
@@ -122,7 +145,6 @@ export function replyRoom(messages: ChatRequest["messages"], contextWindow: numb
  */
 export class OpenAICompatibleProvider implements ModelProvider {
   readonly model: string;
-  readonly contextWindow: number;
 
   constructor(
     private readonly config: OpenAICompatibleConfig,
@@ -131,9 +153,116 @@ export class OpenAICompatibleProvider implements ModelProvider {
     private readonly onFallback?: (from: StructuredOutputMode, to: StructuredOutputMode, error: string) => void,
     /** Called when the server has been silent for silenceWarningMs, and again if it answers after that. Nothing is stopped. */
     private readonly onSilence?: (event: SilenceEvent) => void,
+    /** Called with what the user should know about the context window: what the server runs, a setting that differs, a prompt the server cut. */
+    private readonly onWindow?: (notice: WindowNotice) => void,
   ) {
     this.model = config.model;
-    this.contextWindow = config.contextWindow;
+  }
+
+  /**
+   * What the server said about the model's context window, per server and model, shared by every provider in
+   * this session. `loaded` is true when it is the window of the model as it runs now; a value from the model's
+   * own settings (before it is loaded) is asked for again after the first reply.
+   */
+  private static readonly windows = new Map<string, { tokens?: number; from?: string; loaded: boolean; asked: number; asking?: Promise<void> }>();
+  /** Notices already given, so each is said once. */
+  private static readonly said = new Set<string>();
+
+  /**
+   * The window prompts are sized to: the smaller of the user's limit and what the server runs the model with;
+   * the one that is known when only one is; DEFAULT_CONTEXT_WINDOW when neither is. It can change after the
+   * first reply, once the server has loaded the model, so callers read it when they build a prompt.
+   */
+  get contextWindow(): number {
+    return OpenAICompatibleProvider.windowOf(this.config).tokens;
+  }
+
+  /** The window in use for a configuration, and where it comes from, for the chat's model line. */
+  static windowOf(config: Pick<OpenAICompatibleConfig, "baseUrl" | "model" | "contextWindow" | "detectWindow">): { tokens: number; from: "server" | "setting" | "default"; server?: number } {
+    const set = config.contextWindow > 0 ? Math.floor(config.contextWindow) : undefined;
+    const server = config.detectWindow ? OpenAICompatibleProvider.windows.get(`${config.baseUrl}|${config.model}`)?.tokens : undefined;
+    if (server !== undefined && (set === undefined || server <= set)) return { tokens: server, from: "server", server };
+    if (set !== undefined) return { tokens: set, from: "setting", server };
+    return { tokens: DEFAULT_CONTEXT_WINDOW, from: "default" };
+  }
+
+  private notice(id: string, tone: WindowNotice["tone"], text: string): void {
+    const key = `${this.key}|${id}`;
+    if (OpenAICompatibleProvider.said.has(key)) return;
+    OpenAICompatibleProvider.said.add(key);
+    try {
+      this.onWindow?.({ tone, text });
+    } catch {
+      // Only for display.
+    }
+  }
+
+  /**
+   * Asks the server for the model's context window, before the first request and once more after the first
+   * reply when the model was not loaded yet. Never fails a request: a server that does not say leaves the
+   * window as the user set it.
+   */
+  private async askWindow(signal?: AbortSignal): Promise<void> {
+    if (!this.config.detectWindow) return;
+    const state = OpenAICompatibleProvider.windows.get(this.key) ?? { loaded: false, asked: 0 };
+    OpenAICompatibleProvider.windows.set(this.key, state);
+    // Requests that start together share one question.
+    if (state.asking) return state.asking;
+    if (state.loaded || state.asked >= MAX_WINDOW_ASKS) return;
+    state.asked++;
+    state.asking = this.readWindow(state, signal).finally(() => (state.asking = undefined));
+    return state.asking;
+  }
+
+  private async readWindow(state: { tokens?: number; from?: string; loaded: boolean; asked: number }, signal?: AbortSignal): Promise<void> {
+    // A key that may not be sent to this address is not sent here either, and nothing is asked without it.
+    if (keyTransportProblem(this.config.baseUrl, this.config.apiKey)) return;
+    const found = await serverWindow(this.config.baseUrl, this.config.model, this.config.apiKey, this.fetchFn, signal).catch(() => undefined);
+    if (signal?.aborted) return;
+    // A server that has no place for it is not asked again; one that knows the model but has not loaded it yet is.
+    if (!found) state.asked = MAX_WINDOW_ASKS;
+    if (!found || found === "not loaded") return;
+    const before = state.tokens;
+    state.tokens = found.tokens;
+    state.from = found.from;
+    state.loaded = found.loaded;
+    if (before === found.tokens) return;
+    const set = this.config.contextWindow > 0 ? Math.floor(this.config.contextWindow) : undefined;
+    const n = found.tokens.toLocaleString("en-US");
+    if (set === undefined) {
+      this.notice(`window:${found.tokens}`, "info", `The model server runs ${this.config.model} with a context window of ${n} tokens (read from ${found.from}). Prompts are sized to fit it.`);
+    } else if (set > found.tokens) {
+      this.notice(
+        `window:${found.tokens}:${set}`,
+        "warning",
+        `agentic.model.contextWindow is set to ${set.toLocaleString("en-US")} tokens, but the model server runs ${this.config.model} with ${n} (read from ${found.from}). Prompts are sized to ${n}, so the server does not drop part of them. Set agentic.model.contextWindow to 0 to always follow the server.`,
+      );
+    } else if (set < found.tokens) {
+      this.notice(`window:${found.tokens}:${set}`, "info", `The model server runs ${this.config.model} with a context window of ${n} tokens (read from ${found.from}). Your limit in agentic.model.contextWindow is ${set.toLocaleString("en-US")}, so prompts are sized to that.`);
+    }
+    if (found.tokens < SMALL_WINDOW) {
+      this.notice(
+        "small",
+        "warning",
+        `A context window of ${n} tokens is small for this extension: a sub-agent's rules, its task and one file read need about ${SMALL_WINDOW.toLocaleString("en-US")}. Expect cut-off replies and unfinished tasks until the server runs the model with a larger context (for Ollama: num_ctx in the Modelfile, or OLLAMA_CONTEXT_LENGTH).`,
+      );
+    }
+  }
+
+  /**
+   * Takes in the server's own token count of a prompt: it sets how tokens are estimated from here on
+   * (recordTokenCount), and a count far too low for the text means the server read only part of the prompt.
+   */
+  private countPrompt(request: ChatRequest, res: ChatResponse): void {
+    const chars = request.messages.reduce((n, m) => n + m.content.length, 0);
+    const weighed = request.messages.reduce((n, m) => n + weighedLength(m.content), 0);
+    if (recordTokenCount(this.key, chars, res.promptTokens, weighed) !== "cut") return;
+    const window = this.contextWindow.toLocaleString("en-US");
+    this.notice(
+      "cut",
+      "warning",
+      `The model server counted ${res.promptTokens!.toLocaleString("en-US")} tokens for a prompt of about ${Math.ceil(weighed / tokenRate()).toLocaleString("en-US")}, so it most likely dropped part of it: it runs ${this.config.model} with a smaller context window than the ${window} tokens prompts are sized to. Set agentic.model.contextWindow (user settings) to the server's real context size, or raise the server's. Until then the model answers without seeing all of its instructions.`,
+    );
   }
 
   /** Structured output modes from strongest to none. A server that rejects one gets the next. */
@@ -151,6 +280,10 @@ export class OpenAICompatibleProvider implements ModelProvider {
   static resetFallbacks(): void {
     OpenAICompatibleProvider.degraded.clear();
     OpenAICompatibleProvider.noThinkRefused.clear();
+    // The user may have pointed the settings at another server or model: its window and token counts are asked for again.
+    OpenAICompatibleProvider.windows.clear();
+    OpenAICompatibleProvider.said.clear();
+    resetTokenCounts();
   }
 
   /**
@@ -184,16 +317,27 @@ export class OpenAICompatibleProvider implements ModelProvider {
 
   async chat(request: ChatRequest): Promise<ChatResponse> {
     const order = OpenAICompatibleProvider.FALLBACK;
+    await this.askWindow(request.signal).catch(() => undefined);
     for (let mode = this.structuredOutput; ; ) {
       try {
         report(request, "queued");
         const release = await this.queue.acquire(request.signal);
+        let res: ChatResponse;
         try {
           report(request, "waiting");
-          return await this.send(request, mode);
+          res = await this.send(request, mode);
         } finally {
           release();
         }
+        // Neither may cost the reply that just arrived.
+        try {
+          this.countPrompt(request, res);
+          // The model is loaded now, so a server that could not say before can.
+          await this.askWindow(request.signal);
+        } catch {
+          // The window stays as it was known.
+        }
+        return res;
       } catch (err) {
         const next = order[order.indexOf(mode) + 1];
         // Some servers and models (for example Ollama with certain GGUFs) cannot
@@ -220,7 +364,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     };
     if (body.stream) body.stream_options = { include_usage: true };
     const limit = this.config.maxOutputTokens && this.config.maxOutputTokens > 0 ? this.config.maxOutputTokens : undefined;
-    const caps = [request.maxTokens, limit, replyRoom(request.messages, this.config.contextWindow)].filter((n): n is number => n !== undefined);
+    const caps = [request.maxTokens, limit, replyRoom(request.messages, this.contextWindow)].filter((n): n is number => n !== undefined);
     const maxTokens = caps.length ? Math.min(...caps) : undefined;
     if (maxTokens !== undefined) {
       body.max_tokens = maxTokens;
@@ -345,6 +489,106 @@ export class OpenAICompatibleProvider implements ModelProvider {
       ...(cutOff(json.choices?.[0]?.finish_reason) ? { truncated: true } : {}),
     };
   }
+}
+
+/** Times the server is asked for the window per server and model: before the first request, and after the first replies. */
+const MAX_WINDOW_ASKS = 3;
+/** How long one question about the window may take. The answer is optional, so a silent server is not waited for. */
+const WINDOW_ASK_MS = 3000;
+/** Most bytes read of an answer about the window. A list of every model on a server stays far below this. */
+const MAX_WINDOW_BYTES = 2_000_000;
+
+/** A whole number of tokens a server could really run a model with, or undefined. */
+function tokensOf(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 256 && value <= 100_000_000 ? value : undefined;
+}
+
+/** Same model name, with or without Ollama's ":latest". */
+function sameModel(a: unknown, b: string): boolean {
+  const plain = (x: string) => x.trim().toLowerCase().replace(/:latest$/, "");
+  return typeof a === "string" && plain(a) === plain(b);
+}
+
+/**
+ * The context window the server runs `model` with, from the server's own description of it. Each server
+ * says it in its own place:
+ * - Ollama: GET /api/ps, models[].context_length, once the model is loaded. Before that, the num_ctx of the
+ *   model's own parameters (POST /api/show), when it sets one.
+ * - LM Studio: GET /api/v1/models, models[].loaded_instances[].config.context_length (older versions:
+ *   GET /api/v0/models, data[].loaded_context_length).
+ * - llama.cpp: GET /props, default_generation_settings.n_ctx.
+ * - vLLM: GET /v1/models, data[].max_model_len.
+ * Every question goes to the address the user set and nowhere else, never follows a redirect, carries the
+ * API key only as a chat request would, and is read up to a fixed size. Anything unexpected is "does not say".
+ */
+export async function serverWindow(baseUrl: string, model: string, apiKey: string | undefined, fetchFn: FetchFn, signal?: AbortSignal): Promise<{ tokens: number; from: string; loaded: boolean } | "not loaded" | undefined> {
+  const base = baseUrl.replace(/\/+$/, "");
+  const root = base.replace(/\/v1$/, "");
+  const ask = async (url: string, body?: unknown): Promise<unknown> => {
+    const timeout = AbortSignal.timeout(WINDOW_ASK_MS);
+    try {
+      const res = await fetchFn(url, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        redirect: "error",
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        return undefined;
+      }
+      const text = res.body ? await readLimited(res.body, MAX_WINDOW_BYTES, res.status, true) : await res.text();
+      return JSON.parse(text) as unknown;
+    } catch {
+      return undefined;
+    }
+  };
+  const list = (v: unknown, key: string): Record<string, unknown>[] | undefined => {
+    const items = (v as Record<string, unknown> | undefined)?.[key];
+    return Array.isArray(items) ? items.filter((x): x is Record<string, unknown> => !!x && typeof x === "object") : undefined;
+  };
+
+  // Ollama
+  const running = list(await ask(`${root}/api/ps`), "models");
+  if (running) {
+    const tokens = tokensOf(running.find((m) => sameModel(m.name, model) || sameModel(m.model, model))?.context_length);
+    if (tokens) return { tokens, from: "Ollama", loaded: true };
+    // Not loaded yet: a model made with its own num_ctx will run with that.
+    const shown = (await ask(`${root}/api/show`, { model })) as { parameters?: unknown } | undefined;
+    const own = typeof shown?.parameters === "string" ? /^num_ctx\s+(\d{3,9})\s*$/m.exec(shown.parameters) : null;
+    const fromModel = own ? tokensOf(Number(own[1])) : undefined;
+    return fromModel ? { tokens: fromModel, from: "the model's num_ctx in Ollama", loaded: false } : "not loaded";
+  }
+  if (signal?.aborted) return undefined;
+
+  // LM Studio
+  const studio = list(await ask(`${root}/api/v1/models`), "models");
+  if (studio) {
+    for (const m of studio) {
+      const instances = Array.isArray(m.loaded_instances) ? (m.loaded_instances as Record<string, unknown>[]) : [];
+      const mine = instances.find((i) => sameModel(i?.id, model)) ?? (sameModel(m.key, model) ? instances[0] : undefined);
+      const tokens = tokensOf((mine?.config as Record<string, unknown> | undefined)?.context_length);
+      if (tokens) return { tokens, from: "LM Studio", loaded: true };
+    }
+    return "not loaded";
+  }
+  const studioOld = list(await ask(`${root}/api/v0/models`), "data");
+  if (studioOld) {
+    const tokens = tokensOf(studioOld.find((m) => sameModel(m.id, model) && m.state === "loaded")?.loaded_context_length);
+    return tokens ? { tokens, from: "LM Studio", loaded: true } : "not loaded";
+  }
+  if (signal?.aborted) return undefined;
+
+  // llama.cpp: one model per server.
+  const props = (await ask(`${root}/props`)) as { default_generation_settings?: { n_ctx?: unknown } } | undefined;
+  const slot = tokensOf(props?.default_generation_settings?.n_ctx);
+  if (slot) return { tokens: slot, from: "llama.cpp", loaded: true };
+
+  // vLLM
+  const served = list(await ask(`${base}/models`), "data");
+  const len = tokensOf(served?.find((m) => sameModel(m.id, model))?.max_model_len);
+  return len ? { tokens: len, from: "the server's model list", loaded: true } : undefined;
 }
 
 /** Why a request could not finish: the user stopped it, our own timeout, or the server could not be reached. */
