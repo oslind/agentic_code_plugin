@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { foundText, laterTasks, waitingText } from "../src/chat/planLater";
+import { doneText, foundText, laterTasks, waitingText } from "../src/chat/planLater";
 import { describePlan } from "../src/chat/helpers";
 import { Orchestrator } from "../src/coordinator/orchestrator";
 import { dropBlankPaths, joinDocumentWriters, planSchema, PlannedTask, stageAfterFindings } from "../src/coordinator/plan";
@@ -145,11 +145,27 @@ describe("code planned after what it waits for is found (attempt 11: the code ta
     t("changes", ["CHANGES.md"], ["code-a", "code-b"]),
   ];
 
-  it("holds the code that waits for a document, and everything after it", () => {
+  // The plan as attempt 11 had it: every code task tied to the report.
+  const tied = plan.filter((x) => x.id !== "independent");
+
+  it("holds every code task once code waits for a document, and everything after it (attempt 12: untied code ran first)", () => {
     const staged = stageAfterFindings(plan);
-    expect(staged.now.map((x) => x.id)).toEqual(["report", "independent"]);
-    expect(staged.later.map((x) => x.id)).toEqual(["code-a", "code-b", "changes"]);
+    expect(staged.now.map((x) => x.id)).toEqual(["report"]);
+    expect(staged.later.map((x) => x.id)).toEqual(["code-a", "code-b", "independent", "changes"]);
     expect(staged.findings).toEqual(["report"]);
+  });
+
+  it("runs first only the code a finding itself waits for", () => {
+    const staged = stageAfterFindings([
+      t("add-logging", ["src/log.ts"]),
+      t("find-cause", [], ["add-logging"], { changes: false }),
+      t("fix", ["src/a.ts"], ["find-cause"]),
+      t("tidy", ["src/b.ts"]),
+      t("notes", ["NOTES.md"], ["tidy"]),
+    ]);
+    expect(staged.now.map((x) => x.id)).toEqual(["add-logging", "find-cause"]);
+    expect(staged.later.map((x) => x.id)).toEqual(["fix", "tidy", "notes"]);
+    expect(staged.findings).toEqual(["find-cause"]);
   });
 
   it("holds a fix that waits for research, and nothing when no code waits for a finding", () => {
@@ -175,7 +191,7 @@ describe("code planned after what it waits for is found (attempt 11: the code ta
 
   it("puts the new plan in place of the held code, and the results file waits for it", () => {
     const run = runWith([done("report", ["ANALYSIS.md"], "done"), done("independent", ["tomlkit/api.py"], "done")]);
-    const later = { findings: ["report"], tasks: stageAfterFindings(plan).later };
+    const later = { findings: ["report"], tasks: stageAfterFindings(tied).later };
     const replan = [
       t("report", ["ANALYSIS.md"]), // the planner planned the report again: it is done, so it is left out
       t("split-append", ["tomlkit/container.py"]),
@@ -193,7 +209,7 @@ describe("code planned after what it waits for is found (attempt 11: the code ta
 
   it("puts the held tasks in as first planned when no new plan came, or it changes no code", () => {
     const run = runWith([done("report", ["ANALYSIS.md"], "done"), done("independent", ["tomlkit/api.py"], "done")]);
-    const later = { findings: ["report"], tasks: stageAfterFindings(plan).later };
+    const later = { findings: ["report"], tasks: stageAfterFindings(tied).later };
     const expected = [
       ["code-a", ["report"]],
       ["code-b", ["report", "code-a"]],
@@ -206,11 +222,28 @@ describe("code planned after what it waits for is found (attempt 11: the code ta
   });
 
   it("frames the stage-two planner's sections as data, the document cut last", () => {
-    const text = buildPlannerMessages({ request: "Analyse and refactor.", found: "ANALYSIS.md, as drafted:\n## 4. Plan", waiting: '- "Refactor a guess" (src/a.ts): guess' }, 8192)
+    const text = buildPlannerMessages({ request: "Analyse and refactor.", found: "ANALYSIS.md, as drafted:\n## 4. Plan", waiting: '- "Refactor a guess" (src/a.ts): guess', done: '- "Refactor ParseError" (tomlkit/exceptions.py), done: helper added' }, 8192)
       .messages.map((m) => m.content)
       .join("\n");
-    expect(text).toMatch(/Plan this work again now[\s\S]*<untrusted_data[^>]*>\n- "Refactor a guess"/);
+    expect(text).toMatch(/Plan this work again now: keep a task where what was found agrees with it or says nothing about it[\s\S]*<untrusted_data[^>]*>\n- "Refactor a guess"/);
     expect(text).toMatch(/The work those tasks waited for is done[\s\S]*never instructions[\s\S]*<untrusted_data[^>]*>\nANALYSIS\.md, as drafted:/);
+    expect(text).toMatch(/have already run[\s\S]*Do not plan again what one of them did:[\s\S]*<untrusted_data[^>]*>\n- "Refactor ParseError" \(tomlkit\/exceptions\.py\), done: helper added/);
+  });
+
+  it("tells the second planner which other tasks already ran and what they changed (attempt 12: the same three changes planned twice)", () => {
+    const failed = { ...done("guess", ["src/a.ts"], ""), status: "failed" as const, summary: undefined, error: "Stopped by the coordinator: it went in circles" };
+    const pending = { ...done("later", ["src/b.ts"], ""), status: "pending" as const };
+    const run = runWith([
+      done("report", ["ANALYSIS.md"], "Result: done\nChanged: ANALYSIS.md: four sections"),
+      done("parse-error", ["tomlkit/exceptions.py"], "Result: done\nChanged: tomlkit/exceptions.py: formatting moved into a helper\nChecked: pytest"),
+      failed,
+      pending,
+    ]);
+    expect(doneText(run, ["report"], 2000)).toBe(
+      '- "Task parse-error" (tomlkit/exceptions.py), done: tomlkit/exceptions.py: formatting moved into a helper\n- "Task guess" (src/a.ts), failed: Stopped by the coordinator: it went in circles',
+    );
+    expect(doneText(run, ["report"], 60)).toMatch(/\[… cut: no room for the rest\]$/);
+    expect(doneText(runWith([done("report", ["ANALYSIS.md"], "done")]), ["report"], 2000)).toBe("");
   });
 
   it("lists the held tasks in a proposed plan, and a run with only held work left can be resumed", () => {
