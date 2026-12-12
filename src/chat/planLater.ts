@@ -26,23 +26,6 @@ export function foundText(run: Run, findings: string[], maxChars: number): strin
   return text.length > maxChars ? `${text.slice(0, Math.max(0, maxChars - 40))}\n[… cut: no room for the rest]` : text;
 }
 
-/**
- * The tasks of the run that have already ended, other than the findings (they are in `foundText`), one line each:
- * title, files, how it ended, and its report's "Changed:" line where it has one. Model-written: the planner fences it.
- * Comparison on tomlkit, attempt 12: the second plan was not told that three changes had just been made, and planned
- * the same three again.
- */
-export function doneText(run: Run, findings: string[], maxChars: number): string {
-  const ended = run.tasks.filter((t) => !findings.includes(t.id) && (t.status === "done" || t.status === "failed"));
-  const line = (t: Run["tasks"][number]) => {
-    const report = t.summary ?? t.error ?? "";
-    const changed = /^Changed:\s*(.+)$/m.exec(report)?.[1] ?? report;
-    return `- "${t.title}"${t.fileScope.length ? ` (${t.fileScope.slice(0, 3).join(", ")})` : ""}, ${t.status}: ${changed.replace(/\s+/g, " ").trim().slice(0, 240) || "no report"}`;
-  };
-  const text = ended.map(line).join("\n");
-  return text.length > maxChars ? `${text.slice(0, Math.max(0, maxChars - 40))}\n[… cut: no room for the rest]` : text;
-}
-
 /** The held tasks as the first planner wrote them, one line each. Model-written: the planner fences it. */
 export function waitingText(held: LaterTask[]): string {
   return held.map((t) => `- "${t.title}"${t.fileScope.length ? ` (${t.fileScope.slice(0, 3).join(", ")})` : ""}: ${t.instructions.replace(/\s+/g, " ").slice(0, 300)}`).join("\n");

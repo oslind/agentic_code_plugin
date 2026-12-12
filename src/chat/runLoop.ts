@@ -4,7 +4,7 @@ import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../
 import { SkillCatalog } from "../skills/catalog";
 import { planRequest, planSizedMessage, PlanResult } from "../coordinator/planner";
 import { changesCode, DEFAULT_MAX_TASKS, stageAfterFindings } from "../coordinator/plan";
-import { doneText, foundText, laterTasks, waitingText } from "./planLater";
+import { foundText, laterTasks, waitingText } from "./planLater";
 import { RunOutcome } from "../coordinator/orchestrator";
 import { coordinatePart } from "../coordinator/coordinate";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
@@ -1227,7 +1227,6 @@ export class RunLoop {
             userWords: run.userRequest,
             found: foundText(run, later.findings, digestChars(provider.contextWindow, 0.25)),
             waiting: waitingText(held),
-            done: doneText(run, later.findings, digestChars(provider.contextWindow, 0.08)),
             learned: run.briefing,
             fileTree: await this.host.fileTree(workspaceRoot, planning.signal).catch(() => undefined),
             project: await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined),

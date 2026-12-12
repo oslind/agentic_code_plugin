@@ -420,34 +420,28 @@ export function changesCode(t: Pick<PlannedTask, "fileScope" | "changes">): bool
 
 /**
  * Splits a plan into the tasks that run now and the ones that are planned again once what they wait for is known.
- * When a task that changes code waits, directly or not, for a task that changes no code (one that only reads, or one
- * that writes a document), the plan has something to find out first. Every task of the plan that changes code was
- * planned before it was found: its place in the code was chosen from what the planner had then. So each one is held,
- * with every task that waits for it, and planned again from the finished tasks' reports and documents
- * (chat/runLoop.ts planLater). Only code that a finding itself waits for runs first. The coordinate skill's plan says
- * to find out first and that the tasks that change things depend on it; this is that order kept by the extension,
- * whatever the planner wrote.
+ * A task that changes code and waits, directly or not, for a task that changes no code (one that only reads, or one
+ * that writes a document) was planned before that task found anything: its place in the code was chosen from what
+ * the planner had then. It is held, with every task that waits for it, and planned again from the finished tasks'
+ * reports and documents (chat/runLoop.ts planLater). The coordinate skill's plan says to find out first and change
+ * after; this is that order kept by the extension, whatever the planner wrote.
  *
  * Comparison on tomlkit, attempt 11: the plan made every code task wait for the report, as the skill says, but the
  * planner had already named their targets from the readers' notes. The report's first plan named the two largest
  * functions (two answer-key findings); its second plan was written to match the tasks already planned, and the
  * two functions were never worked on. Attempts 7 to 10 picked the code tasks before the report existed, too.
- * Attempt 12, when only the code that waited for the report was held: four code tasks the planner had not tied to
- * it ran first, the report's writer was shown them as the plan and wrote them as its findings, and the second plan,
- * made from that report, planned the same three changes again.
  *
- * `findings`: the tasks of `now` that changing code waits for, whose results the next plan is made from.
+ * `findings`: the tasks of `now` that a held task waits for directly, whose results the next plan is made from.
  */
 export function stageAfterFindings(tasks: PlannedTask[]): { now: PlannedTask[]; later: PlannedTask[]; findings: string[] } {
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const finds = new Set(tasks.filter(changesCode).flatMap((t) => t.dependsOn).filter((id) => byId.has(id) && !changesCode(byId.get(id)!)));
   if (!finds.size) return { now: tasks, later: [], findings: [] };
-  // Code a finding waits for (a change it is made on) runs before it; all other code is planned again after it.
-  const before = (id: string) => [...finds].some((f) => f === id || dependsTransitively(byId, f, id));
-  const held = new Set(tasks.filter((t) => changesCode(t) && !before(t.id)).map((t) => t.id));
+  const held = new Set(tasks.filter((t) => changesCode(t) && [...finds].some((f) => dependsTransitively(byId, t.id, f))).map((t) => t.id));
   const later = new Set(tasks.filter((t) => held.has(t.id) || [...held].some((h) => dependsTransitively(byId, t.id, h))).map((t) => t.id));
   const now = tasks.filter((t) => !later.has(t.id));
-  const findings = [...finds].filter((f) => !later.has(f));
+  // A finding is what a held task waits for directly; one that is itself held is planned again with it.
+  const findings = [...finds].filter((f) => !later.has(f) && tasks.some((t) => held.has(t.id) && t.dependsOn.includes(f)));
   return { now, later: tasks.filter((t) => later.has(t.id)), findings };
 }
 
