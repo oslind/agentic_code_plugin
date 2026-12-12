@@ -378,6 +378,10 @@ describe("the survey as text for a prompt", () => {
     expect(countedBySurvey(checked)).not.toContain("ruff check .");
     expect(checkersThatRan(checked)).toEqual([{ name: "typecheck", command: "python -m mypy ." }]);
     expect(checkerRecord("lint", "npm run lint", { passed: false, skipped: true, output: "" }, ["x"])).toEqual({ name: "lint", command: "npm run lint", ran: false, passed: false, total: 0, findings: [], why: "not allowed to run" });
+    // A strict type checker's findings on untyped tests come after those on the code, and are counted apart.
+    const strict = checkerRecord("typecheck", "python -m mypy .", { passed: false, output: "" }, ["tests/test_a.py:1: error: Function is missing a type annotation [no-untyped-def]", "pkg/a.py:3: error: Missing return statement [return]"]);
+    expect(strict).toMatchObject({ total: 2, inTests: 1, findings: ["pkg/a.py:3: error: Missing return statement [return]", "tests/test_a.py:1: error: Function is missing a type annotation [no-untyped-def]"] });
+    expect(digest({ ...record, checkers: [strict] }, 4000, { pointsFirst: true })).toContain("- python -m mypy .: 2 finding(s), 1 of them in test files\n  pkg/a.py:3: error");
   });
   it("never passes its size, and says what it had no room for", () => {
     for (const max of [600, 900, 1500, 4000]) expect(digest(record, max).length).toBeLessThanOrEqual(Math.max(max, 520));

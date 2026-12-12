@@ -466,7 +466,9 @@ export interface CheckerRecord {
   passed: boolean;
   /** How many findings it printed, counted from its output (checks/failures.ts). */
   total: number;
-  /** Its finding lines, at most MAX_CHECKER_LINES. */
+  /** How many of them are in test files. */
+  inTests?: number;
+  /** Its finding lines, those in code files before those in test files, at most MAX_CHECKER_LINES. */
   findings: string[];
   /** Why it did not run, when it did not. */
   why?: string;
@@ -480,13 +482,19 @@ const CHECKER_LINE = 220;
 export function checkerRecord(name: string, command: string, r: { passed: boolean; skipped?: boolean; notFound?: boolean; timedOut?: boolean; output: string }, lines: string[]): CheckerRecord {
   const ran = !r.skipped && !r.notFound && !r.timedOut;
   const why = r.skipped ? "not allowed to run" : r.notFound ? "not installed" : r.timedOut ? "timed out" : undefined;
+  // What is wrong in the code comes before what is wrong in its tests: a project's type checker set to strict can
+  // print hundreds of findings on untyped tests, and the existing tests are not the work's to change.
+  const inTest = (l: string) => isTestPath(/^(\S+?)[:(]/.exec(l)?.[1] ?? "");
+  const ordered = [...lines.filter((l) => !inTest(l)), ...lines.filter(inTest)];
+  const tests = lines.filter(inTest).length;
   return {
     name,
     command,
     ran,
     passed: ran && r.passed,
     total: ran ? lines.length : 0,
-    findings: ran ? lines.slice(0, MAX_CHECKER_LINES).map((l) => (l.length > CHECKER_LINE ? `${l.slice(0, CHECKER_LINE)} …` : l)) : [],
+    ...(ran && tests ? { inTests: tests } : {}),
+    findings: ran ? ordered.slice(0, MAX_CHECKER_LINES).map((l) => (l.length > CHECKER_LINE ? `${l.slice(0, CHECKER_LINE)} …` : l)) : [],
     ...(why ? { why } : {}),
   };
 }
@@ -664,7 +672,8 @@ export function digest(s: SurveyRecord, maxChars: number, focus: DigestFocus = {
     const found = focus.files ? c.findings.filter((l) => (focus.files ?? []).some((f) => l.startsWith(f.replace(/\*.*$/, "")))) : c.findings;
     if (focus.files && !found.length) return [];
     const more = c.total - c.findings.length;
-    return [`- ${c.command}: ${c.passed ? "passes" : `${c.total} finding(s)${focus.files ? `, ${found.length} of them in this task's files` : ""}`}${more > 0 && !focus.files ? ` (the first ${c.findings.length} below)` : ""}`, ...found.map((l) => `  ${l}`)];
+    const where = focus.files ? `, ${found.length} of them in this task's files` : c.inTests ? `, ${c.inTests} of them in test files` : "";
+    return [`- ${c.command}: ${c.passed ? "passes" : `${c.total} finding(s)${where}`}${more > 0 && !focus.files ? ` (the first ${c.findings.length} below, those in code files first)` : ""}`, ...found.map((l) => `  ${l}`)];
   });
   const checkersBlock = { title: "Run by the extension before the work: the project's own checkers on the code as it is (their output, as printed):", lines: checkerLines, what: "line(s)" };
   // Each block may use a share of the room that is left when its turn comes; the last one gets all of it.
