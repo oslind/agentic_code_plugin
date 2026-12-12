@@ -1,4 +1,4 @@
-import { digest, digestChars, namesNotInFiles } from "../chat/survey";
+import { checkersThatRan, digest, digestChars, namesNotInFiles } from "../chat/survey";
 import { GAVE_UP_LEAD } from "./brief";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, tokenRate } from "../context/budget";
 import { userRulesOf } from "../context/userRules";
@@ -449,6 +449,11 @@ export class Orchestrator {
    * on the copy with them, and the failure lines of the two are compared (checks/failures.ts). Until now a failed
    * command was only looked at when the whole request was verified, and one that failed both ways counted as
    * "failed before", however many failures the draft added. Asked about once per command; no model call.
+   *
+   * The project's own linter and type checker, when the survey ran them on the code as it is, are measured the same
+   * way for every draft of code, whether the sub-agent ran them or not: what they report with the drafts and not
+   * without them goes back to it by rule. Comparison attempt 13: kept drafts imported `typing.Float`, which does not
+   * exist, and mypy went from 10 errors to 48; nothing in the run had run it.
    */
   private async addedFailures(
     task: Task,
@@ -468,7 +473,10 @@ export class Orchestrator {
       latest.delete(line);
       latest.set(line, e.data?.passed === false && e.data?.timedOut !== true);
     }
-    const failed = [...latest].filter(([, f]) => f).map(([line]) => line).slice(-MAX_COMPARED_COMMANDS);
+    const own = [...latest].filter(([, f]) => f).map(([line]) => line).slice(-MAX_COMPARED_COMMANDS);
+    const code = !readsOnly(task) && [...overlay.writes.keys()].some((p) => !writesDocumentsOnly([p]));
+    const checkers = code ? checkersThatRan((await this.o.store.load(this.o.runId)).survey).map((c) => c.command).filter((c) => !own.includes(c)) : [];
+    const failed = [...own, ...checkers];
     if (!failed.length) return [];
     const before = new Map<string, string>();
     const created: string[] = [];

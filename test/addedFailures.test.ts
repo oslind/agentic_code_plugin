@@ -13,6 +13,7 @@ import { Orchestrator } from "../src/coordinator/orchestrator";
 import { AddedFailures, addedFailuresFeedback } from "../src/coordinator/review";
 import { ModelProvider } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
+import { CheckerRecord } from "../src/chat/survey";
 
 const MYPY_BEFORE = `pkg/types.py:12: error: Incompatible types in assignment (expression has type "str", variable has type "int")  [assignment]
 pkg/types.py:12: note: See https://mypy.readthedocs.io/en/stable/common_issues.html
@@ -107,9 +108,10 @@ if (n) { console.log("Found " + n + " errors"); process.exit(1); }
   afterEach(() => rm(base, { recursive: true, force: true }));
 
   type Turn = { thought: string; call: Record<string, unknown> };
-  async function runTask(turns: Turn[]) {
+  async function runTask(turns: Turn[], opts: { fileScope?: string[]; checkers?: CheckerRecord[] } = {}) {
     const run = await store.createRun("test", repo);
-    await store.addTasks(run.id, [{ id: "t", title: "t", instructions: "Change a.txt", fileScope: ["a.txt", "lint.js"], dependsOn: [] }]);
+    await store.addTasks(run.id, [{ id: "t", title: "t", instructions: "Change a.txt", fileScope: opts.fileScope ?? ["a.txt", "lint.js"], dependsOn: [] }]);
+    if (opts.checkers) await store.setSurvey(run.id, { window: 32768, readers: 0, files: [], measured: [], notes: [], points: [], read: [], unread: [], checkers: opts.checkers });
     const seen: (AddedFailures[] | undefined)[] = [];
     const commands: string[] = [];
     const provider: ModelProvider = {
@@ -171,6 +173,36 @@ if (n) { console.log("Found " + n + " errors"); process.exit(1); }
     const { seen } = await runTask([write("bad one\n"), lint, finish]);
     expect(seen).toEqual([[{ command: "node lint.js", added: ["a.txt:1: error: bad word 'bad one'"], more: 0, before: 0, passedBefore: true }]]);
     expect(addedFailuresFeedback(seen[0]!)).toMatch(/`node lint\.js` passes without your drafts and fails with them\. They are:[\s\S]*a\.txt:1: error: bad word 'bad one'/);
+  });
+  describe("the project's own checkers, run by the survey", () => {
+    // The same kind of linter for a code file. Comparison attempt 13: no step of the run ran mypy or ruff, and the
+    // kept drafts took mypy from 10 errors to 48 and ruff from 0 findings to 44.
+    const LINT_JS = LINT.replace(/a\.txt/g, "src.js");
+    const checker: CheckerRecord = { name: "lint", command: "node lintjs.js", ran: true, passed: false, total: 1, findings: ["src.js:2: error: bad word 'bad one'"] };
+    beforeEach(async () => {
+      await writeFile(path.join(repo, "lintjs.js"), LINT_JS);
+      await writeFile(path.join(repo, "src.js"), "fine\nbad one\n");
+      await writeFile(path.join(repo, "notes.md"), "fine\n");
+    });
+    const writeTo = (file: string, content: string): Turn => ({ thought: "write", call: { tool: "write_file", path: file, content } });
+
+    it("measure every draft of code with and without it, though the sub-agent never ran them", async () => {
+      const { seen, commands } = await runTask([writeTo("src.js", "fine\nbad one\nbad two\n"), finish], { fileScope: ["src.js"], checkers: [checker] });
+      expect(seen).toEqual([[{ command: "node lintjs.js", added: ["src.js:3: error: bad word 'bad two'"], more: 0, before: 1, passedBefore: false }]]);
+      expect(commands).toEqual(["node lintjs.js"]);
+    });
+    it("say nothing about a draft that adds nothing they report", async () => {
+      const { seen } = await runTask([writeTo("src.js", "new\nfine\nbad one\n"), finish], { fileScope: ["src.js"], checkers: [checker] });
+      expect(seen).toEqual([[]]);
+    });
+    it("are not run for a document, nor when they did not run in the survey", async () => {
+      const doc = await runTask([writeTo("notes.md", "bad two\n"), finish], { fileScope: ["notes.md"], checkers: [checker] });
+      expect(doc.seen).toEqual([[]]);
+      expect(doc.commands).toEqual([]);
+      const none = await runTask([writeTo("src.js", "bad one\nbad two\n"), finish], { fileScope: ["src.js"], checkers: [{ ...checker, ran: false, why: "not installed" }] });
+      expect(none.seen).toEqual([[]]);
+      expect(none.commands).toEqual([]);
+    });
   });
   it("keeps more than the end of a long output for the comparison, and only the end for the model", async () => {
     await writeFile(path.join(repo, "many.js"), `for (let i = 0; i < 400; i++) console.log("a.txt:" + i + ": error: problem number " + i);\nprocess.exit(1);\n`);

@@ -13,7 +13,7 @@ import { ConversationStore } from "../src/chat/conversationStore";
 import { buildCoordinatorMessages, coordinatorTurn } from "../src/chat/coordinatorChat";
 import { readExtents } from "../src/chat/coverage";
 import { eventToEntry } from "../src/chat/eventFeed";
-import { EVERY_FILE, CODE_RATE_WHEN_UNKNOWN, codeSample, measureCodeRate, shareChars, splitShare, checkedNotes, codeNames, dealShares, digest, digestChars, fittingPlaces, MAX_SHARE_TOKENS, namesNotInFiles, notesText, partText, readerMessages, Share, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyMode } from "../src/chat/survey";
+import { checkerRecord, checkersThatRan, countedBySurvey, SurveyRecord, EVERY_FILE, CODE_RATE_WHEN_UNKNOWN, codeSample, measureCodeRate, shareChars, splitShare, checkedNotes, codeNames, dealShares, digest, digestChars, fittingPlaces, MAX_SHARE_TOKENS, namesNotInFiles, notesText, partText, readerMessages, Share, shareTokens, surveyCoverage, surveyModeFrom, surveyReaderLimit, surveyRecord, SurveyMode } from "../src/chat/survey";
 import { declarationsOf, measuredLines, measureFile, measureProject, usesOf } from "../src/context/facts";
 import { DOCUMENT_HEAD_SHARE, estimateTokens, HEAD_SHARE, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
@@ -356,6 +356,29 @@ describe("the survey as text for a prompt", () => {
     expect(text.indexOf("LIMIT: Defined twice.")).toBeLessThan(text.indexOf("Second point of reader one."));
     expect(text.indexOf("What each file does")).toBeLessThan(text.indexOf("Readers' points"));
   });
+  it("shows what the project's own checkers report: all of it for the plan and a document, a task's own files only for a task on code", () => {
+    const checked: SurveyRecord = {
+      ...record,
+      checkers: [
+        checkerRecord("typecheck", "python -m mypy .", { passed: false, output: "" }, ["pkg/a.py:3: error: Missing return statement [return]", "pkg/b.py:9: error: Name \"x\" is not defined [name-defined]"]),
+        checkerRecord("lint", "ruff check .", { passed: false, notFound: true, output: "ruff: not found" }, []),
+      ],
+    };
+    const planner = digest(checked, 4000, { pointsFirst: true });
+    expect(planner).toContain("Run by the extension before the work: the project's own checkers on the code as it is (their output, as printed):\n- python -m mypy .: 2 finding(s)\n  pkg/a.py:3: error: Missing return statement [return]\n  pkg/b.py:9: error: Name \"x\" is not defined [name-defined]\n- ruff check .: did not run (not installed)");
+    expect(planner.indexOf("Counted by the extension")).toBeLessThan(planner.indexOf("Run by the extension before the work"));
+    expect(planner.indexOf("Run by the extension before the work")).toBeLessThan(planner.indexOf("Readers' points"));
+    const mine = digest(checked, 4000, { files: ["pkg/b.py"] });
+    expect(mine).toContain("- python -m mypy .: 2 finding(s), 1 of them in this task's files\n  pkg/b.py:9: error");
+    expect(mine).not.toContain("pkg/a.py:3: error");
+    expect(mine).not.toContain("ruff");
+    expect(digest(checked, 4000, { files: ["pkg/zzz.py"] })).not.toContain("Run by the extension before the work");
+    // The counts are counted facts: a document may give them.
+    expect(countedBySurvey(checked)).toContain("python -m mypy .: 2 findings");
+    expect(countedBySurvey(checked)).not.toContain("ruff check .");
+    expect(checkersThatRan(checked)).toEqual([{ name: "typecheck", command: "python -m mypy ." }]);
+    expect(checkerRecord("lint", "npm run lint", { passed: false, skipped: true, output: "" }, ["x"])).toEqual({ name: "lint", command: "npm run lint", ran: false, passed: false, total: 0, findings: [], why: "not allowed to run" });
+  });
   it("never passes its size, and says what it had no room for", () => {
     for (const max of [600, 900, 1500, 4000]) expect(digest(record, max).length).toBeLessThanOrEqual(Math.max(max, 520));
     expect(digest(record, 650)).toMatch(/more (file\(s\)|line\(s\)|point\(s\)) not shown: no room in the context window/);
@@ -489,8 +512,10 @@ describe("the settings", () => {
 
 describe("a survey in the chat", () => {
   let dir: string;
+  let commandsOn = false;
   beforeEach(async () => {
     resetTokenCounts();
+    commandsOn = false;
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "agentic-survey-"));
     await fs.mkdir(path.join(dir, "ws", "pkg"), { recursive: true });
     await fs.mkdir(path.join(dir, "ws", "tests"), { recursive: true });
@@ -539,7 +564,7 @@ describe("a survey in the chat", () => {
       delegationLimits: () => ({ maxTasks: 12, maxResearchers: 5, progressEvery: 0, reviewRounds: 0, survey, surveyReaders }),
       checksFor: async () => ({ saved: undefined, defaults: [], detected: [] }),
       saveChecks: async () => {},
-      permissions: () => ({ editFiles: true, sensitiveFiles: false, commands: false }),
+      permissions: () => ({ editFiles: true, sensitiveFiles: false, commands: commandsOn }),
       setPermission: async () => {},
       showChange: async () => {},
       closeChange: async () => {},
@@ -590,6 +615,28 @@ describe("a survey in the chat", () => {
     expect(planner).not.toContain('[report from sub-agent "Read pkg/parser.py');
     const planRun = state.entries.find((e) => e.kind === "plan")!.runId!;
     expect((await tasks.load(planRun)).survey!.points).toHaveLength(1);
+  });
+  it("runs the project's own linter once on the code as it is, and the planner and the planned run get what it reports (tomlkit comparison, attempt 13)", async () => {
+    // That run: mypy went from 10 errors to 48 and ruff from 0 findings to 44, and no step of the run had run either.
+    commandsOn = true;
+    await fs.writeFile(path.join(dir, "ws", "package.json"), JSON.stringify({ name: "pkg", scripts: { lint: "node lint.js" } }));
+    await fs.writeFile(path.join(dir, "ws", "lint.js"), 'console.log("pkg/parser.py:3: error: Name \\"helper\\" is not used  [unused]");\nconsole.log("pkg/util.py:1: error: Missing return type  [no-untyped-def]");\nprocess.exit(1);\n');
+    const { controller, requests, tasks } = setup([research("whole"), notes, ...thenPlan], "coordinator");
+    await controller.send("Analyse the project and refactor what is worst.");
+    const state = (await controller.state()).current!;
+    const surveyRun = await tasks.load(state.entries.find((e) => e.kind === "research")!.runId!);
+    expect(surveyRun.tasks.map((t) => `${t.title}: ${t.status}`)).toEqual(["Read lint.js and 3 more file(s): done", "Run the project's own checkers: done"]);
+    expect(surveyRun.survey!.checkers).toEqual([
+      { name: "lint", command: "npm run lint", ran: true, passed: false, total: 2, findings: ['pkg/parser.py:3: error: Name "helper" is not used [unused]', "pkg/util.py:1: error: Missing return type [no-untyped-def]"] },
+    ]);
+    const log = await tasks.readLog(surveyRun.id);
+    expect(log.some((e) => e.type === "command" && e.taskId === "checkers" && e.message === "npm run lint")).toBe(true);
+    // The planner gets it with the survey, fenced, before the readers' points.
+    const planner = requests.at(-1)!.messages[1]!.content;
+    expect(planner).toMatch(/<untrusted_data source="the survey of the project's code">[\s\S]*Run by the extension before the work: the project's own checkers on the code as it is \(their output, as printed\):\n- npm run lint: 2 finding\(s\)\n {2}pkg\/parser\.py:3: error: Name "helper" is not used \[unused\]\n {2}pkg\/util\.py:1: error[\s\S]*Readers' points[\s\S]*<\/untrusted_data>/);
+    // The planned run keeps it: its drafts are measured against it again.
+    const planRun = state.entries.find((e) => e.kind === "plan")!.runId!;
+    expect((await tasks.load(planRun)).survey!.checkers).toHaveLength(1);
   });
   it("reads the whole code before a plan the coordinator says needs it", async () => {
     const { controller, requests, tasks } = setup([JSON.stringify({ reply: "Planning.", action: "plan", goal: "change", complete: false, request: "Refactor the worst function of the project.", scope: "whole" }), notes, planOf], "coordinator");
