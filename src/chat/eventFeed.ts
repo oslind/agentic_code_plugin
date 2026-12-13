@@ -1,3 +1,4 @@
+import { TASK_KINDS } from "../coordinator/brief";
 import { RunEvent, Task } from "../state/types";
 import { ChatEntry } from "./types";
 
@@ -139,7 +140,7 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       const progress = data.concern === "progress";
       const text =
         event.message === "stop"
-          ? `Stopped ${name}. ${detail} Its drafts are kept for your review, and you can retry the task.`
+          ? `Stopped ${name}. ${detail} Its task counts as failed and its drafts are set aside, so the other sub-agents and the checks work without them. You can retry the task.`
           : event.message === "message"
             ? `Checked on ${name}. ${detail} I sent it a note: ${String(data.note ?? "")}${adjusted}`
             : progress
@@ -227,6 +228,19 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
         tone: "warning",
       });
     }
+    case "drafts_set_aside": {
+      const many = Array.isArray(data.files) && data.files.length > 1;
+      // Taken back by the coordinator where the run ended: the task itself did not fail (verifier.ts, takeBackWhatBrokeTheTests).
+      const why =
+        data.why === "tests_failed"
+          ? `because the project's tests failed with ${many ? "them" : "it"} in ways they do not fail without, and no fix-up round was left to repair ${many ? "them" : "it"}. Nothing was written, and the verification that follows works without ${many ? "them" : "it"}`
+          : `because my task failed before anything checked or reviewed ${many ? "them" : "it"}. Nothing was written, and later sub-agents and checks work without ${many ? "them" : "it"}`;
+      return agent({
+        text: `My draft${many ? "s" : ""} of ${event.message} ${many ? "were" : "was"} set aside, ${why}. You can still open ${many ? "them" : "it"} under Changes.`,
+        tag: "set aside",
+        tone: "warning",
+      });
+    }
     case "task_failed":
       return agent({ text: `Failed: ${short(event.message)}`, tag: "failed", tone: "error" });
     case "cancelled": {
@@ -307,6 +321,64 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       const files = Array.isArray(data.files) ? data.files.filter((f): f is string => typeof f === "string") : [];
       return agent({ text: files.length ? `Started with ${files.join(", ")} already read.` : "Started with the project's file list.", tag: "read ahead" });
     }
+    case "brief": {
+      // The task was handed over as one of the two task skills (coordinator/brief.ts). The kind is one of the
+      // extension's own names, checked here, never a model's text.
+      const kind = TASK_KINDS.find((k) => k === data.kind);
+      if (!kind) return undefined;
+      return agent({ text: `My task was given to me as the skill \`${kind}\`${data.source === "user" ? " (your own version of it)" : ""}: the task itself, how to work, and the form of my report. You can read it under Settings > Skills.`, tag: "task skill" });
+    }
+    case "context_fitted": {
+      // Its first message was made smaller to fit the model's context window (worker.ts, firstMessage). Built
+      // from the names the extension gave the parts, never from text a model wrote.
+      const names = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+      const leftOut = names(data.leftOut);
+      const shortened = names(data.shortened);
+      if (!leftOut.length && !shortened.length) return undefined;
+      const window = typeof data.window === "number" ? ` of ${data.window.toLocaleString("en-US")} tokens` : "";
+      const parts = [leftOut.length ? `left out: ${leftOut.join(", ")}` : "", shortened.length ? `shortened: ${shortened.join(", ")}` : ""].filter(Boolean).join("; ");
+      return agent({ text: `Not everything I was given fits the model's context window${window}, so I started with less (${parts}). My task itself is whole.`, tag: "context" });
+    }
+    case "names_not_found": {
+      // Counted by rule from the task's own files (orchestrator.namesNotThere). The names come from the plan, a
+      // model's text, so they are shown as code and never as a sentence of their own.
+      const names = Array.isArray(data.names) ? data.names.filter((x): x is string => typeof x === "string" && /^[\w$.]{1,80}$/.test(x)) : [];
+      const files = Array.isArray(data.files) ? data.files.filter((x): x is string => typeof x === "string").map((f) => short(f, 120)) : [];
+      if (!names.length || !files.length) return undefined;
+      return agent({ text: `Checked by rule: my task names ${names.map((n) => `\`${n}\``).join(", ")}, which ${files.join(", ")} ${files.length === 1 ? "does" : "do"} not have. I was told so and will look for what is really there.`, tag: "names" });
+    }
+    case "share_split": {
+      // A survey reader whose reply could not be used reads its part again as two halves (survey.splitShare). The
+      // halves are named by the extension (paths and line numbers); the model's unusable reply is not shown.
+      const halves = Array.isArray(data.halves) ? data.halves.filter((h): h is string[] => Array.isArray(h) && h.every((x) => typeof x === "string")) : [];
+      if (halves.length !== 2) return undefined;
+      return agent({ text: `My reply for my part could not be used, so I read it again as two halves: first ${halves[0]!.join("; ")}, then ${halves[1]!.join("; ")}.`, tag: "read again" });
+    }
+    case "starts_after_failure": {
+      // By rule (state/taskStore.needsWhatFailed): the tasks planned before this one failed, no file they were to
+      // create is missing, and this task names nothing they were to add. Only the count is shown: the titles are
+      // the plan's, a model's text.
+      const failed = Array.isArray(data.failed) ? data.failed.length : 0;
+      if (!failed) return undefined;
+      return agent({ text: `${failed === 1 ? "The task" : `${failed} tasks`} planned before mine did not finish. My task names nothing ${failed === 1 ? "it was" : "they were"} to add and no file is missing, so I start on the files as they are and do my own part.`, tag: "after a failure" });
+    }
+    case "target_size": {
+      // Measured by rule from the task's own files (orchestrator.placeFor). Names and paths are the project's, shown as code.
+      const targets = Array.isArray(data.targets) ? data.targets.filter((t): t is Record<string, unknown> => !!t && typeof t === "object" && typeof (t as Record<string, unknown>).path === "string") : [];
+      const lines = typeof data.lines === "number" && data.lines > 0 ? ` (about ${Math.floor(data.lines)} lines)` : "";
+      const said = targets.slice(0, 2).flatMap((t) => {
+        const path = short(String(t.path), 120);
+        const span = typeof t.from === "number" && typeof t.to === "number" ? t.to - t.from + 1 : undefined;
+        if (t.whole === true && typeof t.total === "number") return [`${path} is ${Math.floor(t.total)} lines`];
+        if (span === undefined) return [];
+        return [typeof t.name === "string" && /^[\w$.]{1,120}$/.test(t.name) ? `\`${t.name}\` in ${path} is ${span} lines` : `lines ${t.from}-${t.to} of ${path} are ${span} lines`];
+      });
+      if (!said.length) return undefined;
+      return agent({ text: `Checked by rule: ${said.join(", and ")}, more than I can have in front of me at once in this context window${lines}. I was told to make one small, complete change there and to say what is left.`, tag: "size" });
+    }
+    case "plan_sized":
+      // Written by the extension from what it measured (runLoop.makePlan): which tasks were too large for one sub-agent.
+      return coordinator(`Plan adjusted: ${short(event.message, 600)}`);
     case "plan_repair":
       return coordinator(`Plan adjusted: ${short(event.message)}`);
     default:

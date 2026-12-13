@@ -44,6 +44,17 @@ describe("task limit", () => {
     expect(last.instructions).toMatch(/^1\. [\s\S]* 2\. [\s\S]* 3\. /);
     expect(last.dependsOn).toEqual(["t1"]);
   });
+
+  it("does not join a task with the tasks it waits for (comparison attempt 8: CHANGES.md joined into three code tasks)", async () => {
+    // Four independent code tasks and a results file that waits for all of them, with room for four tasks.
+    const plan = JSON.stringify({ tasks: [task("report", [], "ANALYSIS.md"), task("a", ["report"], "src/a.py"), task("b", [], "src/b.py"), task("c", [], "src/c.py"), task("changes", ["a", "b", "c"], "CHANGES.md")] });
+    const result = await planRequest(scripted([plan]), { request: "do it", maxTasks: 4 });
+    // `b` and `c` are the last two of which neither waits for the other; the results file stays a task of its own.
+    expect(result.plan.tasks.map((t) => t.id)).toEqual(["report", "a", "b", "changes"]);
+    expect(result.plan.tasks[2]!.fileScope).toEqual(["src/b.py", "src/c.py"]);
+    expect(result.plan.tasks[3]!.fileScope).toEqual(["CHANGES.md"]);
+    expect(result.plan.tasks[3]!.dependsOn).toEqual(["a", "b"]);
+  });
 });
 
 describe("buildPlannerMessages", () => {

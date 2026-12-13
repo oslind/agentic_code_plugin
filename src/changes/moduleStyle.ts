@@ -368,6 +368,19 @@ export function untestedFunctions(changes: { path: string; original: string | nu
   return out;
 }
 
+/**
+ * True when the drafts call `name` from a line that does not declare it: a helper the changed code uses. The
+ * tests reach such a function through the code that calls it. Comparison attempt 6: `_group_values` was split
+ * into helpers, 186 tests passed through it, and the review was told that "a passing test command says nothing
+ * about" the helpers, because no test file has their names. It sent the finished change back.
+ */
+export function calledInDrafts(changes: { proposed: string }[], name: string): boolean {
+  const n = name.replace(/\$/g, "\\$");
+  const declares = new RegExp(`^\\s*(?:export\\s+)?(?:(?:async\\s+)?(?:def|function\\*?)\\s+${n}\\b|(?:const|let|var)\\s+${n}\\s*=)`);
+  const calls = new RegExp(`(?<![\\w$])${n}\\s*\\(`);
+  return changes.some((c) => c.proposed.split("\n").some((line) => calls.test(line) && !declares.test(line)));
+}
+
 /** The project's test files on disk (a bounded read), for untestedFunctions(). Workspace-only. */
 export async function projectTestText(files: Pick<ProjectFiles, "readFile" | "listFiles">): Promise<string> {
   const list = (await files.listFiles("**", 2000).catch(() => [] as string[])).filter(isTestPath).slice(0, 40);

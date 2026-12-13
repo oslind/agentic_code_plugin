@@ -95,7 +95,7 @@ describe("risk 11: the role comes from the plan's file scope, never from the use
 describe("risk 9: prompts tuned over 16 e2e runs stay as they were", () => {
   it("an editor with every tool gets today's coding prompt, byte for byte", async () => {
     const model = scripted([{ tool: "finish", summary: "Changed nothing." }], 4096);
-    const { w } = await worker(model, task(["src/a.js", "test.js"]), {}, { checks: [{ name: "tests", command: "npm test" }], askUser: async () => "", askCoordinator: async () => ({ from: "coordinator", text: "" }) });
+    const { w } = await worker(model, task(["src/a.js", "test.js"]), {}, { checks: [{ name: "tests", command: "npm test" }], exampleCommand: "npm test", askUser: async () => "", askCoordinator: async () => ({ from: "coordinator", text: "" }) });
     await w.run();
     expect(w.role).toBe("editor");
     expect(model.requests[0]!.messages[0]!.content).toBe(await fixture("coder.txt"));
@@ -103,17 +103,18 @@ describe("risk 9: prompts tuned over 16 e2e runs stay as they were", () => {
 
   it("a researcher with every tool gets today's research prompt, byte for byte", async () => {
     const model = scripted([{ tool: "finish", summary: "Nothing found." }], 4096);
-    const { w } = await worker(model, task([]), {}, { readOnly: true, askCoordinator: async () => ({ from: "coordinator", text: "" }) });
+    const { w } = await worker(model, task([]), {}, { readOnly: true, exampleCommand: "npm test", askCoordinator: async () => ({ from: "coordinator", text: "" }) });
     await w.run();
     expect(model.requests[0]!.messages[0]!.content).toBe(await fixture("research.txt"));
   });
 
   it("a tester gets the same prompt with its own rules added at the end", async () => {
     const model = scripted([{ tool: "run_command", command: "node test.js" }, { tool: "finish", summary: "1 passed." }], 4096);
-    const { w } = await worker(model, task(["src/a.js", "test.js"].slice(1)), { "test.js": TEST }, { checks: [{ name: "tests", command: "npm test" }], askUser: async () => "", askCoordinator: async () => ({ from: "coordinator", text: "" }) });
+    const { w } = await worker(model, task(["src/a.js", "test.js"].slice(1)), { "test.js": TEST }, { checks: [{ name: "tests", command: "npm test" }], exampleCommand: "npm test", askUser: async () => "", askCoordinator: async () => ({ from: "coordinator", text: "" }) });
     await w.run().catch(() => undefined);
     const system = model.requests[0]!.messages[0]!.content;
-    const old = (await fixture("coder.txt")).replace("src/a.js, test.js", "test.js");
+    // The tool examples show the task's own first file (comparison attempt 6), so they differ with the task too.
+    const old = (await fixture("coder.txt")).replace("src/a.js, test.js", "test.js").replaceAll('"path":"src/a.js"', '"path":"test.js"').replace('"glob":"src/**"', '"glob":"**"');
     expect(system.startsWith(old)).toBe(true);
     expect(system.slice(old.length)).toMatch(/^\n\nTest task rules[\s\S]*Never change a test's expected value/);
   });

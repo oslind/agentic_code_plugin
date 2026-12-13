@@ -47,7 +47,7 @@ export const USER_ONLY_CHAT_KEYS = ["coordinatorHistoryTokens", "autoCompact", "
  * per-run cap on all model calls. A project could otherwise turn a run into
  * many more requests to your model server.
  */
-export const USER_ONLY_DELEGATION_KEYS = ["oversight", "maxModelCallsPerRun", "autoRetries", "compactSubAgents", "maxTasks", "maxResearchers", "maxResearchRounds"] as const;
+export const USER_ONLY_DELEGATION_KEYS = ["oversight", "maxModelCallsPerRun", "autoRetries", "compactSubAgents", "maxTasks", "maxResearchers", "maxResearchRounds", "survey", "surveyReaders"] as const;
 
 /**
  * Keys directly under "agentic" that set how long and how wide a run goes. Second audit of 0.7.0, F7: with the model

@@ -19,8 +19,7 @@ export const DEFAULT_RESEARCHERS = 8;
 export const MAX_RESEARCH_ROUNDS = 5;
 export const DEFAULT_RESEARCH_ROUNDS = 3;
 
-export const coordinatorTurnSchema = z
-  .object({
+const turnFields = {
     thought: z.string().max(600).optional().describe("One or two sentences on what you are deciding and why. Shown to the user."),
     reply: z
       .string()
@@ -45,17 +44,46 @@ export const coordinatorTurnSchema = z
       .max(MAX_RESEARCHERS)
       .optional()
       .describe('For action "research": separate questions, one per read-only sub-agent.'),
-  })
-  .refine((t) => t.action !== "plan" || t.request.trim().length >= 10, {
-    message: 'With action "plan", request must describe the work in full.',
-    path: ["request"],
-  })
-  .refine((t) => t.action !== "research" || (t.questions?.length ?? 0) > 0 || t.request.trim().length >= 5, {
-    message: 'With action "research", list at least one question in questions.',
-    path: ["questions"],
-  });
+};
 
-export type CoordinatorTurn = z.infer<typeof coordinatorTurnSchema>;
+/** The refinements every coordinator turn must pass, whatever fields its schema has. */
+interface TurnBasics {
+  action: string;
+  request: string;
+  questions?: string[];
+}
+const refined = <T extends TurnBasics>(schema: z.ZodType<T>) =>
+  schema
+    .refine((t) => t.action !== "plan" || t.request.trim().length >= 10, {
+      message: 'With action "plan", request must describe the work in full.',
+      path: ["request"],
+    })
+    .refine((t) => t.action !== "research" || (t.questions?.length ?? 0) > 0 || t.request.trim().length >= 5, {
+      message: 'With action "research", list at least one question in questions.',
+      path: ["questions"],
+    });
+
+export const coordinatorTurnSchema = refined(z.object(turnFields));
+
+/**
+ * The same turn with the scope of its research: used only when the user's settings let the coordinator have the
+ * whole code read, so nothing changes in the schema or the prompt for anyone who has not turned that on.
+ */
+export const coordinatorTurnWithScope = refined(
+  z.object({
+    ...turnFields,
+    scope: z
+      .enum(["whole", "part"])
+      .optional()
+      .describe('For action "research" or "plan": "whole" when the work needs the whole code read first (analyse, review, document or audit the project, find what to refactor); "part" when a few files or a search are enough.'),
+  }),
+  // The scope decides whether every line is read, so a reply that sends sub-agents without it is asked again.
+).refine((t) => (t.action !== "research" && t.action !== "plan") || t.scope !== undefined, {
+  message: 'With action "research" or "plan", set "scope" to "whole" or "part".',
+  path: ["scope"],
+});
+
+export type CoordinatorTurn = z.infer<typeof coordinatorTurnWithScope>;
 
 const base = (researchers: number) => `You are the coordinator of a team of coding sub-agents working in the user's project.
 You cannot read or change files yourself, and you never write code. Sub-agents do both for you:
@@ -82,6 +110,19 @@ const MODE_RULES: Record<ChatMode, string> = {
 - If a plan is waiting and the user says to go ahead, use action "run".
 - For questions that need no changes and that you can answer from the conversation, use action "none".`,
 };
+
+/**
+ * Added when the user's settings let the coordinator have the whole code read (agentic.delegation.survey): the
+ * coordinator says which kind of research it is, and the extension does the reading (chat/survey.ts). It is the
+ * model's own choice, in a field of its reply; no wording of the user's message decides it.
+ */
+const SCOPE_RULE = `- With action "research" or "plan", always set "scope". "whole": the user's request is about the project as a whole (analyse it, review it, describe its architecture, find what to improve or refactor), so the whole code has to be read before anything else. The extension then deals every line of the code out to readers by itself; your questions (or your request) tell them what to look for. "part": a few files or a search are enough (where something is defined, what one function does, whether the tests pass, a change to a file the user names).`;
+/** The examples when the scope is asked for: each one that sends sub-agents shows it. */
+const SCOPED_EXAMPLE = `Reply with JSON only. Examples:
+{"thought":"The request is clear and touches two files, so I will delegate it.","reply":"I'll have the sub-agents add the toggle and its setting.","action":"plan","goal":"change","complete":false,"request":"Add a dark mode toggle to the settings page in src/settings.tsx and persist the choice in src/prefs.ts.","scope":"part"}
+{"thought":"Finding what to refactor needs all of the code, not a sample.","reply":"I'll have the whole code read and report back.","action":"research","goal":"answer","complete":false,"request":"","questions":["What does each module do and how do they depend on each other?","Which functions or classes are hard to maintain, and why?"],"scope":"whole"}
+{"thought":"One function answers this, so one sub-agent looks it up.","reply":"I'll have a sub-agent look it up.","action":"research","goal":"answer","complete":false,"request":"","questions":["Where is parseArgs defined and what does it return?"],"scope":"part"}
+{"thought":"The user said hello; nothing to look up.","reply":"Hi! What would you like to know or change in this project?","action":"none","goal":"answer","complete":true,"request":""}`;
 
 const EXAMPLE = `Reply with JSON only. Examples:
 {"thought":"The request is clear and touches two files, so I will delegate it.","reply":"I'll have the sub-agents add the toggle and its setting.","action":"plan","goal":"change","complete":false,"request":"Add a dark mode toggle to the settings page in src/settings.tsx and persist the choice in src/prefs.ts."}
@@ -110,6 +151,8 @@ export interface CoordinatorContext {
   researchRoundsLeft?: number;
   /** Most read-only sub-agents one research step may start. */
   maxResearchers?: number;
+  /** True when the coordinator may have the whole code read: it is then asked for the scope of its research. */
+  wholeCode?: boolean;
   /**
    * Most tokens of earlier conversation to send. The server reads the whole
    * prompt before its first token, so a full context window on a local model
@@ -124,8 +167,10 @@ export interface CoordinatorContext {
   continuation?: string;
 }
 
-function systemPrompt(ctx: Pick<CoordinatorContext, "mode" | "maxResearchers" | "answerFromResearch" | "researchRoundsLeft">): string {
-  return [base(researcherLimit(ctx.maxResearchers)), MODE_RULES[ctx.mode], EXAMPLE, ctx.answerFromResearch ? answerRule(Math.max(0, ctx.researchRoundsLeft ?? 0), researcherLimit(ctx.maxResearchers)) : ""].filter(Boolean).join("\n\n");
+function systemPrompt(ctx: Pick<CoordinatorContext, "mode" | "maxResearchers" | "answerFromResearch" | "researchRoundsLeft" | "wholeCode">): string {
+  // After research the code has been read or sampled already, so the scope is asked only for a first look.
+  const scope = ctx.wholeCode && !ctx.answerFromResearch;
+  return [base(researcherLimit(ctx.maxResearchers)), scope ? SCOPE_RULE : "", MODE_RULES[ctx.mode], scope ? SCOPED_EXAMPLE : EXAMPLE, ctx.answerFromResearch ? answerRule(Math.max(0, ctx.researchRoundsLeft ?? 0), researcherLimit(ctx.maxResearchers)) : ""].filter(Boolean).join("\n\n");
 }
 
 /**
@@ -173,7 +218,7 @@ export const RUN_NOTE = "Note from the extension about the run (sub-agent report
  * less the reply's room and the rules, and at most agentic.chat.coordinatorHistoryTokens.
  * Compaction (compaction.ts) aims to keep the conversation well inside this.
  */
-export function coordinatorHistoryBudget(ctx: Pick<CoordinatorContext, "mode" | "maxResearchers" | "historyTokens">, contextWindow: number): number {
+export function coordinatorHistoryBudget(ctx: Pick<CoordinatorContext, "mode" | "maxResearchers" | "historyTokens" | "wholeCode">, contextWindow: number): number {
   const room = Math.max(1024, contextWindow - replyReserve(contextWindow)) - estimateTokens(systemPrompt(ctx));
   return ctx.historyTokens && ctx.historyTokens > 0 ? Math.min(room, ctx.historyTokens) : room;
 }
@@ -279,7 +324,7 @@ export async function coordinatorTurn(
     provider,
     onThinking: (t) => (thinking = t),
     messages: buildCoordinatorMessages(ctx, provider.contextWindow),
-    schema: coordinatorTurnSchema,
+    schema: (ctx.wholeCode && !ctx.answerFromResearch ? coordinatorTurnWithScope : coordinatorTurnSchema) as z.ZodType<CoordinatorTurn>,
     schemaName: "coordinator_turn",
     maxRetries: 2,
     signal: options.signal,

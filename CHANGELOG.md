@@ -2,6 +2,39 @@
 
 Every released version of Agentic Code, newest first. Each GitHub release carries the VSIX and its SHA-256 checksum.
 
+## 0.8.0 (2026-12-13)
+
+Large tasks on a small local model: everything from PR #72. Built for requests about a whole project, such as "analyse this package and refactor what you find", on qwen3:8b at an 8k context window.
+
+Measured with the three-way comparison on tomlkit (analyse and refactor the package; qwen3:8b at 8,192 tokens, Ollama, RTX 2070 8 GB, `agentic.delegation.survey` set to `always`): **60.2 of 100 as run** (0.7.1: 9.1), 51.9 by the strict reading, and 25.0 counting only the drafts the review accepted (that run's review accepted no code draft). One run varies by about ten points: the ten runs since the task skills scored 47 to 61. Claude scored 97 on the same task. The e2e scenario set was not run on this version.
+
+### Reading the whole project
+
+- **Survey** (`agentic.delegation.survey`, user settings only, off by default because it adds one model call per part). The extension measures the code (files, functions and classes with their lines, imports), deals it out in parts that fit the window, and gives each part to a reader: one model call with those lines fenced as data and no tools. Every line is read once, and what was not read is said. Points are checked against the lines by rule and go to the planner, the sub-agents and the report's writer, the longest functions first. `coordinator` reads the whole code when the coordinator says its research needs it; `always` does so for every first research round. `agentic.delegation.surveyReaders` (default 60) caps the readers.
+
+### Fitting the model's window
+
+- **The window is read from the server** (Ollama, LM Studio, llama.cpp, vLLM). `agentic.model.contextWindow` is now `0` by default (follow the server); a number is your own upper limit. The model line shows the window in use.
+- **Tokens are counted at the model's own rate**, code with line numbers apart from other text. Every sub-agent request has a hard limit, and its notes give way by priority so the task is never cut.
+- **Tasks are sized to what one sub-agent can hold.** A plan with a task on something larger goes back to the planner once with the measured sizes; a plan made from a finished report splits the report's places into parts instead of swapping in others. A sub-agent is shown the lines of the function its task names.
+- **`replace_lines`**: sub-agents change several lines by their numbers.
+
+### Planning
+
+- **Two task skills, `research` and `change`**, and a coordinator skill, `coordinate`, for how to plan, review and reply.
+- **Code that waits for a finding is planned after it is found**, from what was found. One writer per document.
+
+### Holding the work to what it did
+
+- **A failed task's drafts are set aside**: out of later tasks' copy, out of "Accept all", still under Changes. A task that ran out of steps is not planned again, and a sub-agent may give its task up.
+- **A draft that adds failures is not accepted.** A sub-agent's own commands run with and without its drafts; new linter, type-checker or compiler findings send it back and keep its drafts from being written automatically.
+- **Each draft is described by rule** (lines added and removed, functions new, changed or gone, a function with no body). Documents, reviews, verification and the final reply are held to it; a file path or number a document gives is looked up.
+- **A run does not end on a broken fix-up**: fix-up drafts that leave the tests failing are taken back where a run ends, and the final reply starts with any file it names that is not there.
+
+### Security
+
+- The window questions go only to your `agentic.model.baseUrl`, never follow a redirect, and carry the API key only where a chat request would. Readers have no tools and see the code fenced as data. See `docs/security.md`.
+
 ## 0.7.1 (2026-12-07)
 
 Security fixes from three external audits of 0.7.0, and the first release made by the release pipeline. No new features. Measured with unit tests only: the changes below have not had a real-model (qwen3:8b) e2e run.

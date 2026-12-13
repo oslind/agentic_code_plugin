@@ -64,7 +64,7 @@ Never failed (32), before a release: change-final-reply, command-denied, command
 
 ### Ollama's context length
 
-Ollama's OpenAI-compatible endpoint uses the server's default context length, which is often 4096 tokens, and silently cuts longer prompts. The coordinator's prompts are longer than that. The suite warns when Ollama reports a shorter context than `AGENTIC_E2E_CONTEXT`. To fix it without touching the Ollama service, make a model variant with a larger context once:
+Ollama's OpenAI-compatible endpoint uses the server's default context length, which is often 4096 tokens, and silently cuts longer prompts. The coordinator's prompts are longer than that. The suite warns when Ollama reports a shorter context than `AGENTIC_E2E_CONTEXT`, and like the extension it sizes prompts to the smaller of the two (the log line starts with `context window`). To fix it without touching the Ollama service, make a model variant with a larger context once:
 
 ```bash
 printf 'FROM qwen3:8b\nPARAMETER num_ctx 16384\n' > /tmp/Modelfile.e2e && ollama create qwen3-8b-16k -f /tmp/Modelfile.e2e

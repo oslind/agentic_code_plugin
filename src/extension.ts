@@ -8,7 +8,8 @@ import { setExtraSecretPatterns } from "./tools/policy";
 import { removeStaleScratch, setScratchBase, setScratchLimits } from "./changes/scratch";
 import { setCommandIsolation } from "./checks/runner";
 import { API_KEY_SECRET, createProvider, ignoredProjectSettings, readProtectedFiles, readScratchLimits, readCommandIsolation, PERMISSION_KEYS, readCoordinatorHistoryTokens, readAutoCompact, readCompactSubAgents, readModelConfig, readVerificationModel, readOversightLimits, readPermissions, readRetiredOversightSettings, readRunConfig, readSkillSettings, setSecretApiKey } from "./config";
-import { isNumber, legacyApiKeyFrom, OVERSIGHT_LEVELS, userValue } from "./userSettings";
+import { isNumber, isString, legacyApiKeyFrom, OVERSIGHT_LEVELS, userValue } from "./userSettings";
+import { DEFAULT_SURVEY_READERS, surveyModeFrom } from "./chat/survey";
 import { fileTree } from "./context/budget";
 import { parallelWaves } from "./coordinator/plan";
 import { planRequest } from "./coordinator/planner";
@@ -183,15 +184,16 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   const chat = new ChatController(conversations, store, {
     // Gateway errors (a 504 from a proxy) and brief outages are retried after a wait, as for runs.
+    // What the server says about the model's context window is a note in the open conversation.
     provider: (root) =>
-      new RetryingProvider(createProvider(root ? vscode.Uri.file(root) : undefined, output), 3, 1000, (n, ms, err) =>
+      new RetryingProvider(createProvider(root ? vscode.Uri.file(root) : undefined, output, undefined, (n) => void chat.notice(n.text, n.tone)), 3, 1000, (n, ms, err) =>
         output.warn(`Model request failed (${err.message.slice(0, 200)}). Trying again in ${Math.round(ms / 1000)} s (attempt ${n + 1}).`),
       ),
     // The separate verification model, when the user set one; otherwise the working model verifies.
     verifierProvider: (root) => {
       const verifier = readVerificationModel();
       if (!verifier) return undefined;
-      return new RetryingProvider(createProvider(root ? vscode.Uri.file(root) : undefined, output, verifier), 3, 1000, (n, ms, err) =>
+      return new RetryingProvider(createProvider(root ? vscode.Uri.file(root) : undefined, output, verifier, (n) => void chat.notice(n.text, n.tone)), 3, 1000, (n, ms, err) =>
         output.warn(`Verification model request failed (${err.message.slice(0, 200)}). Trying again in ${Math.round(ms / 1000)} s (attempt ${n + 1}).`),
       );
     },
@@ -202,7 +204,10 @@ export function activate(context: vscode.ExtensionContext): void {
       const c = readModelConfig(root ? vscode.Uri.file(root) : undefined);
       // The version and build time show which build is installed, which helps when trying a new VSIX.
       const verifier = readVerificationModel();
-      return `${c.model}${verifier ? ` (verified by ${verifier.model})` : ""} at ${c.baseUrl} · v${context.extension.packageJSON.version as string}${build}`;
+      // The window prompts are sized to, and whether the server said it: a wrong window is the first thing to rule out when replies are cut.
+      const w = OpenAICompatibleProvider.windowOf(c);
+      const from = w.from === "server" ? "from the server" : w.from === "setting" ? "from your settings" : "default, the server has not said";
+      return `${c.model}${verifier ? ` (verified by ${verifier.model})` : ""} at ${c.baseUrl} · context ${w.tokens.toLocaleString("en-US")} tokens (${from}) · v${context.extension.packageJSON.version as string}${build}`;
     },
     pickWorkspace: async () => (await pickWorkspaceFolder())?.uri.fsPath,
     // Only paths inside the conversation's folder can be attached, and only the paths are sent.
@@ -309,6 +314,9 @@ export function activate(context: vscode.ExtensionContext): void {
         maxTasks: userValue(c, "maxTasks", 12, isNumber),
         maxResearchers: userValue(c, "maxResearchers", 8, isNumber),
         maxResearchRounds: userValue(c, "maxResearchRounds", 3, isNumber),
+        // Reading the whole code adds one model call per part, so only the user's own settings turn it on.
+        survey: surveyModeFrom(userValue(c, "survey", "off", isString)),
+        surveyReaders: userValue(c, "surveyReaders", DEFAULT_SURVEY_READERS, isNumber),
         // The oversight level adds model calls on its own, so only user settings count (a project cannot raise it).
         ...readOversightLimits(),
       };
@@ -432,6 +440,7 @@ export function activate(context: vscode.ExtensionContext): void {
               {
                 request,
                 fileTree: paths.length ? fileTree(paths) : undefined,
+                project: sandbox,
                 maxTasks: userValue(vscode.workspace.getConfiguration("agentic.delegation"), "maxTasks", 12, isNumber),
                 skills: await skills.catalog(folder.uri.fsPath).catch(() => undefined),
               },

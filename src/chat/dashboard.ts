@@ -72,7 +72,8 @@ export interface DashboardView {
   /** For the current prompt's runs (or the latest run if the prompt made none). */
   counts: { total: number; completed: number; running: number; queued: number; failed: number; stopped: number; checksRun: number };
   /** Changes across the whole conversation. */
-  drafts: { awaiting: number; accepted: number; rejected: number; reverted: number };
+  /** `setAside`: drafts the run took back itself (their task failed, or the tests failed with them); left out when there are none. */
+  drafts: { awaiting: number; accepted: number; rejected: number; reverted: number; setAside?: number };
   /** Cards waiting for the user, so they are never hidden in another tab. */
   attention: { id: string; kind: string; tab: "overview" | "drafts" | "checks"; who: string; text: string }[];
   /** Set once the last prompt is dealt with. Finished does not mean the drafts were accepted. */
@@ -216,8 +217,9 @@ export function buildDashboard(input: DashboardInput): DashboardView {
   const drafts = {
     awaiting: allChanges.filter((c) => c.status === "pending").length,
     accepted: allChanges.filter((c) => c.status === "accepted").length,
-    rejected: allChanges.filter((c) => c.status === "rejected").length,
+    rejected: allChanges.filter((c) => c.state === "discarded").length,
     reverted: allChanges.filter((c) => c.status === "reverted").length,
+    ...(allChanges.some((c) => c.state === "set_aside") ? { setAside: allChanges.filter((c) => c.state === "set_aside").length } : {}),
   };
 
   const cState = coordinatorState({
@@ -278,6 +280,7 @@ export function buildDashboard(input: DashboardInput): DashboardView {
       plural(drafts.awaiting, "draft") + " awaiting review",
       drafts.accepted ? `${drafts.accepted} accepted` : "",
       drafts.rejected ? `${drafts.rejected} rejected` : "",
+      drafts.setAside ? `${drafts.setAside} set aside by the run` : "",
       drafts.reverted ? `${drafts.reverted} reverted` : "",
       plural(checksRun, "check") + " run",
     ]

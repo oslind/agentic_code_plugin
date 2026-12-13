@@ -2,15 +2,17 @@ import { checkCitations, citationFeedback } from "../context/citations";
 import { TaskStore } from "../state/taskStore";
 import { unaskedFixes } from "../coordinator/verify";
 import { WorkspaceSandbox } from "../tools/sandbox";
+import { hasFacts, measureRun, runFactsText, writesDocumentsOnly } from "../coordinator/runFacts";
 import { draftProblemsOf } from "../changes/moduleStyle";
 import { PendingChange, Run, RunEvent, Task } from "../state/types";
 import { ConversationStore } from "./conversationStore";
 import { CoordinatorReply } from "../worker/worker";
 import { answerSubAgent } from "../coordinator/consult";
+import { coordinatePart } from "../coordinator/coordinate";
 import { failureLines } from "../checks/failures";
 import { conventionsText } from "../skills/catalog";
-import { asksResearchForCode, overrulesWithOtherReports, feedbackInScope, saysImpossible, nothingToRename, renameDoneInScope, revertsAccepted, onlyRunsOrChecks, withoutMootUndo, MAX_REVIEW_ROUNDS, ReviewOutcome, ReviewSkip, reviewSubAgentResult, ReviewVerdict } from "../coordinator/review";
-import { AgentMonitor, Concern, CONCERN_LABEL, superviseAgent } from "../coordinator/monitor";
+import { asksResearchForCode, overrulesWithOtherReports, feedbackInScope, saysImpossible, nothingToRename, renameDoneInScope, revertsAccepted, onlyRunsOrChecks, withoutMootUndo, MAX_REVIEW_ROUNDS, ReviewOutcome, ReviewSkip, reviewSubAgentResult, ReviewVerdict, AddedFailures, addedFailuresFeedback } from "../coordinator/review";
+import { AgentMonitor, Concern, CONCERN_LABEL, STOP_REASON, superviseAgent } from "../coordinator/monitor";
 import { ChatHost, RunControl } from "./host";
 import { ChatSession } from "./session";
 import { clip } from "./helpers";
@@ -196,7 +198,7 @@ export class Oversight {
     });
     if (action === "message") this.s.inboxes.set(key, [...(this.s.inboxes.get(key) ?? []), { from: "coordinator", text: note }]);
     this.host.log("info", `Coordinator checked on "${task.title}" (${CONCERN_LABEL[concern.kind]}) and chose "${action}".${adjusted ? ` ${adjusted}` : ""}`);
-    if (action === "stop") s.control?.cancelTask(task.id);
+    if (action === "stop") s.control?.stopTask(task.id, STOP_REASON[concern.kind]);
   }
 
   /**
@@ -278,7 +280,17 @@ export class Oversight {
    * model-call budget) never counts as a pass. Either way the chat says so,
    * and the drafts wait for the user even when auto-approve is on.
    */
-  async reviewResult(conversationId: string, runId: string, task: Task, summary: string, drafts: string, signal: AbortSignal, skip?: ReviewSkip, changes?: Pick<PendingChange, "path" | "original" | "proposed">[]): Promise<ReviewVerdict> {
+  async reviewResult(
+    conversationId: string,
+    runId: string,
+    task: Task,
+    summary: string,
+    drafts: string,
+    signal: AbortSignal,
+    skip?: ReviewSkip,
+    changes?: Pick<PendingChange, "path" | "original" | "proposed">[],
+    added?: AddedFailures[],
+  ): Promise<ReviewVerdict> {
     const key = `${runId}:${task.id}`;
     const limit = Math.min(MAX_REVIEW_ROUNDS, this.host.delegationLimits().reviewRounds ?? 1);
     const round = this.reviewRounds.get(key) ?? 0;
@@ -307,6 +319,18 @@ export class Oversight {
       }
       return unreviewed("not_accepted", { byRule: true, why: "the report claims a change research cannot make" });
     }
+    // A command the sub-agent ran itself reports failures with its drafts that it does not report without them
+    // (counted from two runs, orchestrator.addedFailures): the drafts are not accepted, whatever the report says.
+    // Sent back by rule while that is allowed; after that the drafts wait for the user and hold "done".
+    if (!research && added?.length) {
+      const feedback = addedFailuresFeedback(added);
+      const sendBack = !final && round < limit;
+      if (sendBack) this.reviewRounds.set(key, round + 1);
+      this.reviewOutcomes.set(key, sendBack ? "sent_back" : "not_accepted");
+      await this.tasks.log({ runId, taskId: task.id, type: "coordinator_review", message: sendBack ? "revise" : "not_accepted", data: { feedback, research, byRule: true, final, addedFailures: added.map((a) => ({ command: a.command, added: a.added.length + a.more, before: a.before })) } });
+      this.host.log("info", `"${task.title}": ${added.map((a) => `\`${a.command}\``).join(", ")} report${added.length === 1 ? "s" : ""} failures with its drafts that ${added.length === 1 ? "it does" : "they do"} not report without them; ${sendBack ? "sent back by rule" : "not accepted, by rule"}.`);
+      return sendBack ? { accept: false, feedback, outcome: "sent_back" } : { accept: true, outcome: "not_accepted" };
+    }
     // A researcher's quoted source lines are looked up in the files. Lines that are not there are sent back by rule,
     // once; what is still not found after that is said in the answer (sourcesNote), never dropped silently.
     if (research && !final && round < limit) {
@@ -327,6 +351,9 @@ export class Oversight {
       const c = await this.conversations.load(conversationId);
       const run = await this.tasks.load(runId);
       const scope = runScope(c.entries, runId);
+      // A document about the work is read against the work as the extension measured it (coordinator/runFacts.ts).
+      const facts = !research && writesDocumentsOnly(task.fileScope) ? measureRun(run, await this.tasks.readLog(runId).catch(() => []), task.id) : undefined;
+      const catalog = await this.host.skills?.(c.workspaceRoot).catch(() => undefined);
       let result;
       try {
         result = await reviewSubAgentResult(
@@ -339,8 +366,10 @@ export class Oversight {
             drafts,
             learned: learnedSoFar(scope) ?? run.briefing,
             team: this.supervised.get(runId)?.monitor.teamStatus(run.tasks, task.id, this.reviewOf(runId)),
-            conventions: conventionsText(await this.host.skills?.(c.workspaceRoot).catch(() => undefined)),
+            conventions: conventionsText(catalog),
+            howTo: coordinatePart("review", run.request, catalog),
             declined: [...this.s.deniedFor(runId)],
+            ...(facts && hasFacts(facts) ? { measured: runFactsText(facts, 2000) } : {}),
             round,
             final,
           },

@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { OpenAICompatibleConfig, OpenAICompatibleProvider } from "./providers/openaiCompatible";
+import { OpenAICompatibleConfig, OpenAICompatibleProvider, WindowNotice } from "./providers/openaiCompatible";
 import { StructuredOutputMode } from "./providers/types";
 import { CheckConfig } from "./checks/runner";
 import { safeLinkDirs } from "./changes/scratch";
@@ -62,7 +62,9 @@ export function readModelConfig(scope?: vscode.Uri): OpenAICompatibleConfig {
     baseUrl: baseUrlFrom(c),
     model: userValue(c, "name", "qwen3.8:27b", isString),
     apiKey: secretApiKey ?? legacyApiKeyFrom(c),
-    contextWindow: userValue(c, "contextWindow", 32768, isNumber),
+    // 0 (the default): the window the server runs the model with. A number: the user's own upper limit.
+    contextWindow: Math.max(0, userValue(c, "contextWindow", 0, isNumber)),
+    detectWindow: true,
     temperature: userValue(c, "temperature", 0.2, isNumber),
     requestTimeoutMs: Math.max(0, c.get<number>("requestTimeoutMs", 0)),
     silenceWarningMs: Math.max(0, c.get<number>("silenceWarningMs", 300000)),
@@ -82,7 +84,13 @@ export function readVerificationModel(): { model: string; contextWindow?: number
  * A provider for the current settings. Logs when the server forces a weaker
  * structured output mode, and warns when the server has gone silent.
  */
-export function createProvider(scope: vscode.Uri | undefined, log: { warn(message: string): void; info?(message: string): void }, override?: { model: string; contextWindow?: number }): OpenAICompatibleProvider {
+export function createProvider(
+  scope: vscode.Uri | undefined,
+  log: { warn(message: string): void; info?(message: string): void },
+  override?: { model: string; contextWindow?: number },
+  /** Shows the user a note about the model's context window. Without it, a warning is a VS Code notification. */
+  notify?: (notice: WindowNotice) => void,
+): OpenAICompatibleProvider {
   const config = readModelConfig(scope);
   return new OpenAICompatibleProvider(
     override ? { ...config, model: override.model, contextWindow: override.contextWindow ?? config.contextWindow, source: "agentic.verification.model from your user settings" } : config,
@@ -97,6 +105,12 @@ export function createProvider(scope: vscode.Uri | undefined, log: { warn(messag
       const message = silenceMessage(e.baseUrl, secs);
       log.warn(message);
       void vscode.window.showWarningMessage(message);
+    },
+    (n) => {
+      if (n.tone === "warning") log.warn(n.text);
+      else (log.info ?? log.warn).call(log, n.text);
+      if (notify) notify(n);
+      else if (n.tone === "warning") void vscode.window.showWarningMessage(n.text);
     },
   );
 }

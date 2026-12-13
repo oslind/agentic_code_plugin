@@ -15,7 +15,8 @@ export function title(text: string): string {
 }
 
 export function describePlan(run: Run): string {
-  return run.tasks.map((t, i) => `${i + 1}. ${t.title} (files: ${t.fileScope.join(", ")})`).join("\n");
+  const later = (run.later?.tasks ?? []).map((t, i) => `${run.tasks.length + i + 1}. ${t.title} (files: ${t.fileScope.join(", ")}; planned again once the work it waits for is done)`);
+  return [...run.tasks.map((t, i) => `${i + 1}. ${t.title} (files: ${t.fileScope.join(", ")})`), ...later].join("\n");
 }
 
 export function plural(n: number, word: string): string {

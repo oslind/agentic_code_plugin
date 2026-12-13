@@ -5,7 +5,7 @@ import { randomUUID } from "crypto";
 import { Mutex } from "../util/mutex";
 import { ChatMessage } from "../providers/types";
 import { combineDrafts } from "../changes/combine";
-import { AcceptanceCheck, PendingChange, Run, RunEvent, Task, TaskCheckpoint, TaskStatus, TRANSITIONS } from "./types";
+import { AcceptanceCheck, PendingChange, Run, RunEvent, SetAsideReason, Task, TaskCheckpoint, TaskStatus, TRANSITIONS } from "./types";
 
 export type NewTask = Pick<Task, "title" | "instructions"> &
   Partial<Pick<Task, "id" | "parentId" | "dependsOn" | "fileScope" | "skills">>;
@@ -198,8 +198,29 @@ export class TaskStore {
     });
   }
 
+  /** Records the survey of the project's code a research run made, or the one a run was planned from. */
+  setSurvey(runId: string, survey: Run["survey"]): Promise<void> {
+    return this.lock.run(async () => {
+      const run = await this.load(runId);
+      run.survey = survey;
+      run.updatedAt = this.now().toISOString();
+      await this.save(run);
+    });
+  }
+
+  /** Holds the plan's tasks that are planned again later (Run.later), or clears them once they are. */
+  setLater(runId: string, later: Run["later"]): Promise<void> {
+    return this.lock.run(async () => {
+      const run = await this.load(runId);
+      if (later?.tasks.length) run.later = later;
+      else delete run.later;
+      run.updatedAt = this.now().toISOString();
+      await this.save(run);
+    });
+  }
+
   /** Records results on a task without changing its status. */
-  updateTask(runId: string, taskId: string, patch: Partial<Pick<Task, "changedFiles" | "summary" | "unfinished" | "autoRetries">>): Promise<Task> {
+  updateTask(runId: string, taskId: string, patch: Partial<Pick<Task, "changedFiles" | "summary" | "unfinished" | "autoRetries" | "outOfSteps" | "gaveUp">>): Promise<Task> {
     return this.lock.run(async () => {
       const run = await this.load(runId);
       const task = run.tasks.find((t) => t.id === taskId);
@@ -289,11 +310,45 @@ export class TaskStore {
       const change = run.changes?.find((c) => c.path === filePath && c.status === "pending");
       if (!change) return undefined;
       change.status = status;
+      // Only a draft that waits can be set aside, so what was under it is no longer needed.
+      delete change.under;
       if (auto) change.auto = true;
       run.updatedAt = this.now().toISOString();
       await this.save(run);
       await this.log({ runId, taskId: change.taskId, type: `change_${status}`, message: filePath, data: auto ? { auto } : undefined });
       return change;
+    });
+  }
+
+  /**
+   * Takes a failed task's drafts that wait for review out of the run: each is marked rejected with `setAside`, and
+   * another sub-agent's draft of the same file that it replaced or was combined with waits again in its place.
+   * Nothing checked or reviewed these drafts, and the task starts from nothing if it runs again, so they must not
+   * stay in the copy later tasks and checks work in, or under "Accept all". Their text is kept in the run's record.
+   * A draft of another sub-agent that already took this task's draft in (combinedWith) is left as it is: the
+   * auto-approve switches hold it, because this task never passed a review. Resolves the paths set aside.
+   *
+   * `why` "tests_failed": the task did not fail, but where the run ended the project's tests fail with its drafts in
+   * ways they do not fail without them, and no round is left (the verifier decides that, and says so in the chat).
+   */
+  setAsideDrafts(runId: string, taskId: string, why: SetAsideReason = "task_failed"): Promise<string[]> {
+    return this.lock.run(async () => {
+      const run = await this.load(runId);
+      const list = run.changes ?? [];
+      const paths: string[] = [];
+      for (const change of list.filter((c) => c.taskId === taskId && c.status === "pending")) {
+        const under = change.under;
+        delete change.under;
+        change.status = "rejected";
+        change.setAside = why;
+        paths.push(change.path);
+        if (under) list.push({ ...under, status: "pending" });
+      }
+      if (!paths.length) return paths;
+      run.updatedAt = this.now().toISOString();
+      await this.save(run);
+      await this.log({ runId, taskId, type: "drafts_set_aside", message: paths.join(", "), data: { files: paths, ...(why === "task_failed" ? {} : { why }) } });
+      return paths;
     });
   }
 
@@ -319,7 +374,7 @@ export class TaskStore {
   async retryTask(runId: string, taskId: string): Promise<Task> {
     await this.setStatus(runId, taskId, "pending");
     // Retried by hand: it gets its automatic retries again.
-    const task = await this.updateTask(runId, taskId, { autoRetries: undefined });
+    const task = await this.updateTask(runId, taskId, { autoRetries: undefined, outOfSteps: undefined, gaveUp: undefined });
     await this.log({ runId, taskId, type: "retry_requested", message: task.title });
     return task;
   }
@@ -433,10 +488,43 @@ export function latestAccepted(changes: PendingChange[] | undefined, filePath: s
   return undefined;
 }
 
-/** Pending tasks whose dependencies are all done. */
-export function readyTasks(run: Run): Task[] {
-  const done = new Set(run.tasks.filter((t) => t.status === "done").map((t) => t.id));
-  return run.tasks.filter((t) => t.status === "pending" && t.dependsOn.every((d) => done.has(d)));
+/**
+ * Pending tasks that can start: every task they wait for is done, or failed for good and `passable` says the
+ * waiting task still has its own work (see `needsWhatFailed`). A task that was stopped lets nothing past.
+ */
+export function readyTasks(run: Run, passable?: (failed: Task, waiting: Task) => boolean): Task[] {
+  const byId = new Map(run.tasks.map((t) => [t.id, t]));
+  return run.tasks.filter(
+    (t) =>
+      t.status === "pending" &&
+      t.dependsOn.every((d) => {
+        const dep = byId.get(d);
+        return dep?.status === "done" || (dep?.status === "failed" && passable?.(dep, t) === true);
+      }),
+  );
+}
+
+/** What a task that failed was to add and did not: files of its scope that are not there, and code names of its text that its files do not have. */
+export interface NotAdded {
+  files: string[];
+  names: string[];
+}
+
+/**
+ * True when a task that waits for a failed one cannot do its own work without it: the failed task was to create a
+ * file that is still not there, or the waiting task's title or instructions give a name the failed task was to add.
+ *
+ * Comparison run of 2026-12-07, the final rerun: the planner put six tasks on three files in one chain. The first
+ * (a method of container.py) ran out of turns, and the other five (another part of that method, the parser, the
+ * items, the tests, CHANGES.md) never started. A small model orders its tasks far more often than they need each
+ * other. A task whose files are all there, and that names nothing the failed task was to add, has its own work
+ * whatever became of the one before it; what it is told is in the orchestrator (briefingFor).
+ */
+export function needsWhatFailed(waiting: Pick<Task, "title" | "instructions">, notAdded: NotAdded | undefined): boolean {
+  if (!notAdded) return false;
+  if (notAdded.files.length) return true;
+  const text = `${waiting.title}\n${waiting.instructions}`;
+  return notAdded.names.some((n) => new RegExp(`(^|[^\\w$])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`).test(text));
 }
 
 /** Throws if ids repeat, a dependency is missing, or dependencies form a cycle. */

@@ -77,6 +77,39 @@ describe("AgentMonitor", () => {
     expect(m.concerns("t")).toEqual([]);
   });
 
+  it("counts a new attempt's steps and notes from nothing (tomlkit attempt 4: \"after 58 of at most 30 steps\")", () => {
+    const m = new AgentMonitor({ maxTurns: 30 });
+    const t = task("t");
+    m.observe(ev("status", "running"), t);
+    for (let i = 0; i < 28; i++) m.observe(call("search", { query: `q${i}` }), t);
+    m.observe(ev("coordinator_checkin", "message", { note: "Try the function below." }), t);
+    m.observe(ev("checks", "failed"), t);
+    m.markRaised("t", "no_progress");
+    expect(m.describe("t")).toMatch(/Steps taken: 28 of at most 30/);
+    expect(m.notesSent("t")).toBe(1);
+    // A fix round after its checks goes on within the same budget.
+    m.observe(ev("status", "verifying"), t);
+    m.observe(ev("status", "running"), t);
+    m.observe(call("search", { query: "again" }), t);
+    expect(m.describe("t")).toMatch(/Steps taken: 29 of at most 30/);
+    expect(m.notesSent("t")).toBe(1);
+    // It ran out of steps and is tried again: a new sub-agent that never got that note.
+    m.observe(ev("status", "pending", { error: "Retrying automatically after: Task t did not finish within 30 turns" }), t);
+    m.observe(ev("status", "running"), t);
+    for (let i = 0; i < 5; i++) m.observe(call("read_file", { path: `src/${i}.ts` }), t);
+    const d = m.describe("t");
+    expect(d).toMatch(/Steps taken: 5 of at most 30/);
+    expect(d).toMatch(/Drafts so far: none/);
+    expect(d).not.toMatch(/Notes you already sent it|Failed check rounds/);
+    expect(m.notesSent("t")).toBe(0);
+    expect(guardDecision({ action: "stop", message: "" }, m.notesSent("t")).action).toBe("message");
+    expect(m.progressDue("t", 5)?.detail).toBe("A regular look after 5 of at most 30 steps. Nothing looks wrong.");
+    // What was already looked into for this task is not looked into again, so a retry adds no check-in of that kind.
+    for (let i = 0; i < 12; i++) m.observe(call("search", { query: `r${i}` }), t);
+    expect(m.concerns("t")).toEqual([]);
+    expect(m.checkIns("t")).toBe(1);
+  });
+
   it("describes a sub-agent and the team in plain text", () => {
     const m = new AgentMonitor({ maxTurns: 10 });
     const a = task("a");
@@ -195,7 +228,7 @@ describe("showing the exchanges", () => {
     expect(eventToEntry(ev("coordinator_answer", "ISO", { from: "user" }), tasks)).toBeUndefined();
     const stop = eventToEntry(ev("coordinator_checkin", "stop", { detail: "Refused 3 times." }), tasks)!;
     expect(stop).toMatchObject({ kind: "checkin", tag: "stopped by coordinator", tone: "warning" });
-    expect(stop.text).toMatch(/drafts are kept/);
+    expect(stop.text).toMatch(/counts as failed and its drafts are set aside/);
   });
 
   it("shows who is asking, and what the coordinator is doing about it", () => {

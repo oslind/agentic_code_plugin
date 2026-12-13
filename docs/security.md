@@ -59,6 +59,12 @@ The names of secret files are left out of every file list too, so they do not re
 
 With an API key set, requests go only to an `https` address, or to plain `http` on this machine (`localhost`, `127.x.x.x`, `::1`). Any other address is refused before anything is sent, and a redirect is refused, so the key cannot be read on the network or passed on to another server. Without a key, plain `http` to another machine on your network still works.
 
+The extension also asks the server which context window it runs the model with (`/api/ps` and `/api/show` on Ollama, `/api/v1/models` or `/api/v0/models` on LM Studio, `/props` on llama.cpp, `/v1/models`). These questions go to the same address as the chat requests and nowhere else, never follow a redirect, carry the key only where a chat request would (where the key may not be sent, nothing is asked), give up after 3 seconds each, and their answers are read up to 2 MB. The only thing taken from an answer is one whole number of tokens, which sizes prompts; with a limit of your own in `agentic.model.contextWindow`, the smaller of the two is used, so a server cannot raise it.
+
+## Reading the whole code
+
+With `agentic.delegation.survey` on (user settings only: a project's `.vscode/settings.json` cannot turn it on or raise `agentic.delegation.surveyReaders`), the extension reads every code file of the open project through the same workspace-only file view the sub-agents use, and puts the lines in the prompts of readers. A reader is one model call with no tools: it cannot read anything else, write, or run a command. Secret files are not read, linked folders that lead out of the project are not followed, and nothing is written to the project. The lines go into the prompt fenced as data, and the readers' notes are fenced again wherever they are passed on (the coordinator, the planner, the sub-agents), so text planted in a file stays information and never becomes an instruction. As with every other request, the lines go to your model server and nowhere else.
+
 ## Commands
 
 **The command runner is not a sandbox.** A check or a command a sub-agent runs starts in the scratch copy, but it runs as you: `npm test`, `python -c ...` or a script in the project can read files elsewhere, use your network, and find credentials on disk. What the extension does:
