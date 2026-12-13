@@ -183,7 +183,7 @@ export function mergeExtraTasks(value: unknown, limit: number): unknown {
  * - A task that was sent back is replaced by the reply's tasks on its files, in the reply's order. With none, it
  *   stays as it was (its sub-agent is told the measured size), so no part of the plan is lost.
  * - A reply task on other files (a new helper file) follows the last replaced task.
- * - Whoever waited for a replaced task waits for all of its parts.
+ * - Whoever waited for a replaced task waits for all of its parts, and its parts wait for what it waited for.
  * - Over `limit`, the reply's tasks on other files are left out first, from the end (not one that another task of
  *   the reply waits for); then the parts of one replaced task are joined from the end until the plan fits, so the
  *   plan's other tasks are not the ones merged away.
@@ -259,10 +259,20 @@ export function putBackKeptTasks(first: Plan, sentBack: ReadonlySet<string>, rep
     const parts = partsOf.get(t.id)!.length ? partsOf.get(t.id)! : (partsOf.get(coveredBy.get(t.id) ?? "") ?? []);
     if (parts.length) standsFor.set(t.id, parts.map((p) => p.id as string));
   }
+  // A part waits for what the task it takes the place of waited for: the reply was asked for the parts of a place,
+  // not for when they run. Comparison on tomlkit, attempt 17: `split-parser-table` waited for the report's plan
+  // section; its three parts in the reply waited only for each other, so they ran before the report, its writer was
+  // shown them as the plan's other tasks and copied them into the report's plan, and they were planned a second time
+  // after it.
+  const inherited = new Map<string, string[]>();
+  for (const r of replaced) {
+    const parts = partsOf.get(r.id)!.length ? partsOf.get(r.id)! : (partsOf.get(coveredBy.get(r.id) ?? "") ?? []);
+    for (const p of parts) inherited.set(p.id as string, [...(inherited.get(p.id as string) ?? []), ...r.dependsOn]);
+  }
   const tasks = out.map((t) => ({
     ...t,
     // A part does not wait for the task it is a part of.
-    dependsOn: [...new Set(strings(t.dependsOn).flatMap((d) => (standsFor.has(d) ? (standsFor.get(d)!.includes(t.id as string) ? [] : standsFor.get(d)!) : [d])))].filter((d) => d !== t.id),
+    dependsOn: [...new Set([...strings(t.dependsOn), ...(inherited.get(t.id as string) ?? [])].flatMap((d) => (standsFor.has(d) ? (standsFor.get(d)!.includes(t.id as string) ? [] : standsFor.get(d)!) : [d])))].filter((d) => d !== t.id),
   }));
   const graph = tasks as unknown as Pick<PlannedTask, "id" | "dependsOn">[];
   // Known ids only for the cycle check; an unknown one is left for dropUnknownDependencies.

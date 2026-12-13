@@ -19,7 +19,7 @@ import { ProviderError } from "../providers/openaiCompatible";
 import { ModelProvider } from "../providers/types";
 import { needsWhatFailed, NotAdded, readyTasks, TaskStore } from "../state/taskStore";
 import { PendingChange, Run, Task } from "../state/types";
-import { roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
+import { partNote, roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
 import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
@@ -519,16 +519,21 @@ export class Orchestrator {
    * note when one of them is more than it can have in front of it. Comparison on tomlkit: a sub-agent given a
    * class of 1,357 lines used every step it had. Counted, and said as a fact with a way to work; no model call.
    */
-  private async placeFor(task: Task, texts: ReadonlyMap<string, string>): Promise<{ targets: Target[]; note?: ContextNote }> {
+  private async placeFor(task: Task, texts: ReadonlyMap<string, string>): Promise<{ targets: Target[]; notes: ContextNote[] }> {
     const window = this.o.provider.contextWindow;
     const room = targetRoom(window);
     const targets = targetsOf(`${task.title}\n${task.instructions}`, texts, room);
+    // A task on a part of a function: where a new function for it goes and what it shares with the rest (counted).
+    const part = targets.find((t) => t.within && t.name);
+    const partText = part && partNote(part, texts.get(part.path) ?? "");
+    const notes: ContextNote[] = partText ? [{ name: "where the part of a function it changes sits", priority: 80, text: partText }] : [];
+    if (partText) await this.log("target_part", partText, task.id, { path: part!.path, name: part!.name, from: part!.from, to: part!.to, within: part!.within });
     const large = tooLarge(task, texts, room);
-    if (!large) return { targets };
+    if (!large) return { targets, notes };
     await this.log("target_size", large.fact, task.id, { lines: roomLines(room), targets: large.targets.map((t) => ({ path: t.path, name: t.name, from: t.from, to: t.to, total: t.total, whole: t.whole })) });
     // The lines of a named place are shown in advance when the window is large enough for advance reads at all.
     const shown = window >= MIN_PREPARE_WINDOW && large.targets.some((t) => !t.whole);
-    return { targets, note: { name: "the size of what it is to change", priority: 85, text: sizeNote(large, window, shown) } };
+    return { targets, notes: [{ name: "the size of what it is to change", priority: 85, text: sizeNote(large, window, shown) }, ...notes] };
   }
 
   /** What the last attempt left behind, so a retry can build on it instead of starting blind. */
@@ -593,7 +598,7 @@ export class Orchestrator {
       const window = this.o.provider.contextWindow;
       const headShare = briefing?.headShare !== undefined && window > 0 ? Math.max(HEAD_SHARE, briefing.headShare - written / window) : briefing?.headShare;
       const place = texts ? await this.placeFor(fresh, texts) : undefined;
-      if (place?.note) note!.push(place.note);
+      if (place?.notes.length) note!.push(...place.notes);
       if (checkpoint) {
         // Drafts it already put up for review are pending changes of the run (or were decided): those are not restored.
         const recorded = new Set((run.changes ?? []).filter((c) => c.taskId === task.id).map((c) => c.path));

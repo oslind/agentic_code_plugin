@@ -13,7 +13,7 @@ import { estimateTokens, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
 import { Plan, putBackKeptTasks } from "../src/coordinator/plan";
 import { planRequest, planSizedMessage } from "../src/coordinator/planner";
-import { oversizedTasks, partsOf, roomLines, sizeFeedback, sizeNote, targetLine, targetRoom, targetsOf, tooLarge } from "../src/coordinator/targets";
+import { oversizedTasks, partNote, partsOf, roomLines, sizeFeedback, sizeNote, targetLine, targetRoom, targetsOf, tooLarge } from "../src/coordinator/targets";
 import { callStructured } from "../src/llm/structured";
 import { ChatRequest, ModelProvider } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
@@ -123,6 +123,20 @@ describe("the place a task is about, measured from its files", () => {
     // No name, one code file, lines given: those lines.
     expect(targetsOf("Tidy lines 100 to 140 of pkg/container.py.", files({ "pkg/container.py": CONTAINER }), small)[0]).toMatchObject({ from: 100, to: 140, sized: true });
   });
+
+  it("reads a range in brackets without the word \"lines\" inside a function the task names, and nowhere else (comparison attempt 17)", () => {
+    const small = targetRoom(8192);
+    // As the plan after the report gave the parts: "the first 74 lines (1010-1083) of Parser._parse_table".
+    expect(targetsOf("Split the first 51 lines (40-90) of `Container.append` in pkg/container.py into helper methods.", files({ "pkg/container.py": CONTAINER }), small)).toMatchObject([{ name: "Container.append", from: 40, to: 90, within: { from: 18, to: 319 } }]);
+    expect(targetsOf("Split `Container.append` (40–90) into helpers.", files({ "pkg/container.py": CONTAINER }), small)[0]).toMatchObject({ from: 40, to: 90 });
+    // Numbers that are not lines of the function stay what they were: the whole function.
+    expect(targetsOf("Split `Container.append` into 2-3 helpers (2-3).", files({ "pkg/container.py": CONTAINER }), small)[0]).toMatchObject({ from: 18, to: 319 });
+    // Without brackets a bare range may be anything ("20-30 line helpers"): not read.
+    expect(targetsOf("Split `Container.append` into 20-30 line helpers.", files({ "pkg/container.py": CONTAINER }), small)[0]).toMatchObject({ from: 18, to: 319 });
+    expect(targetsOf("Split `Container.append` as planned on 2026-12-13.", files({ "pkg/container.py": CONTAINER }), small)[0]).toMatchObject({ from: 18, to: 319 });
+    // Without a name, only a range with the word is read: "(2-3)" is not lines 2-3 of the file.
+    expect(targetsOf("Split pkg/container.py into helpers (2-3).", files({ "pkg/container.py": CONTAINER }), small)[0]).toMatchObject({ whole: true });
+  });
 });
 
 describe("a task that is too large", () => {
@@ -135,7 +149,7 @@ describe("a task that is too large", () => {
     expect(big.inside).toBe(" Its functions: `Container.append` lines 18-319 (302 lines, too large as a whole); `Container.add` lines 7-16 (10 lines); `Container.size` lines 322-323 (2 lines).");
     // A function: the way out is a part of it, by the blocks of code directly inside it.
     expect(tooLarge({ id: "t", title: "Shorten", instructions: "Shorten `Container.append`." }, files({ "pkg/container.py": CONTAINER }), room)!.inside).toBe(
-      " Its parts, by the blocks of code directly inside it: lines 18-78 (61 lines); lines 79-138 (60 lines); lines 139-196 (58 lines); lines 197-254 (58 lines); lines 255-312 (58 lines); lines 313-319 (7 lines). A task on it names one of these parts by its lines.",
+      " Its parts, by the blocks of code directly inside it: lines 19-79 (61 lines); lines 80-139 (60 lines); lines 140-197 (58 lines); lines 198-255 (58 lines); lines 256-313 (58 lines); lines 314-319 (6 lines). A task on it names one of these parts by its lines.",
     );
   });
 
@@ -165,18 +179,19 @@ describe("a task that is too large", () => {
     const room = targetRoom(8192);
     const lines = parse.split("\n");
     const parts = partsOf(lines, 2, 182, room);
-    // The branches that fit go together; the long one is split by the two loops inside it.
+    // The branches that fit go together; the long one is split by the two loops inside it. The function's own first
+    // line and a block's own first line stay out of every part: they cannot be moved into a helper.
     expect(parts.map((p) => [p.from, p.to, p.block ?? 0])).toEqual([
-      [2, 46, 0],
+      [3, 46, 0],
       [47, 87, 0],
-      [88, 135, 88],
+      [89, 135, 88],
       [136, 181, 88],
       [182, 182, 0],
     ]);
     expect(parts.every((p) => !p.tooLarge)).toBe(true);
     const big = tooLarge({ id: "t", title: "Split", instructions: "Split `Parser.parse_value` in pkg/parser.py." }, files({ "pkg/parser.py": parse }), room, true)!;
     expect(big.inside).toBe(
-      " Its parts, by the blocks of code directly inside it: lines 2-46 (45 lines); lines 47-87 (41 lines); lines 88-135 (48 lines); lines 136-181 (46 lines, inside the block at line 88); lines 182-182 (1 line). A task on it names one of these parts by its lines.",
+      " Its parts, by the blocks of code directly inside it: lines 3-46 (44 lines); lines 47-87 (41 lines); lines 89-135 (47 lines, inside the block at line 88); lines 136-181 (46 lines, inside the block at line 88); lines 182-182 (1 line). A task on it names one of these parts by its lines.",
     );
     // A part named by its lines is what the sub-agent is given, and it fits.
     const part = targetsOf("Extract lines 136-181 of `Parser.parse_value` in pkg/parser.py into a method.", files({ "pkg/parser.py": parse }), room);
@@ -463,6 +478,79 @@ describe("the planner and the size of its tasks", () => {
   });
 });
 
+describe("a task on a part of a function", () => {
+  const PARSER = [
+    "class Parser:", // 1
+    "    def parse(self, src, strict=False):", // 2
+    '        """Parse it."""', // 3
+    "        pos = 0", // 4
+    "        name, rest = self.head(src)", // 5
+    "        for item in rest:", // 6
+    "            value = item.strip()  # the name in this comment is not code: name", // 7
+    "            if strict and not value:", // 8
+    '                raise ValueError("empty name")', // 9
+    "            total = len(value) + pos", // 10
+    "        out = [name, total]", // 11
+    "        return out", // 12
+    "",
+  ].join("\n");
+
+  it("is told where a new function for it goes and which names it shares with the rest (comparison attempt 17)", () => {
+    const [part] = targetsOf("Move lines 6-10 of `Parser.parse` in pkg/parser.py into a helper method.", files({ "pkg/parser.py": PARSER }), 20);
+    expect(part).toMatchObject({ name: "Parser.parse", from: 6, to: 10, within: { from: 2, to: 12 } });
+    const note = partNote(part!, PARSER)!;
+    expect(note).toContain("lines 6-10 are a part of `Parser.parse` (lines 2-12 of pkg/parser.py), whose first line is indented 4 spaces.");
+    expect(note).toContain("write it after line 12, where `Parser.parse` ends, with its first line indented 4 spaces like `Parser.parse`'s own (never inside `Parser.parse`); then replace lines 6-10 with a call to it, indented 8 spaces");
+    // Set or taken before the part and used in it; `src` and `name` are not used in it, `self` is the method's own.
+    expect(note).toContain("(pass them in): `strict`, `pos`, `rest`.");
+    // Set in the part and used after it; `item` and `value` are not used after it.
+    expect(note).toContain("(give them back, and set them from the call): `total`.");
+    // A whole function, or lines with no function named, get no such note.
+    expect(partNote(targetsOf("Rename `Parser.parse`.", files({ "pkg/parser.py": PARSER }), 1000)[0]!, PARSER)).toBeUndefined();
+    expect(partNote(targetsOf("Tidy lines 6 to 10 of pkg/parser.py.", files({ "pkg/parser.py": PARSER }), 20)[0]!, PARSER)).toBeUndefined();
+  });
+});
+
+describe("the parts of a function with a signature over several lines (comparison attempt 17)", () => {
+  // As `Parser._parse_table` in tomlkit: the signature's second line is indented like the body, and a docstring.
+  const steps = (n: number, tag: string) => Array.from({ length: n }, (_, i) => `        value = self.${tag}_step_${i}(value, ${i})`);
+  const TABLE = [
+    "class Parser:", // 1
+    "    def parse_table(", // 2
+    "        self, parent_name=None, parent=None", // 3
+    "    ) -> tuple:", // 4
+    '        """', // 5
+    "        Parses a table (with brackets [ in the text).", // 6
+    '        """', // 7
+    "        value = self.extract(", // 8
+    "            parent,", // 9
+    "        )", // 10
+    ...steps(40, "a"), // 11-50
+    ...steps(40, "b"), // 51-90
+    "        return value", // 91
+    "",
+  ].join("\n");
+  const lines = TABLE.split("\n");
+
+  it("leaves the signature and the docstring out of every part", () => {
+    const parts = partsOf(lines, 2, 91, targetRoom(8192));
+    expect(parts[0]!.from).toBe(8);
+    expect(parts.at(-1)!.to).toBe(91);
+    // Lines inside the brackets and the docstring never begin a part.
+    expect(parts.some((p) => [3, 4, 5, 6, 7, 9, 10].includes(p.from))).toBe(false);
+  });
+
+  it("tells the sub-agent of lines given from the function's first line that its body begins later", () => {
+    const [part] = targetsOf("Move the lines (2-40) of `Parser.parse_table` in pkg/parser.py into a helper.", files({ "pkg/parser.py": TABLE }), targetRoom(8192));
+    expect(part).toMatchObject({ from: 2, to: 40, within: { from: 2, to: 91 } });
+    const note = partNote(part!, TABLE)!;
+    expect(note).toContain("Its body begins at line 8: the lines above it (its first line, its signature and docstring) stay where they are, and the part to move is lines 8-40.");
+    expect(note).toContain("then replace lines 8-40 with a call to it, indented 8 spaces");
+    expect(note).toContain("(pass them in): `parent`.");
+    expect(note).toContain("(give them back, and set them from the call): `value`.");
+  });
+});
+
 describe("a plan with the reply put into it", () => {
   const t = (id: string, fileScope: string[], dependsOn: string[] = []) => ({ id, title: `Task ${id}`, instructions: `Instructions of ${id}, long enough.`, dependsOn, fileScope, changes: true });
   const first: Plan = { tasks: [t("report", ["ANALYSIS.md"]), t("a", ["src/a.py"], ["report"]), t("b", ["src/a.py"], ["a"]), t("c", ["src/c.py"], ["b"]), t("changes", ["CHANGES.md"], ["a", "b", "c"])] };
@@ -498,10 +586,23 @@ describe("a plan with the reply put into it", () => {
     const reply = { tasks: [t("a-1", ["src/a.py"], ["a"]), t("a-2", ["src/a.py"], ["a-1", "changes"])] };
     const out = putBackKeptTasks(first, new Set(["a"]), reply, 12);
     expect(ids(out)).toEqual(["report", "a-1", "a-2", "b", "c", "changes"]);
-    expect(deps(out, "a-1")).toEqual([]);
+    // Each part waits for what `a` waited for, the report.
+    expect(deps(out, "a-1")).toEqual(["report"]);
     // a-2 waited for `changes`, which waits for `a` (now a-1 and a-2): only what is listed before a task is waited for.
-    expect(deps(out, "a-2")).toEqual(["a-1"]);
+    expect(deps(out, "a-2")).toEqual(["a-1", "report"]);
     expect(deps(out, "b")).toEqual(["a-1", "a-2"]);
+  });
+
+  it("lets the parts wait for what the task they replace waited for (comparison attempt 17)", () => {
+    // The split waited for the report's plan section; the reply's parts wait only for each other, last lines first.
+    const plan: Plan = { tasks: [t("analysis-refactor", ["ANALYSIS.md"]), t("analysis-plan", ["ANALYSIS.md"], ["analysis-refactor"]), t("split-table", ["pkg/parser.py"], ["analysis-plan"]), t("changes", ["CHANGES.md"], ["split-table"])] };
+    const reply = { tasks: [t("split-table-1", ["pkg/parser.py"]), t("split-table-2", ["pkg/parser.py"], ["split-table-1"]), t("split-table-3", ["pkg/parser.py"], ["split-table-2"])] };
+    const out = putBackKeptTasks(plan, new Set(["split-table"]), reply, 12);
+    expect(ids(out)).toEqual(["analysis-refactor", "analysis-plan", "split-table-1", "split-table-2", "split-table-3", "changes"]);
+    expect(deps(out, "split-table-1")).toEqual(["analysis-plan"]);
+    expect(deps(out, "split-table-2")).toEqual(["split-table-1", "analysis-plan"]);
+    expect(deps(out, "split-table-3")).toEqual(["split-table-2", "analysis-plan"]);
+    expect(deps(out, "changes")).toEqual(["split-table-1", "split-table-2", "split-table-3"]);
   });
 
   it("over the limit, leaves out what the reply added on other files before any task of the plan is joined (comparison attempt 8)", () => {

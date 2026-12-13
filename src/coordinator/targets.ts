@@ -131,13 +131,21 @@ function named(declarations: Declaration[], said: Mention[]): Declaration[] {
   return list.filter((d) => largest(d) && !list.some((o) => o !== d && inside(o, d)));
 }
 
-/** Line ranges a text gives: "lines 299-380", "lines 299 to 380", "L299-L380". */
-function rangesIn(text: string): { from: number; to: number }[] {
+/**
+ * Line ranges a text gives: "lines 299-380", "lines 299 to 380", "L299-L380". With `bare`, also a range in brackets
+ * without the word, "(1010-1083)": only for the lines inside a function the text names, where nothing else is read
+ * as one.
+ * Comparison on tomlkit, attempt 17: the plan after the report gave the parts of `Parser._parse_table` as "the first
+ * 74 lines (1010-1083)", which was not read as a part, so each task stayed the whole function, too large.
+ */
+function rangesIn(text: string, bare = false): { from: number; to: number }[] {
   const out: { from: number; to: number }[] = [];
-  for (const m of text.matchAll(/\blines?\s+(\d{1,6})\s*(?:-|–|—|to|through)\s*(\d{1,6})\b|\bL(\d{1,6})\s*-\s*L?(\d{1,6})\b/gi)) {
-    const from = Number(m[1] ?? m[3]);
-    const to = Number(m[2] ?? m[4]);
-    if (from >= 1 && to >= from) out.push({ from, to });
+  const worded = /\blines?\s+(\d{1,6})\s*(?:-|–|—|to|through)\s*(\d{1,6})\b|\bL(\d{1,6})\s*-\s*L?(\d{1,6})\b/gi;
+  const loose = /\blines?\s+(\d{1,6})\s*(?:-|–|—|to|through)\s*(\d{1,6})\b|\bL(\d{1,6})\s*-\s*L?(\d{1,6})\b|\((\d{1,6})\s*(?:-|–|—)\s*(\d{1,6})\)/gi;
+  for (const m of text.matchAll(bare ? loose : worded)) {
+    const from = Number(m[1] ?? m[3] ?? m[5]);
+    const to = Number(m[2] ?? m[4] ?? m[6]);
+    if (from >= 1 && to >= from && !out.some((r) => r.from === from && r.to === to)) out.push({ from, to });
   }
   return out.sort((a, b) => a.from - b.from);
 }
@@ -159,6 +167,7 @@ function leadIn(lines: string[], line: number): number {
 export function targetsOf(taskText: string, files: ReadonlyMap<string, string>, room: number): Target[] {
   const said = mentions(taskText);
   const ranges = rangesIn(taskText);
+  const looseRanges = rangesIn(taskText, true);
   const code = [...files].filter(([p]) => CODE_FILE.test(p));
   // A code name the text gives that none of its files has: the task is to add it.
   const adds = namesNotInFiles(taskText, files).length > 0;
@@ -174,7 +183,7 @@ export function targetsOf(taskText: string, files: ReadonlyMap<string, string>, 
       for (const d of found) {
         const from = leadIn(lines, d.line);
         const all = make(from, d.end, { name: d.name, kind: d.kind });
-        const parts = all.tokens > room ? ranges.filter((r) => r.from >= from && r.to <= d.end && r.to - r.from < d.end - from) : [];
+        const parts = all.tokens > room ? looseRanges.filter((r) => r.from >= from && r.to <= d.end && r.to - r.from < d.end - from) : [];
         if (parts.length) for (const r of parts) out.push(make(r.from, r.to, { name: d.name, kind: d.kind, within: { from, to: d.end } }));
         else out.push(all);
       }
@@ -215,11 +224,82 @@ export interface Part {
 const indentOf = (line: string) => line.length - line.trimStart().length;
 
 /**
+ * The lines from `from` to `to` that begin outside a bracket ( or [ opened on an earlier line and outside a string
+ * that runs over several lines (three quotes, or a backquote), reading from `from`. Counted from the characters,
+ * never from what the code says. Comparison on tomlkit, attempt 17: `Parser._parse_table`'s signature runs over
+ * three lines, and its second line, indented like the body, was counted as the body's first statement.
+ */
+function freeLines(lines: readonly string[], from: number, to: number): Set<number> {
+  const free = new Set<number>();
+  let open = 0;
+  let long: string | undefined;
+  for (let i = from; i <= to; i++) {
+    const l = lines[i - 1] ?? "";
+    if (open === 0 && !long) free.add(i);
+    // A whole-line comment: nothing in it counts.
+    if (!long && /^\s*(#|\/\/)/.test(l)) continue;
+    for (let k = 0; k < l.length; k++) {
+      if (long) {
+        if (l[k] === "\\") k++;
+        else if (l.startsWith(long, k)) {
+          k += long.length - 1;
+          long = undefined;
+        }
+        continue;
+      }
+      const c = l[k]!;
+      // A comment after code: a # with a space before it.
+      if (c === "#" && (k === 0 || /\s/.test(l[k - 1]!))) break;
+      if (l.startsWith('"""', k) || l.startsWith("'''", k)) {
+        long = l.slice(k, k + 3);
+        k += 2;
+      } else if (c === "`") long = "`";
+      else if (c === '"' || c === "'") {
+        let j = k + 1;
+        while (j < l.length && l[j] !== c) j += l[j] === "\\" ? 2 : 1;
+        k = j;
+      } else if (c === "(" || c === "[") open++;
+      else if (c === ")" || c === "]") open = Math.max(0, open - 1);
+    }
+  }
+  return free;
+}
+
+/**
+ * Where the statements directly inside a function or block begin: lines indented as far as its body's first
+ * statement, that do not go on with the line before (open brackets, a long string, a line that starts with a
+ * closing bracket). Its first line, a signature on more lines and, with `top`, a docstring are not among them.
+ */
+function statementStarts(lines: readonly string[], from: number, to: number, top: boolean): number[] {
+  const head = indentOf(lines[from - 1] ?? "");
+  const free = freeLines(lines, from, to);
+  let body = -1;
+  for (let i = from + 1; i <= to; i++) {
+    const l = lines[i - 1] ?? "";
+    if (free.has(i) && l.trim() && indentOf(l) > head && (body < 0 || indentOf(l) < body)) body = indentOf(l);
+  }
+  if (body < 0) return [];
+  const starts: number[] = [];
+  for (let i = from + 1; i <= to; i++) {
+    const l = lines[i - 1] ?? "";
+    if (free.has(i) && l.trim() && indentOf(l) === body && !/^\s*[)\]}]/.test(l)) starts.push(i);
+  }
+  if (top && starts.length > 1 && /^\s*[rRbBuUfF]?(?:"""|'''|"|')/.test(lines[starts[0]! - 1] ?? "")) starts.shift();
+  return starts;
+}
+
+/** The first line of a function's body that a part can begin with: after its signature and docstring. */
+export function firstStatement(lines: readonly string[], from: number, to: number): number | undefined {
+  return statementStarts(lines, from, to, true)[0];
+}
+
+/**
  * The parts of a function too large for one sub-agent, by the blocks of code directly inside it: runs of its
  * statements, in order, that fit `room` together; inside a statement too large on its own (a long branch or loop),
  * the same one block further in. Counted from the indentation, never from what the code says: a statement starts on
  * a line indented as far as the body's first line, and a line that starts with a closing bracket goes on with the
- * statement before it. `from` and `to` are the function's lines, its header included, counted from 1.
+ * statement before it. `from` and `to` are the function's lines, its header included, counted from 1; the parts
+ * leave out the header and a docstring.
  *
  * Comparison on tomlkit, attempt 16: the plan after the report had `Parser._parse_value` (120 lines),
  * `Container._replace_at` (110) and `item()` (163), against about 60 lines one sub-agent can hold. Sent back with
@@ -227,18 +307,8 @@ const indentOf = (line: string) => line.length - line.trimStart().length;
  * so it had no part to name. All three failed.
  */
 export function partsOf(lines: readonly string[], from: number, to: number, room: number, depth = 0): Part[] {
-  const head = indentOf(lines[from - 1] ?? "");
-  let body = -1;
-  for (let i = from + 1; i <= to; i++) {
-    const l = lines[i - 1] ?? "";
-    if (l.trim() && indentOf(l) > head && (body < 0 || indentOf(l) < body)) body = indentOf(l);
-  }
-  if (body < 0) return [];
-  const starts = [from];
-  for (let i = from + 1; i <= to; i++) {
-    const l = lines[i - 1] ?? "";
-    if (l.trim() && indentOf(l) === body && !/^\s*[)\]}]/.test(l)) starts.push(i);
-  }
+  const starts = statementStarts(lines, from, to, depth === 0);
+  if (!starts.length) return [];
   const tokensOf = (a: number, b: number) => shownTokens(lines.slice(a - 1, b).reduce((n, l) => n + l.length + 1, 0), b - a + 1);
   const out: Part[] = [];
   let open: Part | undefined;
@@ -435,6 +505,107 @@ export function sizeFeedback(found: TooLarge[], contextWindow: number, others = 
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+/** Words of the languages the extension reads that are never a variable's name. */
+const NOT_NAMES = new Set(
+  "and as assert async await break case catch class const continue def default del delete do elif else except export extends false finally for from function global if import in instanceof is lambda let new nonlocal none not null or pass raise return self cls super switch this throw true try typeof undefined var void while with yield".split(" "),
+);
+
+/** Text of a line without its strings and its comment, so a name in them is not read as code. */
+function codeOnly(line: string): string {
+  return line.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""').replace(/\s(#|\/\/).*$/, "").replace(/^\s*(#|\/\/).*$/, "");
+}
+
+/** Names a line uses: words that are not keywords and do not follow a dot (an attribute is not a variable). */
+function namesUsed(line: string): string[] {
+  return [...codeOnly(line).matchAll(/(?<![\w.])([A-Za-z_]\w*)/g)].map((m) => m[1]!).filter((n) => !NOT_NAMES.has(n.toLowerCase()));
+}
+
+/** Names a line sets: the left side of an assignment, a loop variable, an `as` name, a declared variable. */
+function namesSet(line: string): string[] {
+  const code = codeOnly(line);
+  const out: string[] = [];
+  const assign = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_][\w\s,*[\]]*?)\s*(?:[-+*/%&|^@]|\/\/|\*\*|<<|>>)?=(?![=>])/.exec(code);
+  if (assign) out.push(...[...assign[1]!.matchAll(/(?<![\w.])([A-Za-z_]\w*)(?!\s*[.[(])/g)].map((m) => m[1]!));
+  for (const m of code.matchAll(/\bfor\s+\(?\s*(?:(?:const|let|var)\s+)?([A-Za-z_][\w\s,()]*?)\s+(?:in|of)\b/g)) out.push(...m[1]!.split(/[\s,()]+/).filter(Boolean));
+  for (const m of code.matchAll(/\bas\s+([A-Za-z_]\w*)/g)) out.push(m[1]!);
+  return out.filter((n) => !NOT_NAMES.has(n.toLowerCase()));
+}
+
+/**
+ * Whether `name` is read in `lines` before a line sets it anew. A line that sets it without reading it (a loop's own
+ * variable, the left side of an assignment whose right side does not name it) ends the search: the value from
+ * before is not what that code uses.
+ */
+function readFirst(name: string, lines: readonly string[]): boolean {
+  const word = new RegExp(`(?<![\\w.])${name}(?!\\w)`);
+  for (const l of lines) {
+    const code = codeOnly(l);
+    if (!word.test(code)) continue;
+    if (!namesSet(l).includes(name)) return true;
+    if (new RegExp(`(?<![\\w.])${name}\\s*(?:[-+*/%&|^@]|//|\\*\\*|<<|>>)=`).test(code)) return true;
+    const right = /^\s*for\b/.test(code) ? code.replace(/^.*?\b(?:in|of)\b/, "") : code.replace(/^[^=]*?=(?![=>])/, "");
+    return word.test(right);
+  }
+  return false;
+}
+
+/** The names a function's first line takes as parameters. */
+function parametersOf(lines: readonly string[], line: number): string[] {
+  const head = codeOnly(lines.slice(line - 1, line + 4).join(" "));
+  const open = head.indexOf("(");
+  if (open < 0) return [];
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < head.length; i++) {
+    if (head[i] === "(") depth++;
+    else if (head[i] === ")" && --depth === 0) { close = i; break; }
+  }
+  const inside = head.slice(open + 1, close < 0 ? undefined : close);
+  // Each parameter's own name: what comes before its type or its default.
+  return inside.split(",").map((p) => /^\s*[*]{0,2}\s*([A-Za-z_]\w*)/.exec(p)?.[1]).filter((n): n is string => !!n && !NOT_NAMES.has(n.toLowerCase()));
+}
+
+const MAX_SHARED = 10;
+
+/**
+ * For a task on a part of a function (`within`): where a new function for those lines goes, and the names they share
+ * with the rest of the function, counted from the text. No model call. Comparison on tomlkit, attempt 17: the
+ * sub-agents on the three parts of `Parser._parse_table` wrote their helpers inside the method at the wrong
+ * indentation (an IndentationError in most of their test runs) or gave back other values than the lines after the
+ * part read ("too many values to unpack"); all three failed twice.
+ */
+export function partNote(t: Target, text: string): string | undefined {
+  if (!t.within || !t.name) return undefined;
+  const lines = text.split("\n");
+  const decl = declarationsOf(text).find((d) => d.name === t.name && d.line >= t.within!.from && d.line <= t.within!.to);
+  if (!decl) return undefined;
+  const indent = (l: string | undefined) => /^[ \t]*/.exec(l ?? "")![0].replace(/\t/g, "    ").length;
+  // Lines given from the function's own first line on: the part begins with its body, the rest stays.
+  const body = firstStatement(lines, decl.line, decl.end) ?? decl.line + 1;
+  const from = Math.max(t.from, body);
+  if (from > t.to) return undefined;
+  const firstCode = lines.slice(from - 1, t.to).find((l) => l.trim()) ?? "";
+  const before = lines.slice(decl.line, from - 1);
+  const part = lines.slice(from - 1, t.to);
+  const after = lines.slice(t.to, decl.end);
+  const setBefore = new Set([...parametersOf(lines, decl.line), ...before.flatMap(namesSet)].filter((n) => n !== "self" && n !== "cls"));
+  const used = new Set(part.flatMap(namesUsed));
+  const setInPart = new Set(part.flatMap(namesSet));
+  const usedAfter = new Set(after.flatMap(namesUsed));
+  const passIn = [...setBefore].filter((n) => used.has(n) && readFirst(n, part));
+  const giveBack = [...setInPart].filter((n) => usedAfter.has(n) && readFirst(n, after));
+  const list = (names: string[]) => (names.length ? `${names.slice(0, MAX_SHARED).map((n) => `\`${n}\``).join(", ")}${names.length > MAX_SHARED ? ` and ${names.length - MAX_SHARED} more` : ""}` : "none found");
+  const path = safeFileName(t.path);
+  return [
+    `Checked by rule: lines ${t.from}-${t.to} are a part of \`${t.name}\` (lines ${decl.line}-${decl.end} of ${path}), whose first line is indented ${decl.indent} spaces.`,
+    ...(from > t.from ? [`Its body begins at line ${body}: the lines above it (its first line${body - decl.line > 1 ? ", its signature and docstring" : ""}) stay where they are, and the part to move is lines ${from}-${t.to}.`] : []),
+    `To move these lines into a new function: write it after line ${decl.end}, where \`${t.name}\` ends, with its first line indented ${decl.indent} spaces like \`${t.name}\`'s own (never inside \`${t.name}\`); then replace lines ${from}-${t.to} with a call to it, indented ${indent(firstCode)} spaces like the lines it replaces. Work from the last lines up, so the line numbers above stay right.`,
+    `Names these lines use that \`${t.name}\` sets or takes before them (pass them in): ${list(passIn)}.`,
+    `Names these lines set that \`${t.name}\` uses after them (give them back, and set them from the call): ${list(giveBack)}.`,
+    `The names are found by matching words in the text: read the lines to be sure.`,
+  ].join(" ");
 }
 
 /** What a sub-agent is told when its task is still larger than it can have in front of it. A counted fact and how to work with it. */
