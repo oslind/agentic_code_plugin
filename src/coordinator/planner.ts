@@ -9,7 +9,7 @@ import { DEFAULT_MAX_TASKS, dropBlankPaths, dropUnknownDependencies, joinDocumen
 import { pathsOfTree } from "../context/budget";
 import { ProjectFiles } from "../tools/sandbox";
 import { coordinatePart } from "./coordinate";
-import { oversizedTasks, roomLines, sizeFeedback, targetRoom, TooLarge } from "./targets";
+import { OffPlace, oversizedTasks, partsOnly, roomLines, sizeFeedback, targetRoom, TooLarge } from "./targets";
 
 // Kept short on purpose: small models follow a few concrete rules and one
 // example better than a long policy document.
@@ -74,7 +74,8 @@ export interface PlanInput {
   project?: Pick<ProjectFiles, "readFile">;
   /**
    * Places the survey points at that one sub-agent can hold whole (chat/survey.ts fittingPlaces), as counted
-   * lines of text. Offered in the size send-back as what a task can be planned on instead.
+   * lines of text. Offered in the size send-back as what a task can be planned on instead, never in a plan made
+   * from `found`: that plan carries out what the finished work chose.
    */
   fits?: string[];
   /**
@@ -104,7 +105,7 @@ export interface PlanResult {
    * Tasks measured as larger than a sub-agent can have in front of it: those the first plan had, which went back
    * to the planner, and those the plan still has. Set when the project's files were given.
    */
-  sizes?: { sentBack: TooLarge[]; left: TooLarge[] };
+  sizes?: { sentBack: TooLarge[]; left: TooLarge[]; offPlace?: OffPlace[] };
 }
 
 /** The heading of the project's file listing in a prompt. */
@@ -276,6 +277,15 @@ export async function planRequest(
   // The plan that was sent back for size. Its other tasks are not the model's to write again: they are put back
   // into whatever it replies (putBackKeptTasks).
   let first: Plan | undefined;
+  // A plan made from finished work: the reply to a size send-back keeps to the places sent back (partsOnly).
+  const fromFindings = Boolean(input.found?.trim());
+  let offPlace: OffPlace[] = [];
+  const keepToPlaces = (v: unknown) => {
+    if (!first || !fromFindings) return v;
+    const kept = partsOnly(v, first.tasks, new Set(sentBack.map((x) => x.taskId)), seen, targetRoom(provider.contextWindow));
+    offPlace = kept.leftOut;
+    return kept.reply;
+  };
   const project = input.project;
   const plan = await callStructured({
     maxTokens: PLAN_MAX_TOKENS,
@@ -286,7 +296,7 @@ export async function planRequest(
       path: ["tasks"],
     }),
     schemaName: "plan",
-    repair: (v) => mergeExtraTasks(dropUnknownDependencies(first ? putBackKeptTasks(first, new Set(sentBack.map((x) => x.taskId)), dropBlankPaths(v), taskLimit(input)) : dropBlankPaths(v)), taskLimit(input)),
+    repair: (v) => mergeExtraTasks(dropUnknownDependencies(first ? putBackKeptTasks(first, new Set(sentBack.map((x) => x.taskId)), keepToPlaces(dropBlankPaths(v)), taskLimit(input)) : dropBlankPaths(v)), taskLimit(input)),
     maxRetries: 3,
     // Measured, not judged: what the plan asks one sub-agent to change, next to what it can have in front of it.
     recheck:
@@ -295,7 +305,7 @@ export async function planRequest(
         sentBack = await oversizedTasks(p.tasks, project, provider.contextWindow, seen);
         if (!sentBack.length) return undefined;
         first = p;
-        return sizeFeedback(sentBack, provider.contextWindow, p.tasks.length - sentBack.length, input.fits);
+        return sizeFeedback(sentBack, provider.contextWindow, p.tasks.length - sentBack.length, fromFindings ? [] : input.fits, fromFindings);
       }),
     signal: options.signal,
     onAttempt: options.onAttempt,
@@ -313,7 +323,8 @@ export async function planRequest(
     snappedScopes: snapped.snapped,
     addedReferences: covered.added,
     ...(documents.joined.length ? { joined: documents.joined } : {}),
-    ...(project ? { sizes: { sentBack, left } } : {}),
+    // Nothing was left out when what is used is the plan that was sent back (no valid reply followed it).
+    ...(project ? { sizes: { sentBack, left, ...(plan !== first && offPlace.length ? { offPlace } : {}) } } : {}),
   };
 }
 
@@ -325,12 +336,15 @@ export function planSizedMessage(sizes: PlanResult["sizes"]): string | undefined
   if (!sizes || (!sizes.sentBack.length && !sizes.left.length)) return undefined;
   const list = (found: TooLarge[]) => `${found.slice(0, 3).map((f) => f.fact).join("; ")}${found.length > 3 ? `; and ${found.length - 3} more` : ""}`;
   const first = sizes.sentBack.length ? `the first plan gave ${sizes.sentBack.length} task(s) more code than one sub-agent can have in front of it at once (${list(sizes.sentBack)}). The planner was shown the measured sizes and planned again.` : "";
+  const off = sizes.offPlace?.length
+    ? ` ${sizes.offPlace.length} task(s) of the reply on other places (${sizes.offPlace.slice(0, 3).map((x) => x.where).join("; ")}${sizes.offPlace.length > 3 ? `; and ${sizes.offPlace.length - 3} more` : ""}) were left out: this plan carries out what the finished work chose.`
+    : "";
   const left = sizes.left.length
     ? `${first ? " Still" : "The plan is"} too large in ${sizes.left.length} task(s) (${list(sizes.left)}): each of those sub-agents is told the measured size and to make one small, complete change.`
     : first
       ? " Every task now fits."
       : "";
-  return `${first}${left}`;
+  return `${first}${off}${left}`;
 }
 
 /**

@@ -225,6 +225,73 @@ describe("the planner and the size of its tasks", () => {
     expect(again[again.length - 1]!.content).toContain("\nPlaces the survey's readers pointed at that do fit one sub-agent, any of which a task can be planned on instead:\n- `Container.add` in pkg/container.py, lines 7-16 (10 lines)\n");
   });
 
+  // Comparison attempt 15: the plan made after the report had the report's three items. Sent back for the size of two,
+  // with places the survey had pointed at offered instead, the reply brought back the small places chosen before the
+  // report, and one of them took a report item's place by its file.
+  describe("in a plan that carries out what finished work chose", () => {
+    const FOUND = "ANALYSIS.md, section 4: split `Container.append` first.";
+    const TREE = "README.md\npkg/\n  container.py\n  parser.py\n";
+    const one = (id: string, title: string, instructions: string, fileScope: string[], dependsOn: string[] = []) => ({ id, title, instructions, dependsOn, fileScope, changes: true });
+    const CHOSEN = JSON.stringify({
+      tasks: [one("split-append", "Split append", "Split `Container.append` in pkg/container.py into smaller methods.", ["pkg/container.py"]), one("write-changes", "Write CHANGES.md", "List what changed in CHANGES.md.", ["CHANGES.md"], ["split-append"])],
+    });
+    const REPLY = JSON.stringify({
+      tasks: [
+        one("append-checks", "Append checks", "Extract the checks at lines 20-60 of `Container.append` in pkg/container.py into a method.", ["pkg/container.py"]),
+        one("shorten-add", "Shorten add", "Shorten `Container.add` in pkg/container.py, lines 7-16.", ["pkg/container.py"]),
+        one("tidy-parser", "Tidy the parser", "Tidy `parse_value` in pkg/parser.py.", ["pkg/parser.py"]),
+        one("rules-module", "Rules module", "Put the checks of `Container.append` into a new module pkg/validation_rules.py.", ["pkg/validation_rules.py"], ["append-checks"]),
+        one("readme", "Readme", "Say in README.md where the checks are now.", ["README.md"], ["rules-module"]),
+        // Attempt 15 had "toml,kit/api.py": a file of no task, so on another place, whatever its name.
+        one("encoder", "Encoder", "Fix `register_encoder` in pkg/api.py.", ["pk,g/api.py"]),
+      ],
+    });
+    const later = (fits?: string[]) => ({ request: "Carry out the report's plan.", found: FOUND, fileTree: TREE, project: project({ "pkg/container.py": CONTAINER }), ...(fits ? { fits } : {}) });
+
+    it("offers no other places, and says that a task on another place is left out", async () => {
+      const provider = scripted([CHOSEN, REPLY]);
+      await planRequest(provider, later(["`Container.add` in pkg/container.py, lines 7-16 (10 lines)"]));
+      const sentBack = provider.requests[1]!.messages.at(-1)!.content;
+      expect(sentBack).not.toContain("Places the survey's readers pointed at");
+      expect(sentBack).toContain("This plan carries out what the finished work chose, so each task is a part of this place: its name and the lines of one part of it. The extension leaves out a task on any other place, and a place that gets no part stays one task, as large as it is.");
+    });
+
+    it("keeps the parts of the place sent back, a new file and a task with no code file, and leaves out the tasks on other places", async () => {
+      const provider = scripted([CHOSEN, REPLY]);
+      const result = await planRequest(provider, later());
+      expect(result.plan.tasks.map((t) => t.id)).toEqual(["append-checks", "rules-module", "readme", "write-changes"]);
+      expect(result.plan.tasks.find((t) => t.id === "write-changes")!.dependsOn).toEqual(["append-checks"]);
+      expect(result.sizes!.offPlace).toEqual([
+        { taskId: "shorten-add", where: "`Container.add` in pkg/container.py" },
+        { taskId: "tidy-parser", where: "pkg/parser.py" },
+        { taskId: "encoder", where: "pk,g/api.py" },
+      ]);
+      expect(result.sizes!.left).toEqual([]);
+      expect(planSizedMessage(result.sizes)).toMatch(/planned again\. 3 task\(s\) of the reply on other places \(`Container\.add` in pkg\/container\.py; pkg\/parser\.py; pk,g\/api\.py\) were left out: this plan carries out what the finished work chose\. Every task now fits\.$/);
+    });
+
+    it("keeps the place that was chosen, too large, when the reply has no part of it", async () => {
+      const elsewhere = JSON.stringify({ tasks: JSON.parse(REPLY).tasks.slice(1, 3) });
+      const provider = scripted([CHOSEN, elsewhere]);
+      const result = await planRequest(provider, later());
+      expect(result.plan.tasks.map((t) => t.id)).toEqual(["split-append", "write-changes"]);
+      expect(result.sizes!.offPlace!.map((x) => x.taskId)).toEqual(["shorten-add", "tidy-parser"]);
+      expect(result.sizes!.left.map((x) => x.taskId)).toEqual(["split-append"]);
+    });
+
+    it("leaves nothing out of a first plan, or when no valid reply follows", async () => {
+      const first = scripted([CHOSEN, REPLY]);
+      const a = await planRequest(first, { ...later(), found: undefined });
+      expect(a.plan.tasks.map((t) => t.id)).toEqual(["append-checks", "shorten-add", "tidy-parser", "rules-module", "readme", "encoder", "write-changes"]);
+      expect(a.sizes!.offPlace).toBeUndefined();
+      const broken = JSON.stringify({ tasks: [{ ...JSON.parse(REPLY).tasks[1], fileScope: "pkg/container.py" }] });
+      const none = scripted([CHOSEN, broken, "not json", "{}"]);
+      const b = await planRequest(none, later());
+      expect(b.plan.tasks.map((t) => t.id)).toEqual(["split-append", "write-changes"]);
+      expect(b.sizes!.offPlace).toBeUndefined();
+    });
+  });
+
   it("asks only once: a plan that stays too large is used, and says so", async () => {
     const provider = scripted([TOO_LARGE, TOO_LARGE, FITS]);
     const result = await planRequest(provider, { request: "Refactor the container.", project: project({ "pkg/container.py": CONTAINER }) });

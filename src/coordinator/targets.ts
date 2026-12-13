@@ -264,8 +264,74 @@ export async function oversizedTasks(tasks: SizedTask[], project: Pick<ProjectFi
   return out;
 }
 
-/** What the planner is told about tasks that are too large, as the problem of its plan. Counted facts and one way out. */
-export function sizeFeedback(found: TooLarge[], contextWindow: number, others = 0, fits: string[] = []): string {
+/** A reply task left out by partsOnly, and the place it was on: the project's own names, counted by the extension. */
+export interface OffPlace {
+  taskId: string;
+  where: string;
+}
+
+/**
+ * A reply to a size send-back without its tasks on other places than the ones sent back, for a plan that carries out
+ * what finished work chose (chat/runLoop.ts planLater). A part of a place too large for one sub-agent is that place's
+ * own lines, never another place.
+ *
+ * Comparison on tomlkit, attempt 15: the report chose `_parse_value`, `item()` and `_render_table`, and the plan made
+ * from it had those three. Two were sent back for their size, with places the survey had pointed at offered instead.
+ * The reply had ten tasks: the seven small places the first plan had chosen before the report existed, `_parse_table`,
+ * `item()` again and a helper for `_render_table`. `_parse_table` took `_parse_value`'s place by its file
+ * (putBackKeptTasks), so no task was left on `_parse_value`, and four of the tasks that ran changed code the report
+ * never named.
+ *
+ * Measured from the files, never judged. A reply task that gives no code file stays. One that names a function,
+ * class or lines in the files that were read stays when one of those places overlaps a place of a sent-back task,
+ * and is left out when none does. One that names nothing there stays when it names a sent-back place by its name (a
+ * part moved to a new file), or when each of its code files is a file of a sent-back task (it may add something
+ * there); otherwise it is on another file, and is left out. `plan` is the plan that was sent back, `sentBackIds` its
+ * tasks that were, `files` what was read to measure it. A reply that is not a list of well-formed tasks is returned
+ * as it is.
+ */
+export function partsOnly(reply: unknown, plan: readonly SizedTask[], sentBackIds: ReadonlySet<string>, files: ReadonlyMap<string, string | null>, room: number): { reply: unknown; leftOut: OffPlace[] } {
+  const value = reply as { tasks?: unknown };
+  const sentBack = plan.filter((t) => sentBackIds.has(t.id));
+  // The reply's copy of a task that was not sent back is not the reply's to place: putBackKeptTasks keeps the plan's own.
+  const kept = new Set(plan.filter((t) => !sentBackIds.has(t.id)).map((t) => t.id));
+  if (!value || typeof value !== "object" || !Array.isArray(value.tasks) || !sentBack.length) return { reply, leftOut: [] };
+  type Raw = { id?: unknown; title?: unknown; instructions?: unknown; fileScope?: unknown };
+  const raw = value.tasks as Raw[];
+  if (!raw.every((t) => t && typeof t === "object" && typeof t.id === "string" && typeof t.instructions === "string" && Array.isArray(t.fileScope))) return { reply, leftOut: [] };
+  const codeOf = (scope: unknown) =>
+    (Array.isArray(scope) ? scope : [])
+      .filter((p): p is string => typeof p === "string")
+      .map((p) => p.trim().replace(/^\.\//, ""))
+      .filter((p) => CODE_FILE.test(p) && !/[*?[\]{}]/.test(p));
+  const textsOf = (paths: string[]) => new Map(paths.flatMap((p) => (typeof files.get(p) === "string" ? [[p, files.get(p) as string] as const] : [])));
+  const sentFiles = new Set(sentBack.flatMap((t) => codeOf(t.fileScope)));
+  const places = sentBack.flatMap((t) => targetsOf(`${t.title}\n${t.instructions}`, textsOf(codeOf(t.fileScope)), room));
+  const placeNames: Declaration[] = places.flatMap((p) => (p.name ? [{ name: p.name, kind: p.kind ?? "function", line: p.from, end: p.to, indent: 0 }] : []));
+  const onPlace = (x: Target) => places.some((p) => p.path === x.path && p.from <= x.to && x.from <= p.to);
+  const leftOut: OffPlace[] = [];
+  const tasks = raw.filter((t) => {
+    const code = codeOf(t.fileScope);
+    if (kept.has(t.id as string) || !code.length) return true;
+    const text = `${String(t.title ?? "")}\n${String(t.instructions)}`;
+    // The places it names in the files that were read (a whole file is one in which it names nothing).
+    const said = targetsOf(text, textsOf(code), room).filter((x) => !x.whole);
+    if (said.some(onPlace)) return true;
+    if (!said.length && (named(placeNames, mentions(text)).length || code.every((p) => sentFiles.has(p)))) return true;
+    const other = said[0];
+    const where = !other ? safeFileName(code.find((p) => !sentFiles.has(p))!) : other.name ? `\`${other.name}\` in ${safeFileName(other.path)}` : `lines ${other.from}-${other.to} of ${safeFileName(other.path)}`;
+    leftOut.push({ taskId: t.id as string, where });
+    return false;
+  });
+  return leftOut.length ? { reply: { ...value, tasks }, leftOut } : { reply, leftOut };
+}
+
+/**
+ * What the planner is told about tasks that are too large, as the problem of its plan. Counted facts and one way out.
+ * `fromFindings`: the plan carries out what finished work chose (chat/runLoop.ts planLater), so no other place is
+ * offered, and the reply's tasks on other places are left out (partsOnly).
+ */
+export function sizeFeedback(found: TooLarge[], contextWindow: number, others = 0, fits: string[] = [], fromFindings = false): string {
   const room = targetRoom(contextWindow);
   const w = contextWindow > 0 ? contextWindow : WINDOW_WHEN_UNKNOWN;
   return [
@@ -276,7 +342,12 @@ export function sizeFeedback(found: TooLarge[], contextWindow: number, others = 
     // Comparison attempt 4: sent back for Container.append (194 lines) and Parser._parse_value (120), the planner
     // gave the same two tasks again; it had not seen inside either function, so it had no part to name. What it
     // can plan instead is counted for it: places the survey's readers pointed at that fit.
-    fits.length ? `Places the survey's readers pointed at that do fit one sub-agent, any of which a task can be planned on instead:\n${fits.map((f) => `- ${f}`).join("\n")}` : "",
+    fits.length && !fromFindings ? `Places the survey's readers pointed at that do fit one sub-agent, any of which a task can be planned on instead:\n${fits.map((f) => `- ${f}`).join("\n")}` : "",
+    // Comparison attempt 15: in the plan made after the report, that list (and the tasks held from before the report)
+    // took the place of two of the report's three items. What the finished work chose is the plan: its places are split.
+    fromFindings
+      ? `This plan carries out what the finished work chose, so each task is a part of ${found.length === 1 ? "this place" : "one of these places"}: its name and the lines of one part of it. The extension leaves out a task on any other place, and a place that gets no part stays one task, as large as it is.`
+      : "",
     // Comparison run of 2026-12-07, the final rerun: "Keep the other tasks as they are" was answered with a plan that
     // had lost the four tasks for the report. The other tasks are kept by rule (putBackKeptTasks), and the reply is
     // shorter without them.

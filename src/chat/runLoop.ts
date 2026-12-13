@@ -1232,8 +1232,8 @@ export class RunLoop {
             project: await WorkspaceSandbox.create(workspaceRoot).catch(() => undefined),
             ...(run.survey
               ? {
+                  // No places to plan on instead (`fits`): this plan carries out what the finished work chose.
                   survey: digest(run.survey, digestChars(provider.contextWindow, 0.2), { pointsFirst: true, roomLines: roomLines(targetRoom(provider.contextWindow)) }),
-                  fits: fittingPlaces(run.survey, roomLines(targetRoom(provider.contextWindow))),
                 }
               : {}),
             // The room the plan has left, and never less than the work was first planned as.
@@ -1259,7 +1259,7 @@ export class RunLoop {
       if (ids.has(r.taskId)) await this.tasks.log({ runId, taskId: r.taskId, type: "plan_repair", message: `${r.taskId} now waits for ${r.addedDependency}: ${r.reason}` });
     }
     const sized = replanned ? planSizedMessage(result?.sizes) : undefined;
-    if (sized) await this.tasks.log({ runId, type: "plan_sized", message: sized, data: { sentBack: result!.sizes!.sentBack.map((x) => x.taskId), left: result!.sizes!.left.map((x) => x.taskId) } });
+    if (sized) await this.tasks.log({ runId, type: "plan_sized", message: sized, data: { sentBack: result!.sizes!.sentBack.map((x) => x.taskId), left: result!.sizes!.left.map((x) => x.taskId), ...(result!.sizes!.offPlace ? { offPlace: result!.sizes!.offPlace.map((x) => x.taskId) } : {}) } });
     await this.tasks.log({ runId, type: "plan_later", message: replanned ? `planned again: ${tasks.length} task(s)` : `added as first planned${why ? ` (${why})` : ""}`, data: { replanned, tasks: tasks.map((t) => t.id), leftOut } });
     const found = later.findings.map((id) => `"${run.tasks.find((t) => t.id === id)?.title ?? id}"`).join(", ");
     // Task titles are the planner's words: fenced for the coordinator like a report.
