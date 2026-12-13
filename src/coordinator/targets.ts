@@ -123,7 +123,12 @@ function named(declarations: Declaration[], said: Mention[]): Declaration[] {
     for (const d of exact.length ? exact : byParent.length ? byParent : same) found.add(d);
   }
   const list = [...found];
-  return list.filter((d) => !list.some((o) => o !== d && inside(o, d)));
+  // Declarations of one name in one file (Python's @overload stubs, TypeScript's overload signatures, a name defined
+  // again) are one place: the largest, where the body is. Comparison attempt 16: `item()` has thirteen @overload stubs
+  // before its 163 lines, so the place was measured as the stubs, never sent back for size, and its sub-agent was
+  // shown lines 56-57.
+  const largest = (d: Declaration) => !list.some((o) => o !== d && o.name === d.name && (o.end - o.line > d.end - d.line || (o.end - o.line === d.end - d.line && o.line > d.line)));
+  return list.filter((d) => largest(d) && !list.some((o) => o !== d && inside(o, d)));
 }
 
 /** Line ranges a text gives: "lines 299-380", "lines 299 to 380", "L299-L380". */
@@ -194,12 +199,87 @@ export function targetLine(t: Target): string {
   return `\`${t.name}\` in ${path} is lines ${t.from}-${t.to} (${count(span(t))} lines)`;
 }
 
+/** Most parts listed for a function that is too large, and how many blocks deep they are looked for. */
+const MAX_PARTS = 8;
+const PART_DEPTH = 3;
+
+export interface Part {
+  from: number;
+  to: number;
+  /** The first line of the block this part is inside, when it is a part of one block that is too large on its own. */
+  block?: number;
+  /** More than `room` even so: a block with nothing further in it to split by. */
+  tooLarge?: boolean;
+}
+
+const indentOf = (line: string) => line.length - line.trimStart().length;
+
+/**
+ * The parts of a function too large for one sub-agent, by the blocks of code directly inside it: runs of its
+ * statements, in order, that fit `room` together; inside a statement too large on its own (a long branch or loop),
+ * the same one block further in. Counted from the indentation, never from what the code says: a statement starts on
+ * a line indented as far as the body's first line, and a line that starts with a closing bracket goes on with the
+ * statement before it. `from` and `to` are the function's lines, its header included, counted from 1.
+ *
+ * Comparison on tomlkit, attempt 16: the plan after the report had `Parser._parse_value` (120 lines),
+ * `Container._replace_at` (110) and `item()` (163), against about 60 lines one sub-agent can hold. Sent back with
+ * "a task on it names the lines of one part", the planner gave all three back whole: it had never seen inside them,
+ * so it had no part to name. All three failed.
+ */
+export function partsOf(lines: readonly string[], from: number, to: number, room: number, depth = 0): Part[] {
+  const head = indentOf(lines[from - 1] ?? "");
+  let body = -1;
+  for (let i = from + 1; i <= to; i++) {
+    const l = lines[i - 1] ?? "";
+    if (l.trim() && indentOf(l) > head && (body < 0 || indentOf(l) < body)) body = indentOf(l);
+  }
+  if (body < 0) return [];
+  const starts = [from];
+  for (let i = from + 1; i <= to; i++) {
+    const l = lines[i - 1] ?? "";
+    if (l.trim() && indentOf(l) === body && !/^\s*[)\]}]/.test(l)) starts.push(i);
+  }
+  const tokensOf = (a: number, b: number) => shownTokens(lines.slice(a - 1, b).reduce((n, l) => n + l.length + 1, 0), b - a + 1);
+  const out: Part[] = [];
+  let open: Part | undefined;
+  for (let k = 0; k < starts.length; k++) {
+    const a = starts[k]!;
+    const b = k + 1 < starts.length ? starts[k + 1]! - 1 : to;
+    if (open && tokensOf(open.from, b) <= room) {
+      open.to = b;
+      continue;
+    }
+    if (open) out.push(open);
+    open = undefined;
+    if (tokensOf(a, b) <= room) {
+      open = { from: a, to: b };
+      continue;
+    }
+    // One statement too large on its own: its own blocks, one level further in.
+    const inner = depth + 1 < PART_DEPTH && b > a ? partsOf(lines, a, b, room, depth + 1) : [];
+    if (inner.length > 1) out.push(...inner.map((p) => ({ ...p, block: p.block ?? a })));
+    else out.push({ from: a, to: b, tooLarge: true });
+  }
+  if (open) out.push(open);
+  return out;
+}
+
 /** What is inside a place that is too large, largest first: the functions a task could name instead. */
 function insideOf(t: Target, text: string, room: number): string {
   if (t.within || (!t.whole && !t.name)) return "";
   const lines = text.split("\n");
   const all = declarationsOf(text).filter((d) => d.kind === "function" && (t.whole || inside(d, { line: t.from, end: t.to })));
-  if (!all.length) return t.kind === "function" ? " It has no smaller function inside it: a task on it names the lines of one part." : "";
+  // A function is split by its own blocks (a small helper defined inside it is one of them); a class or a file by
+  // its functions.
+  if (t.kind === "function") {
+    const parts = partsOf(lines, t.from, t.to, room);
+    if (parts.length > 1) {
+      const shown = parts.slice(0, MAX_PARTS).map((p) => `lines ${p.from}-${p.to} (${count(span(p))} line${span(p) === 1 ? "" : "s"}${p.tooLarge ? ", too large as a whole" : ""}${p.block !== undefined && p.block !== p.from ? `, inside the block at line ${p.block}` : ""})`);
+      return ` Its parts, by the blocks of code directly inside it: ${shown.join("; ")}${parts.length > MAX_PARTS ? `; and ${parts.length - MAX_PARTS} more` : ""}. A task on it names one of these parts by its lines.`;
+    }
+    if (!all.length) return " It has no smaller function inside it: a task on it names the lines of one part.";
+  }
+  if (!all.length) return "";
   const sized = all
     .map((d) => ({ d, lines: d.end - d.line + 1, tokens: shownTokens(lines.slice(d.line - 1, d.end).reduce((n, l) => n + l.length + 1, 0), d.end - d.line + 1) }))
     .sort((a, b) => b.lines - a.lines || a.d.line - b.d.line);
@@ -338,7 +418,7 @@ export function sizeFeedback(found: TooLarge[], contextWindow: number, others = 
     `Checked by rule against the project's files: a sub-agent works in a context window of ${count(w)} tokens and can have about ${roomLines(room)} lines of code in front of it while it changes them. ${found.length === 1 ? "This task gives" : "These tasks give"} it more:`,
     ...found.slice(0, MAX_LISTED).map((f) => `- ${f.taskId}: ${f.fact}.${f.inside}`),
     found.length > MAX_LISTED ? `- (${found.length - MAX_LISTED} more task(s) are too large as well.)` : "",
-    `Plan ${found.length === 1 ? "this task" : "these tasks"} again, and only ${found.length === 1 ? "this one" : "these"}. Give each one place that fits: one function or method, written as above (its name in backticks with its class in front, its file, its lines). For a function that is too large as a whole, the task names one part of it by its lines. Several places are several tasks, and tasks on the same file depend on each other. Where the request asks for more than fits, plan the part of it that fits.`,
+    `Plan ${found.length === 1 ? "this task" : "these tasks"} again, and only ${found.length === 1 ? "this one" : "these"}. Give each one place that fits: one function or method, written as above (its name in backticks with its class in front, its file, its lines). For a function that is too large as a whole, the task names one part of it by its lines. Several places are several tasks, and tasks on the same file depend on each other: plan the parts of one function from its last lines up, so that a change does not move the lines of a part still to do. Where the request asks for more than fits, plan the part of it that fits.`,
     // Comparison attempt 4: sent back for Container.append (194 lines) and Parser._parse_value (120), the planner
     // gave the same two tasks again; it had not seen inside either function, so it had no part to name. What it
     // can plan instead is counted for it: places the survey's readers pointed at that fit.
