@@ -171,6 +171,8 @@ export class RunLoop {
       return kept;
     };
     let planned = false;
+    // A plan was asked for (the coordinator chose to make a change): if it fails, the answer from research says nothing changed.
+    let planTried = false;
     // The files the user's question asks about one by one, when it is about many (found by rule, once).
     let asked: string[] | undefined | null = null;
     // True when the project had more files than were listed: the answer says so (audit of PR #54).
@@ -334,6 +336,7 @@ export class RunLoop {
       const makePlan = async (t: CoordinatorResult, afterResearch: boolean): Promise<void> => {
         this.s.busy = "Coordinator is splitting the work into sub-agent tasks…";
         this.s.changed();
+        planTried = true;
         let planThinking: string | undefined;
         c = await this.conversations.load(c.id);
         // A survey of the code made for this message: its readers' reports are not repeated one by one as "learned";
@@ -369,6 +372,8 @@ export class RunLoop {
             learned,
             survey: survey && digest(survey.record, digestChars(provider.contextWindow, 0.2), { pointsFirst: true, roomLines: roomLines(targetRoom(provider.contextWindow)) }),
             fits: survey && fittingPlaces(survey.record, roomLines(targetRoom(provider.contextWindow))),
+            // Held tasks are planned again below (stageAfterFindings, planLater), so one may leave its files to that plan.
+            filesChosenLater: true,
             maxTasks: this.host.delegationLimits().maxTasks,
             skills: await this.skillsFor(c.workspaceRoot),
           },
@@ -507,7 +512,8 @@ export class RunLoop {
       else await this.s.append(c.id, { author: "system", kind: "error", text: message, tone: "error" });
       // Research that finished before the failure still answers the question.
       if (!abort.signal.aborted && researchRuns.length && !planned) {
-        await this.answerFromReports(c, text, researchRuns, draft, limitReached, abort.signal, undefined, false, asked ?? undefined, askedCut, tooMany, askedSkipped).catch((e) => this.host.log("warn", `Could not answer from the reports: ${(e as Error).message}`));
+        const planFailed = planTried ? message.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 240) : undefined;
+        await this.answerFromReports(c, text, researchRuns, draft, limitReached, abort.signal, undefined, false, asked ?? undefined, askedCut, tooMany, askedSkipped, planFailed).catch((e) => this.host.log("warn", `Could not answer from the reports: ${(e as Error).message}`));
       }
     } finally {
       this.s.abort = undefined;
@@ -897,6 +903,8 @@ export class RunLoop {
     askedCut = false,
     tooMany?: number,
     askedSkipped: string[] = [],
+    // Why the plan for the change the coordinator chose could not be made; the answer then says nothing was changed.
+    planFailed?: string,
   ): Promise<{ open?: string[]; cutOff?: CutOff; unverified?: string }> {
     this.s.busy = "Coordinator is combining the reports into an answer…";
     this.s.changed();
@@ -941,7 +949,7 @@ export class RunLoop {
     const coverageText = coverage ? coverageFact(coverage) : tooMany ? `Checked by rule: ${tooManyNote(tooMany, askedCut)} Your first sentence says that not every file was read.` : undefined;
     const synthesized = await synthesizeFindings(
       this.s.coordinatorProvider(c.workspaceRoot),
-      { question, reports, draft: draft?.reply, coverage: [coverageText, sorted && sortFact(sorted), misquotes].filter(Boolean).join("\n\n") || undefined, limitReached, failedCommands: runIds.length ? failedCommandsOf(runScope(c.entries, runIds[0]!)) : [], deniedCommands: [...new Set(runIds.flatMap((id) => [...this.s.deniedFor(id)]))] },
+      { question, reports, draft: draft?.reply, coverage: [coverageText, sorted && sortFact(sorted), misquotes].filter(Boolean).join("\n\n") || undefined, planFailed, limitReached, failedCommands: runIds.length ? failedCommandsOf(runScope(c.entries, runIds[0]!)) : [], deniedCommands: [...new Set(runIds.flatMap((id) => [...this.s.deniedFor(id)]))] },
       { signal, onError: (m) => this.host.log("warn", m) },
     );
     const result = sorted && asked && !synthesized.fallback && !synthesized.cutOff ? { ...synthesized, text: withSortedFiles(synthesized.text, sorted, asked) } : synthesized;
@@ -950,7 +958,7 @@ export class RunLoop {
     // Neither is a cut-off answer: it is unfinished whatever a check says, and the user is told so below.
     // An edit request that ends in a research answer was not carried out, however the answer is worded
     // (run 14 repeat, readme-typo: "has been identified and fixed" slipped past the claim wording).
-    const editAsked = asksForEdit(question);
+    const editAsked = asksForEdit(question) || planFailed !== undefined;
     const falseChange = editAsked && claimsChangeMade(result.text);
     let check: AnswerCheck | undefined;
     if (review && !result.fallback && !result.cutOff) {
@@ -1021,7 +1029,9 @@ export class RunLoop {
     // Research only reads, so an answer to an edit request that says something was changed is false (run 13,
     // readme-typo: "has been fixed", nothing drafted). Said first by rule; the check below cannot pass it either.
     const gap = [
-      falseChange
+      planFailed !== undefined
+        ? `Nothing in your project was changed: the plan for this change could not be made${planFailed ? ` (${planFailed})` : ""}, so no sub-agent ran. Where the answer below says something was changed, written or tested, that did not happen. Ask again to have the change made.`
+        : falseChange
         ? "Nothing in your project was changed: research only reads files, so where the answer below says something was fixed, added or changed, that did not happen. Ask again to have the change made."
         : editAsked
           ? "Nothing in your project was changed: this request was answered by research, which only reads files. Ask again to have the change made."
@@ -1251,7 +1261,7 @@ export class RunLoop {
       if (this.s.abort === planning) this.s.abort = undefined;
     }
     if (this.s.stopping) return false;
-    const { tasks, replanned, leftOut } = laterTasks(run, later, result?.plan.tasks);
+    const { tasks, replanned, leftOut, unnamed } = laterTasks(run, later, result?.plan.tasks);
     await this.tasks.addTasks(runId, tasks);
     await this.tasks.setLater(runId, undefined);
     const ids = new Set(tasks.map((t) => t.id));
@@ -1260,7 +1270,7 @@ export class RunLoop {
     }
     const sized = replanned ? planSizedMessage(result?.sizes) : undefined;
     if (sized) await this.tasks.log({ runId, type: "plan_sized", message: sized, data: { sentBack: result!.sizes!.sentBack.map((x) => x.taskId), left: result!.sizes!.left.map((x) => x.taskId), ...(result!.sizes!.offPlace ? { offPlace: result!.sizes!.offPlace.map((x) => x.taskId) } : {}) } });
-    await this.tasks.log({ runId, type: "plan_later", message: replanned ? `planned again: ${tasks.length} task(s)` : `added as first planned${why ? ` (${why})` : ""}`, data: { replanned, tasks: tasks.map((t) => t.id), leftOut } });
+    await this.tasks.log({ runId, type: "plan_later", message: replanned ? `planned again: ${tasks.length} task(s)` : `added as first planned${why ? ` (${why})` : ""}`, data: { replanned, tasks: tasks.map((t) => t.id), leftOut, ...(unnamed.length ? { unnamed } : {}) } });
     const found = later.findings.map((id) => `"${run.tasks.find((t) => t.id === id)?.title ?? id}"`).join(", ");
     // Task titles are the planner's words: fenced for the coordinator like a report.
     await this.s.append(conversationId, {
@@ -1269,7 +1279,7 @@ export class RunLoop {
       quoted: true,
       text: replanned
         ? `Planned the changes again from what ${found} found: ${plural(tasks.length, "task")}.${leftOut.length ? ` Left out ${leftOut.length} task(s) for files that are done or planned already.` : ""}`
-        : `The changes run as first planned${why ? `: planning them again from what ${found} found did not work (${why})` : ""}.`,
+        : `The changes run as first planned${why ? `: planning them again from what ${found} found did not work (${why})` : ""}.${unnamed.length ? ` Not started, because no plan named the files they change: ${unnamed.map((x) => `"${x}"`).join(", ")}.` : ""}`,
     });
     this.s.busy = `Sub-agents are working on ${plural(tasks.length, "task")}…`;
     this.s.changed();

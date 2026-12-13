@@ -38,26 +38,36 @@ const taskSchema = z.object({
 
 export type PlannedTask = z.infer<typeof taskSchema>;
 
+const planShape = z.object({
+  tasks: z.array(taskSchema).min(1).max(MAX_TASKS),
+});
+
 /**
- * The plan the coordinator model must return. Graph and path checks live in
- * superRefine, so their errors go back to the model as retry feedback.
+ * The plan's graph and path checks. With `filesChosenLater`, a task that changes files may list none when it waits
+ * for a task that finds out what to change (one that only reads, or writes a document): it is held and planned
+ * again, with its files, from what that task found (stageAfterFindings, chat/runLoop.ts planLater). Only for a plan
+ * whose held tasks are planned again; anywhere else such a task could only run without a file it may write.
+ *
+ * Comparison on tomlkit, attempt 19: the first plan's "refactor-all" carried out section 4 of the report and waited
+ * for "plan-refactoring-items", which chose the items. The model said in its thinking that it could not name the
+ * files before that task had chosen them; the plan was refused four times for it, and nothing ran.
  */
-export const planSchema = z
-  .object({
-    tasks: z.array(taskSchema).min(1).max(MAX_TASKS),
-  })
-  .superRefine((plan, ctx) => {
+function planChecks(filesChosenLater: boolean) {
+  return (plan: z.infer<typeof planShape>, ctx: z.RefinementCtx) => {
     const ids = new Set<string>();
+    const held = filesChosenLater ? new Set(stageAfterFindings(plan.tasks).later.map((t) => t.id)) : new Set<string>();
     plan.tasks.forEach((t, i) => {
       if (ids.has(t.id)) {
         ctx.addIssue({ code: "custom", path: ["tasks", i, "id"], message: `Duplicate id '${t.id}'` });
       }
       ids.add(t.id);
-      if (t.fileScope.length === 0 && t.changes !== false) {
+      if (t.fileScope.length === 0 && t.changes !== false && !held.has(t.id)) {
         ctx.addIssue({
           code: "custom",
           path: ["tasks", i, "fileScope"],
-          message: 'A task that creates or changes files lists them in fileScope; a task that only reads sets "changes": false',
+          message: filesChosenLater
+            ? `Task '${t.id}' changes files but lists none in fileScope. List the files it creates or changes. If a task of this plan that only reads, or writes a document, decides which files it changes, make '${t.id}' wait for that task (dependsOn): it is then planned again, with its files, from what that task found. A task that only reads sets "changes": false`
+            : `Task '${t.id}' changes files but lists none in fileScope. List the files it creates or changes; a task that only reads sets "changes": false`,
         });
       }
       t.fileScope.forEach((g, j) => {
@@ -83,7 +93,17 @@ export const planSchema = z
     if (cycle) {
       ctx.addIssue({ code: "custom", path: ["tasks"], message: `Dependency cycle: ${cycle.join(" -> ")}` });
     }
-  });
+  };
+}
+
+/**
+ * The plan the coordinator model must return. Graph and path checks live in
+ * superRefine, so their errors go back to the model as retry feedback.
+ */
+export const planSchema = planShape.superRefine(planChecks(false));
+
+/** The same, for a plan whose held tasks are planned again: a held task may leave its files to that plan (planChecks). */
+export const planSchemaFilesChosenLater = planShape.superRefine(planChecks(true));
 
 export type Plan = z.infer<typeof planSchema>;
 
@@ -423,9 +443,13 @@ function clipText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 2)} …` : text;
 }
 
-/** Whether a planned task changes code: it may write files, and not only documents. */
+/**
+ * Whether a planned task changes code: it may write files, and not only documents. A task that changes files and
+ * names none leaves them to what it waits for (planSchemaFilesChosenLater): it is held like a code task, and planned
+ * again with its files.
+ */
 export function changesCode(t: Pick<PlannedTask, "fileScope" | "changes">): boolean {
-  return t.changes !== false && t.fileScope.length > 0 && !writesDocumentsOnly(t.fileScope);
+  return t.changes !== false && (t.fileScope.length === 0 || !writesDocumentsOnly(t.fileScope));
 }
 
 /**

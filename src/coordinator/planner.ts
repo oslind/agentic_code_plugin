@@ -5,7 +5,7 @@ import { untrustedSection } from "../context/untrusted";
 import { callStructured, PLAN_MAX_TOKENS } from "../llm/structured";
 import { ModelProvider } from "../providers/types";
 import { SkillCatalog, skillIndex, skillText, SKILL_RULE, MAX_TASK_SKILLS } from "../skills/catalog";
-import { DEFAULT_MAX_TASKS, dropBlankPaths, dropUnknownDependencies, joinDocumentWriters, mergeExtraTasks, MAX_TASKS, Plan, planSchema, putBackKeptTasks, Repair, repairPlan, snapScopes } from "./plan";
+import { DEFAULT_MAX_TASKS, dropBlankPaths, dropUnknownDependencies, joinDocumentWriters, mergeExtraTasks, MAX_TASKS, Plan, planSchema, planSchemaFilesChosenLater, putBackKeptTasks, Repair, repairPlan, snapScopes } from "./plan";
 import { pathsOfTree } from "../context/budget";
 import { ProjectFiles } from "../tools/sandbox";
 import { coordinatePart } from "./coordinate";
@@ -92,6 +92,12 @@ export interface PlanInput {
    * small place from the offered list, and attempt 18's task there only relabelled comments.
    */
   keepsToPlaces?: boolean;
+  /**
+   * The plan's held tasks are planned again once what they wait for is done (chat/runLoop.ts: the first plan of a
+   * message, staged by plan.ts stageAfterFindings). A task that changes files may then leave its files to that plan
+   * when it waits for a task that finds out what to change (plan.ts planSchemaFilesChosenLater).
+   */
+  filesChosenLater?: boolean;
   /** Most tasks the plan may have (agentic.delegation.maxTasks). */
   maxTasks?: number;
   /** Skills the planner may give tasks, and its own planning skills. */
@@ -298,7 +304,7 @@ export async function planRequest(
     maxTokens: PLAN_MAX_TOKENS,
     provider,
     messages,
-    schema: planSchema.refine((p) => p.tasks.length <= taskLimit(input), {
+    schema: (input.filesChosenLater ? planSchemaFilesChosenLater : planSchema).refine((p) => p.tasks.length <= taskLimit(input), {
       message: `Too many tasks: at most ${taskLimit(input)}. Merge the smallest related tasks.`,
       path: ["tasks"],
     }),

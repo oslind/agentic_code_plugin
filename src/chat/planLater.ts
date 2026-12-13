@@ -40,18 +40,20 @@ export function waitingText(held: LaterTask[]): string {
  *   that part of the request is done or planned (the planner is shown the whole request and may plan the report
  *   or the results file again).
  * - With no task that changes code left in the new plan, the held tasks go in as first planned: nothing the request
- *   asked for is lost because a second plan went wrong.
+ *   asked for is lost because a second plan went wrong. A held task that left its files to this plan (it named none)
+ *   is left out then: with no file it may write it could change nothing, and `unnamed` says which.
  * - New ids where an id is taken; dependencies follow them. A kept task that waited for a held one waits for every
  *   task that changes code in the new plan.
  */
-export function laterTasks(run: Run, later: NonNullable<Run["later"]>, planned: PlannedTask[] | undefined): { tasks: NewTask[]; replanned: boolean; leftOut: string[] } {
+export function laterTasks(run: Run, later: NonNullable<Run["later"]>, planned: PlannedTask[] | undefined): { tasks: NewTask[]; replanned: boolean; leftOut: string[]; unnamed: string[] } {
   const held = later.tasks.filter(changesCode);
   const kept = later.tasks.filter((t) => !changesCode(t));
   const others = [...run.tasks, ...kept];
   const fresh = (planned ?? []).filter((t) => changesCode(t) || !t.fileScope.length || !others.some((o) => o.fileScope.length && scopesOverlap(o.fileScope, t.fileScope)));
   const leftOut = (planned ?? []).filter((t) => !fresh.includes(t)).map((t) => t.title);
   const replanned = fresh.some(changesCode);
-  const work: LaterTask[] = replanned ? fresh : held;
+  const unnamed = replanned ? [] : held.filter((t) => !t.fileScope.length).map((t) => t.title);
+  const work: LaterTask[] = replanned ? fresh : held.filter((t) => t.fileScope.length);
   const taken = new Set([...run.tasks.map((t) => t.id), ...kept.map((t) => t.id)]);
   const ids = new Map<string, string>();
   for (const t of work) {
@@ -77,7 +79,8 @@ export function laterTasks(run: Run, later: NonNullable<Run["later"]>, planned: 
   const target = (d: string) => (ids.has(d) ? [ids.get(d)!] : known.has(d) || (!replanned && keptIds.has(d)) ? [d] : []);
   const tasks = [
     ...work.map((t) => asNew(t, ids.get(t.id)!, t.dependsOn.flatMap(target))),
-    ...kept.map((t) => asNew(t, t.id, t.dependsOn.flatMap((d) => (heldIds.has(d) ? (replanned ? codeIds : [ids.get(d) ?? d]) : known.has(d) || keptIds.has(d) ? [d] : [])))),
+    // A kept task that waited for a held task left out waits for the held work that does go in.
+    ...kept.map((t) => asNew(t, t.id, t.dependsOn.flatMap((d) => (heldIds.has(d) ? (replanned || !ids.has(d) ? codeIds : [ids.get(d)!]) : known.has(d) || keptIds.has(d) ? [d] : [])))),
   ];
-  return { tasks, replanned, leftOut };
+  return { tasks, replanned, leftOut, unnamed };
 }
