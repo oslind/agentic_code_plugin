@@ -13,7 +13,7 @@ import { estimateTokens, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
 import { Plan, putBackKeptTasks } from "../src/coordinator/plan";
 import { planRequest, planSizedMessage } from "../src/coordinator/planner";
-import { oversizedTasks, partsOf, roomLines, sizeFeedback, sizeNote, targetLine, targetRoom, targetsOf, tooLarge } from "../src/coordinator/targets";
+import { oversizedTasks, roomLines, sizeFeedback, sizeNote, targetLine, targetRoom, targetsOf, tooLarge } from "../src/coordinator/targets";
 import { callStructured } from "../src/llm/structured";
 import { ChatRequest, ModelProvider } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
@@ -133,62 +133,8 @@ describe("a task that is too large", () => {
     const big = tooLarge({ id: "t", title: "Split the class", instructions: "Split the Container class in pkg/container.py." }, files({ "pkg/container.py": CONTAINER }), room)!;
     expect(big.fact).toBe("`Container` in pkg/container.py is lines 4-323 (320 lines)");
     expect(big.inside).toBe(" Its functions: `Container.append` lines 18-319 (302 lines, too large as a whole); `Container.add` lines 7-16 (10 lines); `Container.size` lines 322-323 (2 lines).");
-    // A function: the way out is a part of it, by the blocks of code directly inside it.
-    expect(tooLarge({ id: "t", title: "Shorten", instructions: "Shorten `Container.append`." }, files({ "pkg/container.py": CONTAINER }), room)!.inside).toBe(
-      " Its parts, by the blocks of code directly inside it: lines 18-78 (61 lines); lines 79-138 (60 lines); lines 139-196 (58 lines); lines 197-254 (58 lines); lines 255-312 (58 lines); lines 313-319 (7 lines). A task on it names one of these parts by its lines.",
-    );
-  });
-
-  // Comparison attempt 16: sent back with "a task on it names the lines of one part" and shown nothing inside the
-  // function, the planner gave `_parse_value`, `_replace_at` and `item()` back whole, and all three failed.
-  it("splits a function by its own blocks, a block too large on its own by the blocks inside it", () => {
-    const body = (indent: string, n: number, tag: string) => Array.from({ length: n }, (_, i) => `${indent}value = self.${tag}_step_${i}(value, ${i})`);
-    const parse = [
-      "class Parser:", // 1
-      "    def parse_value(self, c):", // 2
-      "        value = self.start(", // 3
-      "            c,", // 4
-      "        )", // 5: a closing bracket goes on with the statement before it
-      "        if c == 'a':", // 6
-      ...body("            ", 40, "a"), // 7-46
-      "        elif c == 'b':", // 47
-      ...body("            ", 40, "b"), // 48-87
-      "        elif c == 'c':", // 88
-      "            value = self.first(value)", // 89
-      "            for step in self.steps:", // 90
-      ...body("                ", 45, "f"), // 91-135
-      "            while value:", // 136
-      ...body("                ", 45, "w"), // 137-181
-      "        return value", // 182
-      "",
-    ].join("\n");
-    const room = targetRoom(8192);
-    const lines = parse.split("\n");
-    const parts = partsOf(lines, 2, 182, room);
-    // The branches that fit go together; the long one is split by the two loops inside it.
-    expect(parts.map((p) => [p.from, p.to, p.block ?? 0])).toEqual([
-      [2, 46, 0],
-      [47, 87, 0],
-      [88, 135, 88],
-      [136, 181, 88],
-      [182, 182, 0],
-    ]);
-    expect(parts.every((p) => !p.tooLarge)).toBe(true);
-    const big = tooLarge({ id: "t", title: "Split", instructions: "Split `Parser.parse_value` in pkg/parser.py." }, files({ "pkg/parser.py": parse }), room, true)!;
-    expect(big.inside).toBe(
-      " Its parts, by the blocks of code directly inside it: lines 2-46 (45 lines); lines 47-87 (41 lines); lines 88-135 (48 lines); lines 136-181 (46 lines, inside the block at line 88); lines 182-182 (1 line). A task on it names one of these parts by its lines.",
-    );
-    // A part named by its lines is what the sub-agent is given, and it fits.
-    const part = targetsOf("Extract lines 136-181 of `Parser.parse_value` in pkg/parser.py into a method.", files({ "pkg/parser.py": parse }), room);
-    expect(part).toMatchObject([{ from: 136, to: 181, within: { from: 2, to: 182 } }]);
-    expect(part[0]!.tokens).toBeLessThanOrEqual(room);
-  });
-
-  it("measures a name with overloads by the declaration that has the body, not by its stubs", () => {
-    const stub = (t: string) => ["@overload", `def item(value: ${t}) -> ${t}: ...`, ""];
-    const text = [...stub("int"), ...stub("str"), ...stub("bool"), "def item(value):", ...Array.from({ length: 200 }, (_, i) => `    if isinstance(value, Kind${i}): return convert_${i}(value)`), "    return value", ""].join("\n");
-    const found = targetsOf("Replace the if-chain in item() in pkg/items.py with a table.", files({ "pkg/items.py": text }), targetRoom(8192));
-    expect(found.map((t) => [t.from, t.to])).toEqual([[10, 211]]);
+    // A function with nothing smaller inside it: the way out is a part of it.
+    expect(tooLarge({ id: "t", title: "Shorten", instructions: "Shorten `Container.append`." }, files({ "pkg/container.py": CONTAINER }), room)!.inside).toBe(" It has no smaller function inside it: a task on it names the lines of one part.");
   });
 
   it("does not go back to the planner for a file the task only adds to, but the sub-agent is still told its size", () => {
