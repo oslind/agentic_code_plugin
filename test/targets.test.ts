@@ -325,6 +325,20 @@ describe("the planner and the size of its tasks", () => {
       expect(sentBack).toContain("This plan carries out what the finished work chose, so each task is a part of this place: its name and the lines of one part of it. The extension leaves out a task on any other place, and a place that gets no part stays one task, as large as it is.");
     });
 
+    it("treats a fix-up plan the same: no other places offered, and tasks on other places left out (comparison attempt 18)", async () => {
+      const provider = scripted([CHOSEN, REPLY]);
+      const fixUp = { request: "Finish what is left: split `Container.append`.", fileTree: TREE, project: project({ "pkg/container.py": CONTAINER }), fits: ["`Container.add` in pkg/container.py, lines 7-16 (10 lines)"], keepsToPlaces: true };
+      const result = await planRequest(provider, fixUp);
+      const sentBack = provider.requests[1]!.messages.at(-1)!.content;
+      expect(sentBack).not.toContain("Places the survey's readers pointed at");
+      expect(result.plan.tasks.map((t) => t.id)).toEqual(["append-checks", "rules-module", "readme", "write-changes"]);
+      expect(result.sizes!.offPlace!.map((o) => o.taskId)).toEqual(["shorten-add", "tidy-parser", "encoder"]);
+      // Without it, a plan sent back for size is offered the places that fit, as before.
+      const plain = scripted([CHOSEN, REPLY]);
+      await planRequest(plain, { ...fixUp, keepsToPlaces: undefined });
+      expect(plain.requests[1]!.messages.at(-1)!.content).toContain("Places the survey's readers pointed at that do fit one sub-agent");
+    });
+
     it("keeps the parts of the place sent back, a new file and a task with no code file, and leaves out the tasks on other places", async () => {
       const provider = scripted([CHOSEN, REPLY]);
       const result = await planRequest(provider, later());
@@ -505,9 +519,39 @@ describe("a task on a part of a function", () => {
     expect(note).toContain("(pass them in): `strict`, `pos`, `rest`.");
     // Set in the part and used after it; `item` and `value` are not used after it.
     expect(note).toContain("(give them back, and set them from the call): `total`.");
+    expect(note).not.toMatch(/returns\. In a new function|`break` or `continue`/);
     // A whole function, or lines with no function named, get no such note.
     expect(partNote(targetsOf("Rename `Parser.parse`.", files({ "pkg/parser.py": PARSER }), 1000)[0]!, PARSER)).toBeUndefined();
     expect(partNote(targetsOf("Tidy lines 6 to 10 of pkg/parser.py.", files({ "pkg/parser.py": PARSER }), 20)[0]!, PARSER)).toBeUndefined();
+  });
+});
+
+describe("a part that leaves its function or its loop (comparison attempt 18)", () => {
+  const APPEND = [
+    "class Container:", // 1
+    "    def append(self, key, item):", // 2
+    "        for k in self.keys:", // 3
+    "            if k == key:", // 4
+    "                continue", // 5
+    "            if key is None:", // 6
+    "                return self", // 7
+    "            def helper(x):", // 8
+    "                return x", // 9
+    "            for j in range(3):", // 10
+    "                if j:", // 11
+    "                    break", // 12
+    "        return self", // 13
+    "",
+  ].join("\n");
+
+  it("names the lines that return from the function and the jumps to a loop outside the part", () => {
+    const [part] = targetsOf("Move lines 4-12 of `Container.append` in pkg/container.py into a helper.", files({ "pkg/container.py": APPEND }), 20);
+    expect(part).toMatchObject({ from: 4, to: 12 });
+    const note = partNote(part!, APPEND)!;
+    // Line 7 returns from `append`; line 9 is the nested helper's own return.
+    expect(note).toContain("On line 7 `Container.append` returns. In a new function that would return from the new function only, so the call must return too when it does");
+    // Line 5 goes on with the loop of line 3, outside the part; line 12's loop is inside it.
+    expect(note).toContain("On line 5 a `break` or `continue` goes on with a loop that begins before these lines: it cannot work in a new function.");
   });
 });
 

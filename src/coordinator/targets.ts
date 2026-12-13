@@ -597,6 +597,21 @@ export function partNote(t: Target, text: string): string | undefined {
   const passIn = [...setBefore].filter((n) => used.has(n) && readFirst(n, part));
   const giveBack = [...setInPart].filter((n) => usedAfter.has(n) && readFirst(n, after));
   const list = (names: string[]) => (names.length ? `${names.slice(0, MAX_SHARED).map((n) => `\`${n}\``).join(", ")}${names.length > MAX_SHARED ? ` and ${names.length - MAX_SHARED} more` : ""}` : "none found");
+  // Lines that leave the function, or go on with a loop that is not in the part: they do something else once moved.
+  const exits: number[] = [];
+  const jumps: number[] = [];
+  const opened: { indent: number; kind: "def" | "loop" }[] = [];
+  part.forEach((l, i) => {
+    if (!l.trim()) return;
+    const at = indent(l);
+    while (opened.length && at <= opened[opened.length - 1]!.indent) opened.pop();
+    const inDef = opened.some((o) => o.kind === "def");
+    if (/^\s*(?:return|yield)\b/.test(l) && !inDef) exits.push(from + i);
+    if (/^\s*(?:break|continue)\b/.test(l) && !opened.some((o) => o.kind === "loop")) jumps.push(from + i);
+    if (/^\s*(?:async\s+)?(?:def|function)\b/.test(l)) opened.push({ indent: at, kind: "def" });
+    else if (/^\s*(?:for|while|do)\b/.test(l)) opened.push({ indent: at, kind: "loop" });
+  });
+  const lineList = (ns: number[]) => `${ns.length === 1 ? "line" : "lines"} ${ns.slice(0, 6).join(", ")}${ns.length > 6 ? ` and ${ns.length - 6} more` : ""}`;
   const path = safeFileName(t.path);
   return [
     `Checked by rule: lines ${t.from}-${t.to} are a part of \`${t.name}\` (lines ${decl.line}-${decl.end} of ${path}), whose first line is indented ${decl.indent} spaces.`,
@@ -604,6 +619,8 @@ export function partNote(t: Target, text: string): string | undefined {
     `To move these lines into a new function: write it after line ${decl.end}, where \`${t.name}\` ends, with its first line indented ${decl.indent} spaces like \`${t.name}\`'s own (never inside \`${t.name}\`); then replace lines ${from}-${t.to} with a call to it, indented ${indent(firstCode)} spaces like the lines it replaces. Work from the last lines up, so the line numbers above stay right.`,
     `Names these lines use that \`${t.name}\` sets or takes before them (pass them in): ${list(passIn)}.`,
     `Names these lines set that \`${t.name}\` uses after them (give them back, and set them from the call): ${list(giveBack)}.`,
+    ...(exits.length ? [`On ${lineList(exits)} \`${t.name}\` returns. In a new function that would return from the new function only, so the call must return too when it does: for example the new function gives back what to return, and the call returns it.`] : []),
+    ...(jumps.length ? [`On ${lineList(jumps)} a \`break\` or \`continue\` goes on with a loop that begins before these lines: it cannot work in a new function. Keep that line where it is, or choose lines that hold their whole loop.`] : []),
     `The names are found by matching words in the text: read the lines to be sure.`,
   ].join(" ");
 }

@@ -75,7 +75,7 @@ export interface PlanInput {
   /**
    * Places the survey points at that one sub-agent can hold whole (chat/survey.ts fittingPlaces), as counted
    * lines of text. Offered in the size send-back as what a task can be planned on instead, never in a plan made
-   * from `found`: that plan carries out what the finished work chose.
+   * from `found` or with `keepsToPlaces`: that plan carries out what was already chosen.
    */
   fits?: string[];
   /**
@@ -85,6 +85,13 @@ export interface PlanInput {
   found?: string;
   /** For the same: the tasks planned before that work was done, in the first planner's words. Fenced. */
   waiting?: string;
+  /**
+   * A plan that carries out work already chosen without `found`: a fix-up round of what verification found missing
+   * (chat/verifier.ts). As for a plan made from `found`, a size send-back offers no other place and the reply keeps
+   * to the places sent back. Comparison on tomlkit, attempts 16 and 18: sent back for size, the fix-up plan took a
+   * small place from the offered list, and attempt 18's task there only relabelled comments.
+   */
+  keepsToPlaces?: boolean;
   /** Most tasks the plan may have (agentic.delegation.maxTasks). */
   maxTasks?: number;
   /** Skills the planner may give tasks, and its own planning skills. */
@@ -278,7 +285,7 @@ export async function planRequest(
   // into whatever it replies (putBackKeptTasks).
   let first: Plan | undefined;
   // A plan made from finished work: the reply to a size send-back keeps to the places sent back (partsOnly).
-  const fromFindings = Boolean(input.found?.trim());
+  const fromFindings = Boolean(input.found?.trim()) || input.keepsToPlaces === true;
   let offPlace: OffPlace[] = [];
   const keepToPlaces = (v: unknown) => {
     if (!first || !fromFindings) return v;
