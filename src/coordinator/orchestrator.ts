@@ -20,6 +20,7 @@ import { ModelProvider } from "../providers/types";
 import { needsWhatFailed, NotAdded, readyTasks, TaskStore } from "../state/taskStore";
 import { PendingChange, Run, Task } from "../state/types";
 import { partNote, roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
+import { tryMove } from "../changes/extract";
 import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
@@ -525,7 +526,7 @@ export class Orchestrator {
     const targets = targetsOf(`${task.title}\n${task.instructions}`, texts, room);
     // A task on a part of a function: where a new function for it goes and what it shares with the rest (counted).
     const part = targets.find((t) => t.within && t.name);
-    const partText = part && partNote(part, texts.get(part.path) ?? "");
+    const partText = part && partNote(part, texts.get(part.path) ?? "", tryMove(part, texts.get(part.path) ?? ""));
     const notes: ContextNote[] = partText ? [{ name: "where the part of a function it changes sits", priority: 80, text: partText }] : [];
     if (partText) await this.log("target_part", partText, task.id, { path: part!.path, name: part!.name, from: part!.from, to: part!.to, within: part!.within });
     const large = tooLarge(task, texts, room);

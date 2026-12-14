@@ -8,6 +8,7 @@ import { isSecretPath } from "../tools/policy";
 import { DATA_REMINDER, neutralize, restoreNeutralized, safeFileName, toolDataBlock } from "../context/untrusted";
 import { codeRate, tokenRate } from "../context/budget";
 import { renameLeftovers } from "../coordinator/review";
+import { extractFunction } from "../changes/extract";
 
 const MAX_READ_LINES = 300;
 /** Characters read_files shows in all, shared out over its files. */
@@ -268,6 +269,23 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         const delta = r.added - (r.to - r.from + 1);
         const shift = delta && r.to < r.total ? ` The lines that were after line ${r.to} are now ${Math.abs(delta)} line(s) further ${delta > 0 ? "down" : "up"}: read them again before you use their line numbers.` : "";
         return { ok: true, output: draftNote(call.path, what) + moved + shift + note + (await writeWarning(ctx, call.path, text, r.edited)), wrote: call.path };
+      }
+      case "extract_function": {
+        const text = await ctx.sandbox.readFile(call.path);
+        const name = safeFileName(call.path);
+        const r = extractFunction(text, call.path, { from: call.from, to: call.to, first: restoreNeutralized(call.first, text), last: restoreNeutralized(call.last, text), name: call.name });
+        if (!r.ok) return { ok: false, output: r.show ? [`Nothing was changed in ${name}. ${r.why} The file has these lines there now:\n`, { source: `file ${name}`, data: r.show }] : `Nothing was changed in ${name}. ${r.why}` };
+        await ctx.sandbox.writeFile(call.path, r.edited);
+        const names = (list: string[]) => (list.length ? list.map((n) => `\`${n}\``).join(", ") : "nothing");
+        const shift = r.delta ? ` The lines that were after line ${r.to} have moved: read the file again before you use a line number from an earlier read.` : "";
+        return {
+          ok: true,
+          output:
+            draftNote(call.path, `lines ${r.from}-${r.to} moved into a new function`) +
+            ` The new function \`${call.name}\` is at lines ${r.helperFrom}-${r.helperTo}, after \`${r.enclosing}\`, and line ${r.from} now calls it: \`${r.call}\`. Passed in: ${names(r.passIn)}. Given back: ${names(r.giveBack)}.${shift} Read the new function and the call, make the change your task asks for, and run the tests.` +
+            (await writeWarning(ctx, call.path, text, r.edited)),
+          wrote: call.path,
+        };
       }
       case "replace_in_file": {
         const text = await ctx.sandbox.readFile(call.path);

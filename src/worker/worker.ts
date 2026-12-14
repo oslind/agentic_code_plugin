@@ -15,6 +15,7 @@ import { checkToolCall, isSensitivePath } from "../tools/policy";
 import { ToolCall, workerTurnSchema } from "../tools/protocol";
 import { ProjectFiles } from "../tools/sandbox";
 import { lineDiff } from "../changes/lineDiff";
+import { extractFunction, extractLanguage } from "../changes/extract";
 import { isConventionSkill, MAX_LOADED_SKILLS, SkillCatalog, skillIndex, skillText, SKILL_RULE } from "../skills/catalog";
 
 export { isConventionSkill };
@@ -325,6 +326,9 @@ ${toolLines(
     ["replace_in_file", `- {"tool":"replace_in_file","path":${file},"search":"exact old text","replace":"new text"}  (the old text as the file has it, character for character, never a pattern; add "all":true to replace every occurrence, for a rename)`],
     ["replace_lines", `- {"tool":"replace_lines","path":${file},"from":12,"to":14,"first":"the text of line 12","last":"the text of line 14","text":"new lines"}  (puts the new lines in place of lines 12 to 14 as read_file numbers them; "first" and "last" are those two lines' own text, copied from the read, so a wrong line number is caught)`],
     ["insert_lines", `- {"tool":"insert_lines","path":${file},"line":1,"text":"'use strict';"}  (inserts lines before a line number, 1 = the very top; no text to match)`],
+    // Comparison on tomlkit, attempts 17-21: told where a new function goes, sub-agents still wrote it in place of
+    // the lines they were to move. The extension moves them (changes/extract.ts).
+    ["extract_function", `- {"tool":"extract_function","path":${file},"from":30,"to":45,"first":"the text of line 30","last":"the text of line 45","name":"_new_helper"}  (moves lines 30 to 45 of a function into a new function named _new_helper, written after that function, and puts a call to it in their place, passing in and giving back the names they share; Python and JavaScript)`],
     // Only plain check names reach the prompt: a project's settings can name a check anything (F7).
     ["run_check", `- {"tool":"run_check","name":"${checks.find((c) => isPlainCheckName(c.name))?.name ?? "test"}"}  (available: ${checks.filter((c) => isPlainCheckName(c.name)).map((c) => c.name).join(", ") || "none"})`],
     ["run_command", `- {"tool":"run_command","command":${exampleOf(exampleCommand)},"reason":"see whether my change works"}  (runs a command in a terminal the user watches; output comes back to you)`],
@@ -337,7 +341,7 @@ ${toolLines(
 
 Rules:
 - You may only change files matching: ${task.fileScope.join(", ")}
-- Read a file before changing it. Prefer replace_in_file for small edits, and insert_lines to add lines at a known place (such as the top of a file). For a change of several lines (a function's body, a block), use replace_lines with the line numbers read_file showed: you write the new lines and the text of the first and the last old line, never a copy of the whole block.
+- Read a file before changing it. Prefer replace_in_file for small edits, and insert_lines to add lines at a known place (such as the top of a file). For a change of several lines (a function's body, a block), use replace_lines with the line numbers read_file showed: you write the new lines and the text of the first and the last old line, never a copy of the whole block.${tools.has("extract_function") ? " To move lines of a function into a new function of their own, use extract_function: it writes the new function and the call, so you never write a def or function in place of those lines." : ""}
 - Change only what your task asks for. If you notice another bug, do not fix it: name it in your finish summary.
 - Write code the way the project already does: keep its module style (require/module.exports or import/export), naming and formatting. "Import" in a request means to use something from another file, not to switch module styles. Before you create a new code file, read one of the project's existing files next to it to see that style. Tests too: add tests in the style the project's test file already uses, and never switch to another test framework or add a dependency your task does not ask for.
 - Paths are relative to the project root.
@@ -413,7 +417,9 @@ export class Worker {
     this.skills = opts.skills?.forRole(skillRole) ?? [];
     const withSkills = this.skills.length > 0;
     this.role = roleOf(opts.task, opts.readOnly);
-    this.tools = offeredTools(this.role, { askUser: !!opts.askUser, askCoordinator: !!opts.askCoordinator, skills: withSkills });
+    // extract_function for a task on a part of a function the extension can move lines of (changes/extract.ts).
+    const movesLines = !opts.readOnly && (opts.targets ?? []).some((t) => t.within && t.name && extractLanguage(t.path));
+    this.tools = offeredTools(this.role, { askUser: !!opts.askUser, askCoordinator: !!opts.askCoordinator, skills: withSkills, movesLines });
     this.sendSchema = offeredTurnSchema(this.tools);
     const rules = opts.readOnly ? researchPrompt(withSkills, this.tools, opts.exampleCommand) : systemPrompt(opts.task, opts.checks, withSkills, this.tools, this.role, opts.exampleCommand);
     const system = opts.followUp ? `${rules}\n\n${FOLLOW_UP_RULES}` : rules;
@@ -941,6 +947,14 @@ export async function previewChange(call: ToolCall, sandbox: ProjectFiles, max =
     const before = await sandbox.readFile(call.path).catch(() => undefined);
     const text = `Insert before line ${call.line}:\n${realBreaks(restoreNeutralized(call.text, before)).text.split("\n").map((l) => `+ ${l}`).join("\n")}`;
     return cutPreview(text, max);
+  }
+  if (call.tool === "extract_function") {
+    // What the tool will do, worked out the same way (changes/extract.ts). A call it will refuse changes nothing.
+    const before = await sandbox.readFile(call.path).catch(() => undefined);
+    if (before === undefined) return undefined;
+    const r = extractFunction(before, call.path, { from: call.from, to: call.to, first: restoreNeutralized(call.first, before), last: restoreNeutralized(call.last, before), name: call.name });
+    if (!r.ok) return `Lines ${call.from}-${call.to} cannot be moved as this call says, so it will change nothing.`;
+    return cutPreview(`Move lines ${r.from}-${r.to} into a new function:\n${lineDiff(before, r.edited)}`, max);
   }
   if (call.tool === "replace_lines") {
     // What the tool will do, worked out the same way (tools.replaceLines): the lines it will take out, where it

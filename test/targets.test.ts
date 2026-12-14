@@ -149,7 +149,7 @@ describe("a task that is too large", () => {
     expect(big.inside).toBe(" Its functions: `Container.append` lines 18-319 (302 lines, too large as a whole); `Container.add` lines 7-16 (10 lines); `Container.size` lines 322-323 (2 lines).");
     // A function: the way out is a part of it, by the blocks of code directly inside it.
     expect(tooLarge({ id: "t", title: "Shorten", instructions: "Shorten `Container.append`." }, files({ "pkg/container.py": CONTAINER }), room)!.inside).toBe(
-      " Its parts, by the blocks of code directly inside it: lines 19-79 (61 lines); lines 80-139 (60 lines); lines 140-197 (58 lines); lines 198-255 (58 lines); lines 256-313 (58 lines); lines 314-319 (6 lines). A task on it names one of these parts by its lines.",
+      " Its parts, by the blocks of code directly inside it, each with its first line of code: lines 19-79 (61 lines): `step_0 = self.check(value, 0)`; lines 80-139 (60 lines): `step_61 = self.check(value, 61)`; lines 140-197 (58 lines): `step_121 = self.check(value, 121)`; lines 198-255 (58 lines): `step_179 = self.check(value, 179)`; lines 256-313 (58 lines): `step_237 = self.check(value, 237)`; lines 314-319 (6 lines): `step_295 = self.check(value, 295)`. A task on it names one of these parts by its lines; a change that is in none of them goes in no task on it.",
     );
   });
 
@@ -194,7 +194,7 @@ describe("a task that is too large", () => {
     expect(parts.every((p) => !p.tooLarge)).toBe(true);
     const big = tooLarge({ id: "t", title: "Split", instructions: "Split `Parser.parse_value` in pkg/parser.py." }, files({ "pkg/parser.py": parse }), room, true)!;
     expect(big.inside).toBe(
-      " Its parts, by the blocks of code directly inside it: lines 3-5 (3 lines); lines 7-46 (40 lines, inside the block at line 6); lines 48-87 (40 lines, inside the block at line 47); lines 89-135 (47 lines, inside the block at line 88); lines 136-181 (46 lines, inside the block at line 88); lines 182-182 (1 line). A task on it names one of these parts by its lines.",
+      " Its parts, by the blocks of code directly inside it, each with its first line of code: lines 3-5 (3 lines): `value = self.start(`; lines 7-46 (40 lines, inside `if c == 'a':` at line 6): `value = self.a_step_0(value, 0)`; lines 48-87 (40 lines, inside `elif c == 'b':` at line 47): `value = self.b_step_0(value, 0)`; lines 89-135 (47 lines, inside `elif c == 'c':` at line 88): `value = self.first(value)`; lines 136-181 (46 lines, inside `elif c == 'c':` at line 88): `while value:`; lines 182-182 (1 line): `return value`. A task on it names one of these parts by its lines; a change that is in none of them goes in no task on it.",
     );
     // A part named by its lines is what the sub-agent is given, and it fits.
     const part = targetsOf("Extract lines 136-181 of `Parser.parse_value` in pkg/parser.py into a method.", files({ "pkg/parser.py": parse }), room);
@@ -757,6 +757,34 @@ describe("a sub-agent and the place its task is about", () => {
 // Comparison on tomlkit, attempt 20: item()'s part 216-251 ended at `return val` inside the dict branch, with
 // `elif isinstance(value, (list, tuple))` on line 252, and _parse_value's 484-517 ended before `elif c in
 // string.digits`; their sub-agents ran out of turns twice each on SyntaxErrors and IndentationErrors.
+describe("parts of branches four blocks deep (comparison attempt 21)", () => {
+  // As tomlkit's Container.append: its branch at line 348 is four blocks in, and was listed "too large as a whole".
+  const steps = (n: number, pad: string, tag: string) => Array.from({ length: n }, (_, i) => `${pad}value = self.${tag}_step_${i}(value, ${i})`);
+  const text = [
+    "class C:", // 1
+    "    def append(self, key, item, value):", // 2
+    "        if key:", // 3
+    "            if item:", // 4
+    "                if item.a:", // 5
+    "                    if item.b:", // 6
+    ...steps(40, "                        ", "b"), // 7-46
+    "                    else:", // 47
+    ...steps(40, "                        ", "c"), // 48-87
+    "        return self", // 88
+    "",
+  ].join("\n");
+
+  it("splits them by their branches, so that no part is too large", () => {
+    const parts = partsOf(text.split("\n"), 2, 88, 1000);
+    expect(parts.some((p) => p.tooLarge)).toBe(false);
+    // Inside the branches of `if item.b:`, four blocks in, and the last line on its own.
+    expect(parts.slice(0, -1).every((p) => (p.block === 6 && p.from >= 7 && p.to <= 46) || (p.block === 47 && p.from >= 48 && p.to <= 87))).toBe(true);
+    expect(parts.filter((p) => p.block === 6)[0]!.from).toBe(7);
+    expect(parts.filter((p) => p.block === 47).at(-1)!.to).toBe(87);
+    expect(parts.at(-1)).toMatchObject({ from: 88, to: 88 });
+  });
+});
+
 describe("parts never cut a branch of an if or a try (comparison attempt 20)", () => {
   const room = targetRoom(8192);
   const step = (indent: string, n: number, tag: string) => Array.from({ length: n }, (_, i) => `${indent}out.append(self.${tag}_{i}(value, ${i}))`.replace("{i}", String(i)));
@@ -807,7 +835,7 @@ describe("parts never cut a branch of an if or a try (comparison attempt 20)", (
 
   it("is what the size send-back offers for a Python file", () => {
     const big = tooLarge({ id: "t", title: "Split", instructions: "Split `Parser.parse_value` in pkg/parser.py." }, files({ "pkg/parser.py": VALUE }), room, true)!;
-    expect(big.inside).toMatch(/lines 10-39 \(30 lines, inside the block at line 6\); lines 41-70 \(30 lines, inside the block at line 40\)/);
+    expect(big.inside).toMatch(/lines 10-39 \(30 lines, inside `elif c in '\+-' or self\.peek\(4\) in \{` at line 6\): `out\.append\(self\.num_0\(value, 0\)\)`; lines 41-70 \(30 lines, inside `elif c == 'd':` at line 40\)/);
     expect(big.inside).not.toMatch(/lines 7-/);
   });
 
