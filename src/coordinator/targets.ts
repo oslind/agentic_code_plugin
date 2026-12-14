@@ -229,7 +229,7 @@ const indentOf = (line: string) => line.length - line.trimStart().length;
  * never from what the code says. Comparison on tomlkit, attempt 17: `Parser._parse_table`'s signature runs over
  * three lines, and its second line, indented like the body, was counted as the body's first statement.
  */
-function freeLines(lines: readonly string[], from: number, to: number): Set<number> {
+function freeLines(lines: readonly string[], from: number, to: number, bracesGroup = false): Set<number> {
   const free = new Set<number>();
   let open = 0;
   let long: string | undefined;
@@ -258,21 +258,37 @@ function freeLines(lines: readonly string[], from: number, to: number): Set<numb
         let j = k + 1;
         while (j < l.length && l[j] !== c) j += l[j] === "\\" ? 2 : 1;
         k = j;
-      } else if (c === "(" || c === "[") open++;
-      else if (c === ")" || c === "]") open = Math.max(0, open - 1);
+      } else if (c === "(" || c === "[" || (bracesGroup && c === "{")) open++;
+      else if (c === ")" || c === "]" || (bracesGroup && c === "}")) open = Math.max(0, open - 1);
     }
   }
   return free;
 }
 
 /**
+ * Whether a `{` in the file opens a group of values that can run over lines, like a bracket, and not a block of code:
+ * in Python a dict or set literal (comparison on tomlkit, attempt 20: `Parser._parse_value`'s branch at line 500 has
+ * a set over lines 500-507, and its lines inside were taken for the branch's statements).
+ */
+export function bracesGroupIn(path: string): boolean {
+  return /\.pyi?$/i.test(path);
+}
+
+/**
+ * A line that goes on with the compound statement before it at the same indent: another branch of an `if`, or the
+ * handler or last part of a `try` ("elif", "else", "except", "finally", "catch", also after a closing bracket).
+ */
+const CLAUSE = /^\s*(?:[)\]}]\s*)?(?:elif\b|else\b|except\b|finally\b|catch\s*[({])/;
+
+/**
  * Where the statements directly inside a function or block begin: lines indented as far as its body's first
  * statement, that do not go on with the line before (open brackets, a long string, a line that starts with a
- * closing bracket). Its first line, a signature on more lines and, with `top`, a docstring are not among them.
+ * closing bracket, another branch or handler of the statement before, the line after a decorator). Its first line,
+ * a signature on more lines and, with `top`, a docstring are not among them.
  */
-function statementStarts(lines: readonly string[], from: number, to: number, top: boolean): number[] {
+function statementStarts(lines: readonly string[], from: number, to: number, top: boolean, bracesGroup = false): number[] {
   const head = indentOf(lines[from - 1] ?? "");
-  const free = freeLines(lines, from, to);
+  const free = freeLines(lines, from, to, bracesGroup);
   let body = -1;
   for (let i = from + 1; i <= to; i++) {
     const l = lines[i - 1] ?? "";
@@ -282,15 +298,17 @@ function statementStarts(lines: readonly string[], from: number, to: number, top
   const starts: number[] = [];
   for (let i = from + 1; i <= to; i++) {
     const l = lines[i - 1] ?? "";
-    if (free.has(i) && l.trim() && indentOf(l) === body && !/^\s*[)\]}]/.test(l)) starts.push(i);
+    if (!free.has(i) || !l.trim() || indentOf(l) !== body || /^\s*[)\]}]/.test(l) || CLAUSE.test(l)) continue;
+    if (starts.length && /^\s*@/.test(lines[starts[starts.length - 1]! - 1] ?? "") && /^\s*@/.test(lines[i - 2] ?? "")) continue;
+    starts.push(i);
   }
   if (top && starts.length > 1 && /^\s*[rRbBuUfF]?(?:"""|'''|"|')/.test(lines[starts[0]! - 1] ?? "")) starts.shift();
   return starts;
 }
 
 /** The first line of a function's body that a part can begin with: after its signature and docstring. */
-export function firstStatement(lines: readonly string[], from: number, to: number): number | undefined {
-  return statementStarts(lines, from, to, true)[0];
+export function firstStatement(lines: readonly string[], from: number, to: number, bracesGroup = false): number | undefined {
+  return statementStarts(lines, from, to, true, bracesGroup)[0];
 }
 
 /**
@@ -306,8 +324,11 @@ export function firstStatement(lines: readonly string[], from: number, to: numbe
  * "a task on it names the lines of one part", the planner gave all three back whole: it had never seen inside them,
  * so it had no part to name. All three failed.
  */
-export function partsOf(lines: readonly string[], from: number, to: number, room: number, depth = 0): Part[] {
-  const starts = statementStarts(lines, from, to, depth === 0);
+export function partsOf(lines: readonly string[], from: number, to: number, room: number, depth = 0, bracesGroup = false): Part[] {
+  // The closing bracket of the function or block itself (and blank lines before it) is in no part.
+  const head = indentOf(lines[from - 1] ?? "");
+  while (to > from && (!(lines[to - 1] ?? "").trim() || (/^\s*[)\]}]/.test(lines[to - 1] ?? "") && indentOf(lines[to - 1] ?? "") <= head))) to--;
+  const starts = statementStarts(lines, from, to, depth === 0, bracesGroup);
   if (!starts.length) return [];
   const tokensOf = (a: number, b: number) => shownTokens(lines.slice(a - 1, b).reduce((n, l) => n + l.length + 1, 0), b - a + 1);
   const out: Part[] = [];
@@ -325,12 +346,38 @@ export function partsOf(lines: readonly string[], from: number, to: number, room
       open = { from: a, to: b };
       continue;
     }
-    // One statement too large on its own: its own blocks, one level further in.
-    const inner = depth + 1 < PART_DEPTH && b > a ? partsOf(lines, a, b, room, depth + 1) : [];
-    if (inner.length > 1) out.push(...inner.map((p) => ({ ...p, block: p.block ?? a })));
+    // One statement too large on its own: its own blocks, one level further in. A statement with branches or
+    // handlers is split in each of them, never across one: lines that end inside an if's branch and go on with the
+    // next "elif" cannot move into a function (comparison on tomlkit, attempt 20: item()'s part 216-251 and
+    // _parse_value's 484-517 ended before an "elif", and all their sub-agents ran out of turns on SyntaxErrors).
+    const branches = clausesOf(lines, a, b, bracesGroup);
+    const inner =
+      depth + 1 < PART_DEPTH && b > a
+        ? branches.length > 1
+          ? branches
+              .flatMap((c, i) => partsOf(lines, c, i + 1 < branches.length ? branches[i + 1]! - 1 : b, room, depth + 1, bracesGroup).map((p) => ({ ...p, block: p.block ?? c })))
+              .filter((p) => p.to - p.from + 1 >= MIN_BRANCH_PART)
+          : partsOf(lines, a, b, room, depth + 1, bracesGroup)
+        : [];
+    if (inner.length > 1 || (branches.length > 1 && inner.length === 1)) out.push(...inner.map((p) => ({ ...p, block: p.block ?? a })));
     else out.push({ from: a, to: b, tooLarge: true });
   }
   if (open) out.push(open);
+  return out;
+}
+
+/** Fewest lines a part inside one branch of a statement has to be worth its own task: a one-line branch stays. */
+const MIN_BRANCH_PART = 3;
+
+/** Where the branches or handlers of the statement at `from` begin, its own first line first: one entry when it has none. */
+function clausesOf(lines: readonly string[], from: number, to: number, bracesGroup = false): number[] {
+  const head = indentOf(lines[from - 1] ?? "");
+  const free = freeLines(lines, from, to, bracesGroup);
+  const out = [from];
+  for (let i = from + 1; i <= to; i++) {
+    const l = lines[i - 1] ?? "";
+    if (free.has(i) && indentOf(l) === head && CLAUSE.test(l)) out.push(i);
+  }
   return out;
 }
 
@@ -342,7 +389,7 @@ function insideOf(t: Target, text: string, room: number): string {
   // A function is split by its own blocks (a small helper defined inside it is one of them); a class or a file by
   // its functions.
   if (t.kind === "function") {
-    const parts = partsOf(lines, t.from, t.to, room);
+    const parts = partsOf(lines, t.from, t.to, room, 0, bracesGroupIn(t.path));
     if (parts.length > 1) {
       const shown = parts.slice(0, MAX_PARTS).map((p) => `lines ${p.from}-${p.to} (${count(span(p))} line${span(p) === 1 ? "" : "s"}${p.tooLarge ? ", too large as a whole" : ""}${p.block !== undefined && p.block !== p.from ? `, inside the block at line ${p.block}` : ""})`);
       return ` Its parts, by the blocks of code directly inside it: ${shown.join("; ")}${parts.length > MAX_PARTS ? `; and ${parts.length - MAX_PARTS} more` : ""}. A task on it names one of these parts by its lines.`;
@@ -583,7 +630,7 @@ export function partNote(t: Target, text: string): string | undefined {
   if (!decl) return undefined;
   const indent = (l: string | undefined) => /^[ \t]*/.exec(l ?? "")![0].replace(/\t/g, "    ").length;
   // Lines given from the function's own first line on: the part begins with its body, the rest stays.
-  const body = firstStatement(lines, decl.line, decl.end) ?? decl.line + 1;
+  const body = firstStatement(lines, decl.line, decl.end, bracesGroupIn(t.path)) ?? decl.line + 1;
   const from = Math.max(t.from, body);
   if (from > t.to) return undefined;
   const firstCode = lines.slice(from - 1, t.to).find((l) => l.trim()) ?? "";

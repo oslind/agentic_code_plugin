@@ -13,7 +13,7 @@ import { estimateTokens, resetTokenCounts } from "../src/context/budget";
 import { Orchestrator } from "../src/coordinator/orchestrator";
 import { Plan, putBackKeptTasks } from "../src/coordinator/plan";
 import { planRequest, planSizedMessage } from "../src/coordinator/planner";
-import { oversizedTasks, partNote, partsOf, roomLines, sizeFeedback, sizeNote, targetLine, targetRoom, targetsOf, tooLarge } from "../src/coordinator/targets";
+import { bracesGroupIn, oversizedTasks, partNote, partsOf, roomLines, sizeFeedback, sizeNote, targetLine, targetRoom, targetsOf, tooLarge } from "../src/coordinator/targets";
 import { callStructured } from "../src/llm/structured";
 import { ChatRequest, ModelProvider } from "../src/providers/types";
 import { TaskStore } from "../src/state/taskStore";
@@ -179,11 +179,14 @@ describe("a task that is too large", () => {
     const room = targetRoom(8192);
     const lines = parse.split("\n");
     const parts = partsOf(lines, 2, 182, room);
-    // The branches that fit go together; the long one is split by the two loops inside it. The function's own first
-    // line and a block's own first line stay out of every part: they cannot be moved into a helper.
+    // The if/elif statement is too large as a whole, so it is split inside each branch, never across one: a part
+    // that ended inside the "if" and went on to the "elif" could not be moved into a helper (attempt 20). The long
+    // branch is split by the two loops inside it. The function's own first line and a block's own first line stay
+    // out of every part.
     expect(parts.map((p) => [p.from, p.to, p.block ?? 0])).toEqual([
-      [3, 46, 0],
-      [47, 87, 0],
+      [3, 5, 0],
+      [7, 46, 6],
+      [48, 87, 47],
       [89, 135, 88],
       [136, 181, 88],
       [182, 182, 0],
@@ -191,7 +194,7 @@ describe("a task that is too large", () => {
     expect(parts.every((p) => !p.tooLarge)).toBe(true);
     const big = tooLarge({ id: "t", title: "Split", instructions: "Split `Parser.parse_value` in pkg/parser.py." }, files({ "pkg/parser.py": parse }), room, true)!;
     expect(big.inside).toBe(
-      " Its parts, by the blocks of code directly inside it: lines 3-46 (44 lines); lines 47-87 (41 lines); lines 89-135 (47 lines, inside the block at line 88); lines 136-181 (46 lines, inside the block at line 88); lines 182-182 (1 line). A task on it names one of these parts by its lines.",
+      " Its parts, by the blocks of code directly inside it: lines 3-5 (3 lines); lines 7-46 (40 lines, inside the block at line 6); lines 48-87 (40 lines, inside the block at line 47); lines 89-135 (47 lines, inside the block at line 88); lines 136-181 (46 lines, inside the block at line 88); lines 182-182 (1 line). A task on it names one of these parts by its lines.",
     );
     // A part named by its lines is what the sub-agent is given, and it fits.
     const part = targetsOf("Extract lines 136-181 of `Parser.parse_value` in pkg/parser.py into a method.", files({ "pkg/parser.py": parse }), room);
@@ -748,5 +751,91 @@ describe("a sub-agent and the place its task is about", () => {
     expect(eventToEntry(events[0]!, (await store.load(run.id)).tasks)!.text).toBe(
       "Checked by rule: `Container.append` in pkg/container.py is 302 lines, more than I can have in front of me at once in this context window (about 60 lines). I was told to make one small, complete change there and to say what is left.",
     );
+  });
+});
+
+// Comparison on tomlkit, attempt 20: item()'s part 216-251 ended at `return val` inside the dict branch, with
+// `elif isinstance(value, (list, tuple))` on line 252, and _parse_value's 484-517 ended before `elif c in
+// string.digits`; their sub-agents ran out of turns twice each on SyntaxErrors and IndentationErrors.
+describe("parts never cut a branch of an if or a try (comparison attempt 20)", () => {
+  const room = targetRoom(8192);
+  const step = (indent: string, n: number, tag: string) => Array.from({ length: n }, (_, i) => `${indent}out.append(self.${tag}_{i}(value, ${i}))`.replace("{i}", String(i)));
+  const VALUE = [
+    "class Parser:", // 1
+    "    def parse_value(self, c):", // 2
+    "        out = []", // 3
+    "        if c == 'a':", // 4
+    "            return 1", // 5: a one-line branch is no part of its own
+    "        elif c in '+-' or self.peek(4) in {", // 6: a set over lines in the branch's own first line
+    "            '+inf',", // 7
+    "            '-inf',", // 8
+    "        }:", // 9
+    ...step("            ", 30, "num"), // 10-39
+    "        elif c == 'd':", // 40
+    ...step("            ", 30, "digit"), // 41-70
+    "        else:", // 71
+    "            raise ValueError(c)", // 72
+    "        try:", // 73
+    ...step("            ", 30, "try"), // 74-103
+    "        except KeyError:", // 104
+    ...step("            ", 30, "handle"), // 105-134
+    "        @staticmethod", // 135
+    "        def helper():", // 136: a decorator and its function are one statement
+    "            return 2", // 137
+    "        return out", // 138
+    "",
+  ].join("\n");
+  const parts = () => partsOf(VALUE.split("\n"), 2, 138, room, 0, true);
+
+  it("splits an if/elif/else by its branches and a try by its handlers, each part inside one of them", () => {
+    expect(parts().map((p) => [p.from, p.to, p.block ?? 0])).toEqual([
+      [3, 3, 0],
+      [10, 39, 6],
+      [41, 70, 40],
+      [74, 103, 73],
+      [105, 134, 104],
+      [135, 138, 0],
+    ]);
+  });
+
+  it("reads a set or dict over lines in Python as one group, and not in a language whose braces are blocks", () => {
+    expect(bracesGroupIn("tomlkit/parser.py")).toBe(true);
+    expect(bracesGroupIn("src/a.ts")).toBe(false);
+    // Without the Python reading, the set's lines are taken for the branch's statements, as in attempt 20 (501-517).
+    expect(partsOf(VALUE.split("\n"), 2, 138, room).find((p) => p.block === 6)!.from).toBe(7);
+  });
+
+  it("is what the size send-back offers for a Python file", () => {
+    const big = tooLarge({ id: "t", title: "Split", instructions: "Split `Parser.parse_value` in pkg/parser.py." }, files({ "pkg/parser.py": VALUE }), room, true)!;
+    expect(big.inside).toMatch(/lines 10-39 \(30 lines, inside the block at line 6\); lines 41-70 \(30 lines, inside the block at line 40\)/);
+    expect(big.inside).not.toMatch(/lines 7-/);
+  });
+
+  it("keeps a brace language's else and catch with their statement", () => {
+    const js = [
+      "function parse(c) {", // 1
+      "  let out = [];", // 2
+      "  if (c === 'a') {", // 3
+      ...step("    ", 40, "a").map((l) => `${l};`), // 4-43
+      "  } else if (c === 'b') {", // 44
+      ...step("    ", 40, "b").map((l) => `${l};`), // 45-84
+      "  }", // 85
+      "  try {", // 86
+      ...step("    ", 40, "t").map((l) => `${l};`), // 87-126
+      "  } catch (e) {", // 127
+      ...step("    ", 40, "h").map((l) => `${l};`), // 128-167
+      "  }", // 168
+      "  return out;", // 169
+      "}", // 170
+    ];
+    // The closing brace of a block or of the function is in no part: it goes with the line that opened it.
+    expect(partsOf(js, 1, 170, room).map((p) => [p.from, p.to, p.block ?? 0])).toEqual([
+      [2, 2, 0],
+      [4, 43, 3],
+      [45, 84, 44],
+      [87, 126, 86],
+      [128, 167, 127],
+      [169, 169, 0],
+    ]);
   });
 });
