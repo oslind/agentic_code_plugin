@@ -12,6 +12,7 @@ import { codeRate, HEAD_SHARE, PREPARE_SHARE, stepReplyReserve } from "../contex
 import { CODE_FILE, Declaration, declarationsOf, isTestPath } from "../context/facts";
 import { safeFileName } from "../context/untrusted";
 import { namesNotInFiles } from "../chat/survey";
+import { lineMatches } from "../changes/merge";
 import { isSecretPath } from "../tools/policy";
 import { ProjectFiles } from "../tools/sandbox";
 
@@ -29,6 +30,11 @@ export interface Target {
   tokens: number;
   /** A part of a function or class that the task gave by its lines: the lines of the whole of it. */
   within?: { from: number; to: number };
+  /**
+   * The lines the task's text gives, when they are not `from`-`to`: they were this part of the function in the file
+   * as it was before this run's earlier drafts changed it (targetsOf, `runStart`).
+   */
+  planned?: { from: number; to: number };
   /** The whole file: the task names nothing in it that it has. */
   whole?: boolean;
   /**
@@ -140,12 +146,17 @@ function named(declarations: Declaration[], said: Mention[]): Declaration[] {
  */
 function rangesIn(text: string, bare = false): { from: number; to: number }[] {
   const out: { from: number; to: number }[] = [];
-  const worded = /\blines?\s+(\d{1,6})\s*(?:-|–|—|to|through)\s*(\d{1,6})\b|\bL(\d{1,6})\s*-\s*L?(\d{1,6})\b/gi;
-  const loose = /\blines?\s+(\d{1,6})\s*(?:-|–|—|to|through)\s*(\d{1,6})\b|\bL(\d{1,6})\s*-\s*L?(\d{1,6})\b|\((\d{1,6})\s*(?:-|–|—)\s*(\d{1,6})\)/gi;
-  for (const m of text.matchAll(bare ? loose : worded)) {
-    const from = Number(m[1] ?? m[3] ?? m[5]);
-    const to = Number(m[2] ?? m[4] ?? m[6]);
+  // "lines 526-576, 577-591 and 593-597": every range of the list, not the first only (comparison on tomlkit,
+  // attempt 22: a task on three parts of `Parser._parse_value` was measured, and told about, as its first part).
+  const more = "((?:\\s*(?:,|;|and|&)\\s*\\d{1,6}\\s*(?:-|–|—)\\s*\\d{1,6}\\b)*)";
+  const worded = new RegExp(`\\blines?\\s+(\\d{1,6})\\s*(?:-|–|—|to|through)\\s*(\\d{1,6})\\b${more}|\\bL(\\d{1,6})\\s*-\\s*L?(\\d{1,6})\\b`, "gi");
+  const loose = new RegExp(`${worded.source}|\\((\\d{1,6})\\s*(?:-|–|—)\\s*(\\d{1,6})\\)`, "gi");
+  const add = (from: number, to: number) => {
     if (from >= 1 && to >= from && !out.some((r) => r.from === from && r.to === to)) out.push({ from, to });
+  };
+  for (const m of text.matchAll(bare ? loose : worded)) {
+    add(Number(m[1] ?? m[4] ?? m[6]), Number(m[2] ?? m[5] ?? m[7]));
+    for (const n of (m[3] ?? "").matchAll(/(\d{1,6})\s*(?:-|–|—)\s*(\d{1,6})/g)) add(Number(n[1]), Number(n[2]));
   }
   return out.sort((a, b) => a.from - b.from);
 }
@@ -164,7 +175,7 @@ function leadIn(lines: string[], line: number): number {
  * unless the task has one code file and gives lines in it. Counted from the files; the text only says where to look.
  * Each place counts alone, never their sum: a sub-agent works through several one after the other.
  */
-export function targetsOf(taskText: string, files: ReadonlyMap<string, string>, room: number): Target[] {
+export function targetsOf(taskText: string, files: ReadonlyMap<string, string>, room: number, runStart?: ReadonlyMap<string, string>): Target[] {
   const said = mentions(taskText);
   const ranges = rangesIn(taskText);
   const looseRanges = rangesIn(taskText, true);
@@ -183,8 +194,8 @@ export function targetsOf(taskText: string, files: ReadonlyMap<string, string>, 
       for (const d of found) {
         const from = leadIn(lines, d.line);
         const all = make(from, d.end, { name: d.name, kind: d.kind });
-        const parts = all.tokens > room ? looseRanges.filter((r) => r.from >= from && r.to <= d.end && r.to - r.from < d.end - from) : [];
-        if (parts.length) for (const r of parts) out.push(make(r.from, r.to, { name: d.name, kind: d.kind, within: { from, to: d.end } }));
+        const parts = all.tokens > room ? looseRanges.flatMap((r) => partNow(r, d, from, lines, path, room, runStart?.get(path))) : [];
+        if (parts.length) for (const r of parts) out.push(make(r.from, r.to, { name: d.name, kind: d.kind, within: { from, to: d.end }, ...(r.planned ? { planned: r.planned } : {}) }));
         else out.push(all);
       }
       continue;
@@ -194,6 +205,37 @@ export function targetsOf(taskText: string, files: ReadonlyMap<string, string>, 
     else out.push(make(1, lines.length, { whole: true, sized: !adds && !isTestPath(path) }));
   }
   return out.sort((a, b) => a.path.localeCompare(b.path) || a.from - b.from).slice(0, MAX_TARGETS);
+}
+
+/**
+ * Where lines `r` that a task gives inside the function `d` (from line `from`) are now. Lines that are not one of its
+ * parts as they are listed now, but were one of them in `before` (the file before this run's drafts changed it),
+ * are followed to the lines they are now: the part listed now that holds most of them. Lines that are neither, and
+ * lie inside the function, stay as the task gives them; lines outside it are no part.
+ *
+ * Comparison on tomlkit, attempt 22: tasks on later parts of `Parser._parse_value` and `Container.append`, and a
+ * fix-up task on `Parser._parse_table`, gave each part's lines from the listing made before any change; earlier
+ * drafts had moved them by 2 to 4 lines, extract_function refused the lines as not whole statements, and one
+ * sub-agent sent the same refused lines 25 times.
+ */
+function partNow(r: { from: number; to: number }, d: Declaration, from: number, lines: readonly string[], path: string, room: number, before: string | undefined): { from: number; to: number; planned?: { from: number; to: number } }[] {
+  const inside = r.from >= from && r.to <= d.end && r.to - r.from < d.end - from;
+  const braces = bracesGroupIn(path);
+  const listed = partsOf(lines, from, d.end, room, 0, braces);
+  if (listed.some((p) => p.from === r.from && p.to === r.to) || before === undefined) return inside ? [r] : [];
+  const old = before.split("\n");
+  const was = declarationsOf(before)
+    .filter((o) => o.name === d.name)
+    .sort((a, b) => b.end - b.line - (a.end - a.line))[0];
+  if (!was || !partsOf(old, leadIn(old, was.line), was.end, room, 0, braces).some((p) => p.from === r.from && p.to === r.to)) return inside ? [r] : [];
+  // Each line of the part as it was, to where that line is now (the lines both texts share, in order).
+  const now = new Map(lineMatches(old, lines).map(([a, b]) => [a + 1, b + 1]));
+  const moved = [...Array(r.to - r.from + 1).keys()].map((k) => now.get(r.from + k)).filter((n): n is number => n !== undefined && n >= from && n <= d.end);
+  const held = (p: { from: number; to: number }) => moved.filter((n) => n >= p.from && n <= p.to).length;
+  const best = [...listed].sort((a, b) => held(b) - held(a) || a.from - b.from)[0];
+  // Most of the lines are in that part, and they are most of it: the same part, with the lines it has now.
+  if (best && held(best) * 2 > moved.length && held(best) * 2 > span(best)) return best.from === r.from && best.to === r.to ? [r] : [{ from: best.from, to: best.to, planned: { from: r.from, to: r.to } }];
+  return inside ? [r] : [];
 }
 
 const count = (n: number) => n.toLocaleString("en-US");
@@ -444,8 +486,8 @@ export interface TooLarge {
  * of it. Each place counts alone: a sub-agent works through several one after the other. `forPlan` leaves out
  * what a new plan could not make smaller: a file the task only adds to.
  */
-export function tooLarge(task: { id: string; title: string; instructions: string }, files: ReadonlyMap<string, string>, room: number, forPlan = false): TooLarge | undefined {
-  const targets = targetsOf(`${task.title}\n${task.instructions}`, files, room);
+export function tooLarge(task: { id: string; title: string; instructions: string }, files: ReadonlyMap<string, string>, room: number, forPlan = false, runStart?: ReadonlyMap<string, string>): TooLarge | undefined {
+  const targets = targetsOf(`${task.title}\n${task.instructions}`, files, room, runStart);
   const over = targets.filter((t) => t.tokens > room && (!forPlan || t.sized)).sort((a, b) => b.tokens - a.tokens);
   if (!over.length) return undefined;
   const fact = `${over.slice(0, 2).map(targetLine).join("; ")}${over.length > 2 ? `; and ${over.length - 2} more place(s) that large` : ""}`;
@@ -669,31 +711,41 @@ export function partNote(t: Target, text: string, move?: PartMove): string | und
   const list = (names: string[]) => (names.length ? `${names.slice(0, MAX_SHARED).map((n) => `\`${n}\``).join(", ")}${names.length > MAX_SHARED ? ` and ${names.length - MAX_SHARED} more` : ""}` : "none found");
   const path = safeFileName(t.path);
   const head = [
-    `Checked by rule: lines ${t.from}-${t.to} are a part of \`${t.name}\` (lines ${decl.line}-${decl.end} of ${path}), whose first line is indented ${decl.indent} spaces.`,
+    ...(t.planned
+      ? [`Checked by rule: your task gives lines ${t.planned.from}-${t.planned.to} of \`${t.name}\`, as ${path} was before earlier drafts of this run changed it; the same lines are ${t.from}-${t.to} now, and every line number here is as the file is now.`]
+      : []),
+    `${t.planned ? "Lines" : "Checked by rule: lines"} ${t.from}-${t.to} are a part of \`${t.name}\` (lines ${decl.line}-${decl.end} of ${path}), whose first line is indented ${decl.indent} spaces.`,
     ...(from > t.from ? [`Its body begins at line ${body}: the lines above it (its first line${body - decl.line > 1 ? ", its signature and docstring" : ""}) stay where they are, and the part to move is lines ${from}-${t.to}.`] : []),
   ];
   // The extension's own extract_function, tried on these lines before the sub-agent starts: what one call would
   // do, or why it would refuse (comparison on tomlkit, attempts 17-21: told how, sub-agents still wrote the new
   // function in place of the lines).
-  if (move?.ok) {
+  // The call that moves lines `m`, and what it does, as one sentence.
+  const moving = (m: MoveOf) => {
     // Invisible and line-separator characters as JSON escapes: the call reads the same, the note shows no hidden text.
-    const call = JSON.stringify({ tool: "extract_function", path: t.path, from: move.from, to: move.to, first: (lines[move.from - 1] ?? "").trim(), last: (lines[move.to - 1] ?? "").trim(), name: "NAME" })
+    const call = JSON.stringify({ tool: "extract_function", path: t.path, from: m.from, to: m.to, first: (lines[m.from - 1] ?? "").trim(), last: (lines[m.to - 1] ?? "").trim(), name: "NAME" })
       .replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => [...Array(c.length).keys()].map((i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""))
       .replace('"NAME"', '"<a name that says what they do>"');
-    const shares = [move.passIn.length ? `passing in ${list(move.passIn)}` : "", move.giveBack.length ? `setting ${list(move.giveBack)} from what it gives back` : "", /^return\b/.test(move.call) ? "returning what it returns" : ""].filter(Boolean);
+    const shares = [m.passIn.length ? `passing in ${list(m.passIn)}` : "", m.giveBack.length ? `setting ${list(m.giveBack)} from what it gives back` : "", /^return\b/.test(m.call) ? "returning what it returns" : ""].filter(Boolean);
+    return `It writes the new function after \`${t.name}\` and puts a call in their place${shares.length ? `, ${shares.join(" and ")}` : ""}. To move them, call: ${call}`;
+  };
+  if (move?.ok) {
     return [
       ...head,
-      `Tried by the same rule as the extract_function tool: it can move lines ${move.from}-${move.to} into a new function as they are. It writes the new function after \`${t.name}\` and puts a call in their place${shares.length ? `, ${shares.join(" and ")}` : ""}. To move them, call: ${call}`,
+      `Tried by the same rule as the extract_function tool: it can move lines ${move.from}-${move.to} into a new function as they are. ${moving(move)}`,
       `Then read the new function (its line numbers are new) and make there any further change your task asks for. Do not write the new function yourself.`,
     ].join(" ");
   }
   if (move) {
-    // Refused: what the tool would say, and the two ways on. A new function written by hand in place of the lines
-    // is what failed in attempts 17-21.
+    // Refused: what the tool would say, and the longest lines inside that it can move (comparison on tomlkit, attempt
+    // 22: a refusal that named the first small block got exactly that block moved, two lines of 32). A new function
+    // written by hand in place of the lines is what failed in attempts 17-21.
     return [
       ...head,
-      `Tried by the same rule as the extract_function tool, these lines cannot be moved into a new function as they are: ${move.why}`,
-      `To move lines, call extract_function on lines it can move (it says which, above, when it found some), one block at a time; it writes the new function and the call. Otherwise make your change in place, without a new function. Do not write a new function in place of these lines yourself.`,
+      `Tried by the same rule as the extract_function tool, lines ${from}-${t.to} cannot be moved into a new function as they are: ${move.why}`,
+      move.inside
+        ? `The longest lines inside them that it can move as they are: lines ${move.inside.from}-${move.inside.to}. ${moving(move.inside)} Then read the new function and the lines left around the call (their line numbers are new), and make in place any further change your task asks for. Do not write a new function in place of these lines yourself.`
+        : `It found no lines inside them that it can move as they are. Make your change in place, without a new function. Do not write a new function in place of these lines yourself.`,
     ].join(" ");
   }
   const firstCode = lines.slice(from - 1, t.to).find((l) => l.trim()) ?? "";
@@ -733,7 +785,16 @@ export function partNote(t: Target, text: string, move?: PartMove): string | und
 }
 
 /** What extract_function would do with a part's lines as they are now (changes/extract.ts), or why it would refuse. */
-export type PartMove = { ok: true; from: number; to: number; call: string; passIn: string[]; giveBack: string[] } | { ok: false; why: string };
+export type PartMove = ({ ok: true } & MoveOf) | { ok: false; why: string; inside?: MoveOf };
+
+/** Lines extract_function can move as they are, the call that stands in their place, and what it passes and gives back. */
+export interface MoveOf {
+  from: number;
+  to: number;
+  call: string;
+  passIn: string[];
+  giveBack: string[];
+}
 
 /** What a sub-agent is told when its task is still larger than it can have in front of it. A counted fact and how to work with it. */
 export function sizeNote(found: TooLarge, contextWindow: number, shown: boolean): string {

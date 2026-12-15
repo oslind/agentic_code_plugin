@@ -274,15 +274,24 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
         const text = await ctx.sandbox.readFile(call.path);
         const name = safeFileName(call.path);
         const r = extractFunction(text, call.path, { from: call.from, to: call.to, first: restoreNeutralized(call.first, text), last: restoreNeutralized(call.last, text), name: call.name });
-        if (!r.ok) return { ok: false, output: r.show ? [`Nothing was changed in ${name}. ${r.why} The file has these lines there now:\n`, { source: `file ${name}`, data: r.show }] : `Nothing was changed in ${name}. ${r.why}` };
-        await ctx.sandbox.writeFile(call.path, r.edited);
         const names = (list: string[]) => (list.length ? list.map((n) => `\`${n}\``).join(", ") : "nothing");
+        if (!r.ok) {
+          // The longest lines inside that it can move, as numbers and a fenced read of them: never the same refused call again.
+          const inside = r.inside
+            ? ` The longest lines inside them that it can move as they are: lines ${r.inside.from}-${r.inside.to}, shown below (passed in: ${names(r.inside.passIn)}; given back: ${names(r.inside.giveBack)}). To move those, call extract_function with from ${r.inside.from}, to ${r.inside.to}, and their first and last line as they read below; then make in place what else your task asks for.`
+            : "";
+          const lead = `Nothing was changed in ${name}. ${r.why}${inside}`;
+          return { ok: false, output: r.show ? [`${lead} ${r.inside ? "Those lines" : "The file has these lines there"} now:\n`, { source: `file ${name}`, data: r.show }] : lead };
+        }
+        await ctx.sandbox.writeFile(call.path, r.edited);
         const shift = r.delta ? ` The lines that were after line ${r.to} have moved: read the file again before you use a line number from an earlier read.` : "";
+        const found = r.asked ? ` Lines ${r.asked.from}-${r.asked.to} did not read as your "first" and "last", and lines ${r.from}-${r.to} do: an earlier change had moved them, so those were moved.` : "";
+        const untyped = r.untyped?.length ? ` \`${r.enclosing}\` has types written, and these names passed in have none that it gives: ${names(r.untyped)}. Write their types in the new function if the project's type check needs them.` : "";
         return {
           ok: true,
           output:
             draftNote(call.path, `lines ${r.from}-${r.to} moved into a new function`) +
-            ` The new function \`${call.name}\` is at lines ${r.helperFrom}-${r.helperTo}, after \`${r.enclosing}\`, and line ${r.from} now calls it: \`${r.call}\`. Passed in: ${names(r.passIn)}. Given back: ${names(r.giveBack)}.${shift} Read the new function and the call, make the change your task asks for, and run the tests.` +
+            `${found} The new function \`${call.name}\` is at lines ${r.helperFrom}-${r.helperTo}, after \`${r.enclosing}\`, and line ${r.from} now calls it: \`${r.call}\`. Passed in: ${names(r.passIn)}. Given back: ${names(r.giveBack)}.${untyped}${shift} Read the new function and the call, make the change your task asks for, and run the tests.` +
             (await writeWarning(ctx, call.path, text, r.edited)),
           wrote: call.path,
         };

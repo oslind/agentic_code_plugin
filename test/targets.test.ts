@@ -754,6 +754,49 @@ describe("a sub-agent and the place its task is about", () => {
   });
 });
 
+describe("a task on parts of a function that earlier drafts of the run changed (comparison attempt 22)", () => {
+  let base: string;
+  beforeEach(async () => {
+    base = await fs.mkdtemp(path.join(os.tmpdir(), "agentic-parts-"));
+    await fs.mkdir(path.join(base, "project", "pkg"), { recursive: true });
+  });
+  afterEach(() => fs.rm(base, { recursive: true, force: true }));
+
+  it("is told about each part it names, at the lines the part has now, before its first step", async () => {
+    const steps = (n: number, tag: string) => Array.from({ length: n }, (_, i) => `            value = self.${tag}_step_${i}(value, ${i})`);
+    const before = ["class P:", "    def run(self, value, kind):", "        x = 1", "        y = 2", "        z = x + y", "        if kind == 'a':", ...steps(60, "a"), "        elif kind == 'b':", ...steps(60, "b"), "        return value + z", ""].join("\n");
+    // An earlier task's draft, waiting for review: three lines became one, above both parts.
+    const now = before.replace("        x = 1\n        y = 2\n        z = x + y\n", "        z = 3\n");
+    const repo = path.join(base, "project");
+    await fs.writeFile(path.join(repo, "pkg", "p.py"), before);
+    const store = new TaskStore(path.join(base, "state"));
+    const run = await store.createRun("Refactor", repo);
+    // Lines as the plan saw them, before the draft: "lines 68-121 and 122-127", a list of two.
+    await store.addTasks(run.id, [{ id: "parts", title: "Split run", instructions: "Move lines 68-121 and 122-127 of `P.run` in pkg/p.py into helpers.", fileScope: ["pkg/p.py"], dependsOn: [] }]);
+    await store.addChanges(run.id, [{ path: "pkg/p.py", taskId: "earlier", original: before, proposed: now, status: "pending" }]);
+    let first: string[] | undefined;
+    const provider: ModelProvider = {
+      model: "fake",
+      contextWindow: 8192,
+      async chat(req) {
+        first ??= req.messages.slice(1).map((m) => m.content);
+        return { content: JSON.stringify({ thought: "done", call: { tool: "finish", summary: "Nothing to do." } }) };
+      },
+    };
+    await new Orchestrator({ store, runId: run.id, provider, workspaceRoot: repo, checks: [], retryDelayMs: 1, maxParallel: 1, approveTool: async () => false, askUser: async () => "go on" }).run();
+    const message = first!.join("\n");
+    expect(message).toContain("Checked by rule: your task gives lines 68-121 of `P.run`, as pkg/p.py was before earlier drafts of this run changed it; the same lines are 66-119 now");
+    expect(message).toContain("Checked by rule: your task gives lines 122-127 of `P.run`, as pkg/p.py was before earlier drafts of this run changed it; the same lines are 120-125 now");
+    expect(message).toContain('"from":66,"to":119');
+    expect(message).toContain("The lines above these may have moved by then: extract_function finds these by their first and last line when their numbers have changed.");
+    const parts = (await store.readLog(run.id)).filter((e) => e.type === "target_part");
+    expect(parts.map((e) => [e.data?.from, e.data?.to, e.data?.planned])).toEqual([
+      [66, 119, { from: 68, to: 121 }],
+      [120, 125, { from: 122, to: 127 }],
+    ]);
+  });
+});
+
 // Comparison on tomlkit, attempt 20: item()'s part 216-251 ended at `return val` inside the dict branch, with
 // `elif isinstance(value, (list, tuple))` on line 252, and _parse_value's 484-517 ended before `elif c in
 // string.digits`; their sub-agents ran out of turns twice each on SyntaxErrors and IndentationErrors.
@@ -865,5 +908,43 @@ describe("parts never cut a branch of an if or a try (comparison attempt 20)", (
       [128, 167, 127],
       [169, 169, 0],
     ]);
+  });
+});
+
+describe("lines a task gives from before earlier drafts changed its file (comparison attempt 22)", () => {
+  // Tasks on later parts of `_parse_value` and `Container.append`, and a fix-up task on `_parse_table`, gave each
+  // part's lines as listed before any draft; earlier drafts had moved them by 2 to 4 lines, and every move of them
+  // was refused as not whole statements.
+  const steps = (n: number, tag: string) => Array.from({ length: n }, (_, i) => `            value = self.${tag}_step_${i}(value, ${i})`);
+  const before = ["class P:", "    def run(self, value, kind):", "        x = 1", "        y = 2", "        z = x + y", "        if kind == 'a':", ...steps(40, "a"), "        elif kind == 'b':", ...steps(40, "b"), "        return value + z", ""].join("\n");
+  // An earlier task's draft: three lines became one, above every part of the elif.
+  const now = before.replace("        x = 1\n        y = 2\n        z = x + y\n", "        z = 3\n");
+  const files = new Map([["p.py", now]]);
+  const runStart = new Map([["p.py", before]]);
+  const one = (text: string) => targetsOf(text, files, 400, runStart).filter((t) => t.within);
+
+  it("follows a part listed then to the part it is now, and says so in the part's note", () => {
+    const [t] = one("Move lines 65-80 of `P.run` in p.py into a helper.");
+    expect(t).toMatchObject({ from: 63, to: 78, planned: { from: 65, to: 80 }, within: { from: 2, to: 86 } });
+    expect(partNote(t!, now)).toContain("Checked by rule: your task gives lines 65-80 of `P.run`, as p.py was before earlier drafts of this run changed it; the same lines are 63-78 now, and every line number here is as the file is now. Lines 63-78 are a part of `P.run`");
+    // Lines past the function's end now: still the part they were.
+    expect(one("Move lines 81-87 of `P.run` in p.py into a helper.")[0]).toMatchObject({ from: 79, to: 85, planned: { from: 81, to: 87 } });
+    // Without the file as it was, the lines are taken as they are now.
+    expect(targetsOf("Move lines 65-80 of `P.run` in p.py into a helper.", files, 400).find((t) => t.within)).toMatchObject({ from: 65, to: 80 });
+  });
+
+  it("keeps lines that are a part now, and lines that were no part then, as the task gives them", () => {
+    const [listed] = one("Move lines 46-62 of `P.run` in p.py into a helper.");
+    expect(listed).toMatchObject({ from: 46, to: 62 });
+    expect(listed!.planned).toBeUndefined();
+    // A list of lines, as attempt 22's plan wrote them: each one a part ("lines 526-576, 577-591, 593-597").
+    expect(one("Focus on the b branch (lines 46-62, 63-78, 79-85) of `P.run` in p.py.").map((t) => [t.from, t.to])).toEqual([
+      [46, 62],
+      [63, 78],
+      [79, 85],
+    ]);
+    const [own] = one("Move lines 66-70 of `P.run` in p.py into a helper.");
+    expect(own).toMatchObject({ from: 66, to: 70 });
+    expect(own!.planned).toBeUndefined();
   });
 });

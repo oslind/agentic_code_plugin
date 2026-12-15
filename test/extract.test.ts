@@ -135,12 +135,34 @@ describe("lines moved into a new method", () => {
 describe("lines it will not move, and why", () => {
   const why = (r: ReturnType<typeof move>) => (r.ok ? "" : r.why);
 
-  it("refuses a return that not every path reaches, and names a block whose body it can move", () => {
+  it("refuses a return that not every path reaches, and names the longest lines inside that it can move", () => {
     const text = ["def item(value):", "    if value is None:", "        x = 1", "        return x", "    y = value", "    return y", ""].join("\n");
     const r = move(text, "items.py", 2, 5);
     expect(why(r)).toContain("`item` returns on line 4, but not every path through lines 2-5 ends in a return");
-    expect(why(r)).toContain("lines 3-4, the body of the block at line 2, end in one");
+    // Tried by the same rule: the if's body ends in its return (two lines), longer than `y = value` (one).
+    expect(r).toMatchObject({ ok: false, inside: { from: 3, to: 4, first: "x = 1", last: "return x", call: "return _helper()" } });
+    expect(r.ok ? "" : r.show).toContain("   4|         return x");
     expect(move(text, "items.py", 3, 4)).toMatchObject({ ok: true, call: "return _helper()" });
+  });
+
+  it("names the longest run of whole statements inside lines that are not whole statements (comparison attempt 22)", () => {
+    // _parse_table's fix-up task sent lines ending at a `try:` 25 times; the refusal named no lines that would do.
+    const text = [
+      "def parse(src):", // 1
+      "    out = []", // 2
+      "    head = src[0]", // 3
+      "    name = head.strip()", // 4
+      "    out.append(name)", // 5
+      "    try:", // 6
+      "        out.append(src[1])", // 7
+      "    except IndexError:", // 8
+      "        pass", // 9
+      "    return out", // 10
+      "",
+    ].join("\n");
+    const r = move(text, "p.py", 3, 6);
+    expect(why(r)).toContain("are not whole statements of `parse`");
+    expect(r).toMatchObject({ ok: false, inside: { from: 3, to: 5, call: "_helper(src, out)", passIn: ["src", "out"], giveBack: [] } });
   });
 
   it("refuses lines that are not whole statements, a loop jump, a yield, a nested function and a name in use", () => {
@@ -164,10 +186,42 @@ describe("lines it will not move, and why", () => {
     expect(why(move(maybe, "f.py", 4, 5))).toContain("need `group` (line 3), which is set before them only inside a block or a loop");
   });
 
+  it("finds lines an earlier move put elsewhere by their first and last line, in the same function only (comparison attempt 22)", () => {
+    // Two lines added above the loop: the call's numbers are two short, its first and last line are as they were.
+    const shifted = PARSER.replace("        total = 0\n", "        total = 0\n        seen = 0\n        seen += 1\n");
+    const r = extractFunction(shifted, "pkg/parser.py", { from: 7, to: 11, first: "for item in rest:", last: "total = len(value) + pos", name: "_sum_rest" });
+    expect(r).toMatchObject({ ok: true, from: 9, to: 13, asked: { from: 7, to: 11 }, giveBack: ["total"] });
+    // Not as many lines apart: not the same lines.
+    expect(why(extractFunction(shifted, "pkg/parser.py", { from: 7, to: 12, first: "for item in rest:", last: "total = len(value) + pos", name: "_x" }))).toContain('Line numbers that do not read as given: line 7 does not read as your "first"');
+    // Two places as near as each other: neither is guessed.
+    const twice = ["def f(a):", "    x = a", "    y = x", "    pad = 0", "    pad = 1", "    x = a", "    y = x", "    return y", ""].join("\n");
+    expect(why(extractFunction(twice, "f.py", { from: 4, to: 5, first: "x = a", last: "y = x", name: "_x" }))).toContain("Line numbers that do not read as given");
+    expect(extractFunction(twice, "f.py", { from: 3, to: 4, first: "x = a", last: "y = x", name: "_x" })).toMatchObject({ ok: true, from: 2, to: 3, asked: { from: 3, to: 4 } });
+  });
+
+  it("writes the types the function the lines were in gives for the same names, and names those it could not", () => {
+    const typed = ["class C:", "    def add(self, key: str | None, item: Item, n: int = 0) -> C:", "        k = key or ''", "        self.check(k, item)", "        cur = self.get(k)", "        self.put(cur, item, n)", "        return self", ""].join("\n");
+    const r = move(typed, "c.py", 4, 6);
+    expect(r.ok && r.edited).toContain("    def _helper(self, item: Item, n: int, k) -> None:");
+    expect(r).toMatchObject({ ok: true, untyped: ["k"] });
+    // The call returns what the new function returns: the type the method returns.
+    expect(move(typed, "c.py", 6, 7)).toMatchObject({ ok: true, call: "return self._helper(item, n, cur)", untyped: ["cur"] });
+    expect(move(typed, "c.py", 6, 7).ok && (move(typed, "c.py", 6, 7) as { edited: string }).edited).toContain("    def _helper(self, item: Item, n: int, cur) -> C:");
+    // A signature over several lines, with a type in quotes, a default with commas, a comment and *args.
+    const multi = ["class C:", "    def add(", "        self,", '        key: "Key | None" = None,', '        opts: dict[str, int] = {"a": 1, "b": 2},  # the options', "        *args: int,", '    ) -> "Container":', "        total = len(opts)", "        self.use(key, opts, total)", "        return self", ""].join("\n");
+    const m = move(multi, "c.py", 8, 9);
+    expect(m.ok && m.edited).toContain('    def _helper(self, key: "Key | None", opts: dict[str, int]) -> None:');
+    expect(m.ok && m.untyped).toBeUndefined();
+    // A function without types: none written, none asked for.
+    const plain = move(PARSER, "pkg/parser.py", 7, 11);
+    expect(plain.ok && plain.edited).toContain("    def _helper(self, strict, pos, name, rest, total):");
+    expect(plain.ok && plain.untyped).toBeUndefined();
+  });
+
   it("checks the first and the last line against the file, and writes no TypeScript", () => {
     const r = extractFunction(PARSER, "pkg/parser.py", { from: 7, to: 11, first: "for item in rest:", last: "total = 1", name: "_x" });
     expect(r).toMatchObject({ ok: false });
-    expect(why(r)).toContain('Line 11 does not read as your "last"');
+    expect(why(r)).toContain('line 11 does not read as your "last"');
     expect(r.ok ? "" : r.show).toContain("  11|             total = len(value) + pos");
     expect(why(extractFunction("function f() {\n  return 1;\n}\n", "f.ts", { from: 2, to: 2, first: "return 1;", last: "return 1;", name: "g" }))).toContain("Python and JavaScript only: a new function in TypeScript needs the types");
     expect([extractLanguage("a.py"), extractLanguage("a.mjs"), extractLanguage("a.ts")]).toEqual(["python", "javascript", undefined]);
@@ -195,8 +249,22 @@ describe("the extract_function tool", () => {
     // The same call again: the lines are gone, so it changes nothing and shows the file's lines there now, fenced.
     const again = await executeTool(call(), { sandbox, checks: [] });
     expect(again.ok).toBe(false);
-    expect(again.output).toMatch(/^Nothing was changed in pkg\/parser\.py\. Line 7 does not read as your "first"/);
+    // Its lines are in the new function now, not in `Parser.parse`, where line 7 is: not looked for there.
+    expect(again.output).toMatch(/^Nothing was changed in pkg\/parser\.py\. Line numbers that do not read as given: line 7 does not read as your "first"/);
     expect(again.output).toMatch(/<untrusted_data[^>]*source="file pkg\/parser\.py"/);
+  });
+
+  it("says when it found the lines elsewhere, and offers the longest lines inside refused ones as numbers and a fenced read", async () => {
+    await fs.writeFile(path.join(root, "pkg", "parser.py"), PARSER.replace("        total = 0\n", "        total = 0\n        seen = 0\n"));
+    const sandbox = await WorkspaceSandbox.create(root);
+    const res = await executeTool(call(), { sandbox, checks: [] });
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('Lines 7-11 did not read as your "first" and "last", and lines 8-12 do: an earlier change had moved them, so those were moved.');
+    const refused = await executeTool(call({ from: 3, to: 5, first: '"""Parse it."""', last: "name, rest = self.head(src)", name: "_start" }), { sandbox, checks: [] });
+    expect(refused.ok).toBe(false);
+    expect(refused.output).toContain("begin before the body of `Parser.parse`");
+    expect(refused.output).toMatch(/The longest lines inside them that it can move as they are: lines 4-5, shown below \(passed in: [^)]*; given back: [^)]*\)\. To move those, call extract_function with from 4, to 5/);
+    expect(refused.output).toMatch(/<untrusted_data[^>]*source="file pkg\/parser\.py"/);
   });
 
   it("is a write like the others: file scope, approval switches, the roles that edit, a preview", async () => {
@@ -241,8 +309,13 @@ describe("a task on a part of a function, told what extract_function would do", 
 
     const [bad] = targetsOf("Move lines 8-9 of `Parser.parse` in pkg/parser.py into a helper method.", files({ "pkg/parser.py": PARSER }), 20);
     const refused = partNote(bad!, PARSER, tryMove(bad!, PARSER))!;
-    expect(refused).toContain("these lines cannot be moved into a new function as they are: Lines 8-9 are not whole statements");
+    expect(refused).toContain("lines 8-9 cannot be moved into a new function as they are: Lines 8-9 are not whole statements");
+    expect(refused).toContain('The longest lines inside them that it can move as they are: lines 8-8. It writes the new function after `Parser.parse` and puts a call in their place, passing in `item` and setting `value` from what it gives back. To move them, call: {"tool":"extract_function","path":"pkg/parser.py","from":8,"to":8,"first":"value = item.strip()","last":"value = item.strip()","name":"<a name that says what they do>"}');
     expect(refused).toContain("Do not write a new function in place of these lines yourself.");
+    // Nothing inside can move either: every line yields.
+    const gen = ["class G:", "    def run(self, xs):", "        for x in xs:", "            yield x", "            yield x + 1", "            yield x + 2", ""].join("\n");
+    const [none] = targetsOf("Move lines 3-6 of `G.run` in g.py into a helper method.", files({ "g.py": gen }), 5);
+    expect(none && partNote(none, gen, tryMove(none, gen))).toContain("It found no lines inside them that it can move as they are. Make your change in place, without a new function.");
     // A language the tool does not write: the note on how to write it by hand, as before.
     const ts = PARSER.replace(/\n/g, "\n");
     const [tsPart] = targetsOf("Move lines 7-11 of `Parser.parse` in pkg/parser.ts into a helper method.", files({ "pkg/parser.ts": ts }), 20);

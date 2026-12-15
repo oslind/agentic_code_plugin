@@ -118,6 +118,8 @@ export interface OrchestratorOptions {
 /** Most commands of one sub-agent that are run again without its drafts, and most added failure lines it is shown. */
 const MAX_COMPARED_COMMANDS = 3;
 const MAX_ADDED_SHOWN = 6;
+/** Most parts of a function one task is told about before its first step, each in a note of its own. */
+const MAX_PART_NOTES = 3;
 
 export interface RunOutcome {
   done: string[];
@@ -520,16 +522,30 @@ export class Orchestrator {
    * note when one of them is more than it can have in front of it. Comparison on tomlkit: a sub-agent given a
    * class of 1,357 lines used every step it had. Counted, and said as a fact with a way to work; no model call.
    */
-  private async placeFor(task: Task, texts: ReadonlyMap<string, string>): Promise<{ targets: Target[]; notes: ContextNote[] }> {
+  private async placeFor(task: Task, texts: ReadonlyMap<string, string>, changes: readonly PendingChange[] = []): Promise<{ targets: Target[]; notes: ContextNote[] }> {
     const window = this.o.provider.contextWindow;
     const room = targetRoom(window);
-    const targets = targetsOf(`${task.title}\n${task.instructions}`, texts, room);
-    // A task on a part of a function: where a new function for it goes and what it shares with the rest (counted).
-    const part = targets.find((t) => t.within && t.name);
-    const partText = part && partNote(part, texts.get(part.path) ?? "", tryMove(part, texts.get(part.path) ?? ""));
-    const notes: ContextNote[] = partText ? [{ name: "where the part of a function it changes sits", priority: 80, text: partText }] : [];
-    if (partText) await this.log("target_part", partText, task.id, { path: part!.path, name: part!.name, from: part!.from, to: part!.to, within: part!.within });
-    const large = tooLarge(task, texts, room);
+    // Each file as it was before this run's drafts changed it, where they did: lines a task gives may be from then.
+    const runStart = new Map<string, string>();
+    for (const [path, now] of texts) {
+      const first = changes.find((c) => c.path === path)?.original;
+      if (typeof first === "string" && first !== now) runStart.set(path, first);
+    }
+    const targets = targetsOf(`${task.title}\n${task.instructions}`, texts, room, runStart);
+    // A task on parts of a function: where a new function for each goes and what it shares with the rest (counted).
+    // Each part it names, not the first only (comparison on tomlkit, attempt 22: a task on three parts was told about one).
+    const parts = targets.filter((t) => t.within && t.name).slice(0, MAX_PART_NOTES);
+    const notes: ContextNote[] = [];
+    for (const [i, part] of parts.entries()) {
+      const text = texts.get(part.path) ?? "";
+      const partText = partNote(part, text, tryMove(part, text));
+      if (!partText) continue;
+      // After one part moves, the lines below it have new numbers: the tool finds them by their first and last line.
+      const later = i > 0 ? " The lines above these may have moved by then: extract_function finds these by their first and last line when their numbers have changed." : "";
+      notes.push({ name: parts.length > 1 ? `where part ${i + 1} of a function it changes sits` : "where the part of a function it changes sits", priority: 80 - i, text: partText + later });
+      await this.log("target_part", partText, task.id, { path: part.path, name: part.name, from: part.from, to: part.to, within: part.within, ...(part.planned ? { planned: part.planned } : {}) });
+    }
+    const large = tooLarge(task, texts, room, false, runStart);
     if (!large) return { targets, notes };
     await this.log("target_size", large.fact, task.id, { lines: roomLines(room), targets: large.targets.map((t) => ({ path: t.path, name: t.name, from: t.from, to: t.to, total: t.total, whole: t.whole })) });
     // The lines of a named place are shown in advance when the window is large enough for advance reads at all.
@@ -598,7 +614,7 @@ export class Orchestrator {
       const written = texts ? [...texts.values()].reduce((n, t) => n + estimateTokens(t), 0) : 0;
       const window = this.o.provider.contextWindow;
       const headShare = briefing?.headShare !== undefined && window > 0 ? Math.max(HEAD_SHARE, briefing.headShare - written / window) : briefing?.headShare;
-      const place = texts ? await this.placeFor(fresh, texts) : undefined;
+      const place = texts ? await this.placeFor(fresh, texts, run.changes) : undefined;
       if (place?.notes.length) note!.push(...place.notes);
       if (checkpoint) {
         // Drafts it already put up for review are pending changes of the run (or were decided): those are not restored.

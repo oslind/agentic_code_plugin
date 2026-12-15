@@ -44,8 +44,32 @@ export type ExtractResult =
       giveBack: string[];
       /** Lines in the edited text minus lines before. */
       delta: number;
+      /**
+       * The lines the call gave, when they did not read as its first and last line and the same two lines, as far
+       * apart, were found at `from`-`to` (earlier moves had changed the numbers).
+       */
+      asked?: { from: number; to: number };
+      /** Names passed in that have no type written, in a function whose own parameters or result have types. */
+      untyped?: string[];
     }
-  | { ok: false; why: string; show?: string };
+  | { ok: false; why: string; show?: string; inside?: Movable };
+
+/** Lines inside refused lines that extract_function can move as they are, and what moving them would do. */
+export interface Movable {
+  from: number;
+  to: number;
+  first: string;
+  last: string;
+  call: string;
+  passIn: string[];
+  giveBack: string[];
+}
+
+/** A refusal about the lines themselves, with the lines inside them in which to look for some that can move. */
+type Refused = { ok: false; why: string; show?: string; lookIn?: LookIn };
+
+/** Lines in which to look for some that can move, in the function from `fnLine` to `fnEnd`; `tried` when they were refused themselves. */
+type LookIn = { from: number; to: number; fnLine: number; fnEnd: number; tried: boolean };
 
 type Language = "python" | "javascript";
 
@@ -167,6 +191,122 @@ function interpolated(line: string): string[] {
  * function of their own.
  */
 export function extractFunction(text: string, path: string, edit: ExtractEdit): ExtractResult {
+  const lines = text.split("\n");
+  let r = moveLines(text, path, edit);
+  let asked: { from: number; to: number } | undefined;
+  // Numbers from before an earlier move (a part's note gives them before the sub-agent's first step): the same
+  // first and last line, as far apart, nearest to where the call said. Comparison on tomlkit, attempt 22: tasks on
+  // later parts of a function named the lines as they were before the earlier parts moved, and were refused.
+  if (!r.ok && r.why.startsWith(NOT_AS_READ)) {
+    const at = sameLinesNear(text, lines, edit);
+    if (at) {
+      asked = { from: edit.from, to: edit.to };
+      r = moveLines(text, path, { ...edit, from: at.from, to: at.to });
+      if (!r.ok) r = { ...r, why: `Lines ${edit.from}-${edit.to} do not read as your "first" and "last"; lines ${at.from}-${at.to} do, ${at.from > edit.from ? `${at.from - edit.from} further down` : `${edit.from - at.from} further up`}, and were tried instead. ${r.why}` };
+    }
+  }
+  if (r.ok) return asked ? { ...r, asked } : r;
+  const { lookIn, ...refused } = r as Refused;
+  if (!lookIn) return refused;
+  const inside = longestMovable(text, path, lookIn, edit.name);
+  return inside ? { ...refused, inside, show: numbered(lines, inside.from, inside.to) } : refused;
+}
+
+/** The start of a refusal for lines that do not read as the call's first and last line. */
+const NOT_AS_READ = "Line numbers that do not read as given:";
+
+/**
+ * Where lines that read as `edit.first` and `edit.last`, as many lines apart as `edit.from` and `edit.to`, are
+ * nearest to `edit.from`, in the function that line `edit.from` is in: undefined when none are, or two are as near.
+ */
+function sameLinesNear(text: string, lines: readonly string[], edit: ExtractEdit): { from: number; to: number } | undefined {
+  if (!edit.first.trim() || !edit.last.trim() || edit.to < edit.from) return undefined;
+  // Only in the function the call's first line is in now: lines it already moved are in another (the new one).
+  const fn = declarationsOf(text)
+    .filter((d) => d.kind === "function" && d.line < edit.from && d.end >= edit.from)
+    .sort((a, b) => b.line - a.line)[0];
+  if (!fn) return undefined;
+  const span = edit.to - edit.from;
+  let best: { from: number; d: number } | undefined;
+  let tie = false;
+  for (let i = fn.line + 1; i + span <= fn.end; i++) {
+    if (!reads(lines[i - 1], edit.first) || !reads(lines[i + span - 1], edit.last, true)) continue;
+    const d = Math.abs(i - edit.from);
+    if (!best || d < best.d) {
+      best = { from: i, d };
+      tie = false;
+    } else if (d === best.d) tie = true;
+  }
+  return best && !tie ? { from: best.from, to: best.from + span } : undefined;
+}
+
+/** Most runs of statements tried when looking for lines inside refused ones that can move. */
+const MAX_TRIES = 60;
+
+/**
+ * The longest run of whole statements inside lines `look.from`-`look.to`, at any depth of blocks, that moves into a
+ * new function by the same rule: what a refusal offers instead. Comparison on tomlkit, attempt 22: a refusal named
+ * the first small block that ends in a return (two lines of 32), and the sub-agent moved exactly that; another
+ * sub-agent sent the same refused lines 25 times.
+ */
+function longestMovable(text: string, path: string, look: LookIn, wanted: string): Movable | undefined {
+  const lines = text.split("\n");
+  const { free } = lineStates(lines, look.fnLine, look.fnEnd, bracesGroupIn(path));
+  const isCode = (n: number) => free.has(n) && !!codeOnly(lines[n - 1] ?? "").trim();
+  const decorator = (n: number) => /^\s*@/.test(lines[n - 1] ?? "");
+  const prevCode = (n: number) => {
+    for (let k = n - 1; k >= look.fnLine; k--) if (isCode(k)) return k;
+    return undefined;
+  };
+  const isStart = (n: number) => {
+    const l = lines[n - 1] ?? "";
+    if (!isCode(n) || /^\s*[)\]}]/.test(l) || CLAUSE.test(l)) return false;
+    const p = prevCode(n);
+    return !(p !== undefined && decorator(p) && indentOf(lines[p - 1]!) === indentOf(l));
+  };
+  // The last line of the statement that begins at `s`: its branches and handlers too.
+  const endOf = (s: number) => {
+    const at = indentOf(lines[s - 1]!);
+    let last = s;
+    for (let n = s + 1; n <= look.fnEnd; n++) {
+      const l = lines[n - 1]!;
+      if (!l.trim()) continue;
+      if (isCode(n) && (indentOf(l) < at || (indentOf(l) === at && isStart(n)))) break;
+      if (!free.has(n) || isCode(n) || indentOf(l) > at) last = n;
+    }
+    return last;
+  };
+  const nextCode = (n: number) => {
+    for (let k = n + 1; k <= look.to; k++) if (isCode(k)) return k;
+    return undefined;
+  };
+  const runs: { from: number; to: number }[] = [];
+  for (let s = look.from; s <= look.to; s++) {
+    if (!isStart(s)) continue;
+    let e = endOf(s);
+    if (e > look.to) continue;
+    runs.push({ from: s, to: e });
+    for (let n = nextCode(e); n !== undefined && indentOf(lines[n - 1]!) === indentOf(lines[s - 1]!) && isStart(n); n = nextCode(e)) {
+      const e2 = endOf(n);
+      if (e2 > look.to) break;
+      runs.push({ from: s, to: e2 });
+      e = e2;
+    }
+  }
+  runs.sort((a, b) => b.to - b.from - (a.to - a.from) || a.from - b.from);
+  // A name the file does not have, so that only the lines decide.
+  let name = /^[A-Za-z_$][\w$]*$/.test(wanted.trim()) ? wanted.trim() : "_moved_lines";
+  while (new RegExp(`(?<![\\w$])${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(text)) name += "_";
+  for (const r of runs.slice(0, MAX_TRIES)) {
+    if (look.tried && r.from === look.from && r.to === look.to) continue;
+    const m = moveLines(text, path, { from: r.from, to: r.to, first: lines[r.from - 1]!, last: lines[r.to - 1]!, name });
+    if (m.ok) return { from: m.from, to: m.to, first: lines[m.from - 1]!.trim(), last: lines[m.to - 1]!.trim(), call: m.call.replace(name, wanted.trim() || name), passIn: m.passIn, giveBack: m.giveBack };
+  }
+  return undefined;
+}
+
+/** extractFunction without looking further: the lines as the call gives them. */
+function moveLines(text: string, path: string, edit: ExtractEdit): Exclude<ExtractResult, { ok: false }> | Refused {
   const lang = extractLanguage(path);
   if (!lang) return { ok: false, why: `extract_function writes Python and JavaScript only${/\.tsx?$/i.test(path) ? ": a new function in TypeScript needs the types of what it takes and gives back" : ""}. Write the new function with insert_lines and the call with replace_lines.` };
   const name = edit.name.trim();
@@ -177,7 +317,7 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
   if (edit.from < 1 || edit.to < edit.from || edit.to > lines.length) return { ok: false, why: `The file has ${lines.length} lines: "from" and "to" must be between 1 and ${lines.length}, and "from" not after "to".` };
   if (!reads(lines[edit.from - 1], edit.first) || !reads(lines[edit.to - 1], edit.last, true)) {
     const which = [reads(lines[edit.from - 1], edit.first) ? "" : `line ${edit.from} does not read as your "first"`, reads(lines[edit.to - 1], edit.last, true) ? "" : `line ${edit.to} does not read as your "last"`].filter(Boolean).join(" and ");
-    return { ok: false, why: `${which.charAt(0).toUpperCase()}${which.slice(1)}: line numbers from before an earlier change? Read the lines again and take the numbers and texts from that read.`, show: numbered(lines, edit.from, edit.to) };
+    return { ok: false, why: `${NOT_AS_READ} ${which}. Line numbers from before an earlier change? Read the lines again and take the numbers and texts from that read.`, show: numbered(lines, edit.from, edit.to) };
   }
   let from = edit.from;
   let to = edit.to;
@@ -194,7 +334,8 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
   if (decls.some((d) => d.name.split(".").pop() === name)) return { ok: false, why: `The file already has a function or class named ${name}. Choose a name it does not have.` };
   const braces = bracesGroupIn(path);
   const body = firstStatement(lines, fn.line, fn.end, braces) ?? fn.line + 1;
-  if (from < body) return { ok: false, why: `Lines ${from}-${to} begin before the body of \`${fn.name}\` (its body begins at line ${body}, after its first line${body - fn.line > 1 ? ", signature and docstring" : ""}). Move lines from line ${body} on.`, show: numbered(lines, fn.line, Math.min(fn.end, body + 1)) };
+  if (from < body) return { ok: false, why: `Lines ${from}-${to} begin before the body of \`${fn.name}\` (its body begins at line ${body}, after its first line${body - fn.line > 1 ? ", signature and docstring" : ""}). Move lines from line ${body} on.`, show: numbered(lines, fn.line, Math.min(fn.end, body + 1)), lookIn: { from: body, to: Math.min(to, fn.end), fnLine: fn.line, fnEnd: fn.end, tried: false } };
+  const lookIn = { from, to, fnLine: fn.line, fnEnd: fn.end, tried: true };
 
   // Whole statements: the lines begin a statement and end where the next one begins, at one indentation.
   const { free, inString } = lineStates(lines, fn.line, fn.end, braces);
@@ -222,7 +363,7 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
     }
   }
   if (notWhole || depth !== 0) {
-    return { ok: false, why: `Lines ${from}-${to} are not whole statements of \`${fn.name}\`: they ${!free.has(from) || /^\s*[)\]}]/.test(firstLine) ? "begin inside a statement" : CLAUSE.test(firstLine) ? "begin with another branch of a statement" : "end inside a statement or a block, or go on with another branch of it"}. Choose lines that begin where a statement begins and end where one ends, at the same indentation.`, show: numbered(lines, from, to) };
+    return { ok: false, why: `Lines ${from}-${to} are not whole statements of \`${fn.name}\`: they ${!free.has(from) || /^\s*[)\]}]/.test(firstLine) ? "begin inside a statement" : CLAUSE.test(firstLine) ? "begin with another branch of a statement" : "end inside a statement or a block, or go on with another branch of it"}. Choose lines that begin where a statement begins and end where one ends, at the same indentation.`, show: numbered(lines, from, to), lookIn };
   }
 
   // What leaves the lines: returns (outside a function defined in them), loop jumps, yields.
@@ -245,9 +386,9 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
     if (/^\s*(?:async\s+)?(?:def|function)\b|=>\s*\{?\s*$|^\s*(?:lambda)\b/.test(code)) opened.push({ indent: at, kind: "def" });
     else if (/^\s*(?:for|while|do)\b/.test(code)) opened.push({ indent: at, kind: "loop" });
   });
-  if (yields) return { ok: false, why: `Lines ${from}-${to} yield: moved into a new function they would make that function a generator, and \`${fn.name}\` would no longer yield those values.` };
-  if (scoped) return { ok: false, why: `Lines ${from}-${to} declare a name nonlocal or global: in a new function that would mean another variable.` };
-  if (jumps.length) return { ok: false, why: `Line ${jumps.join(", ")} has a break or continue for a loop that begins before line ${from}: it cannot work in a new function. Choose lines that hold the whole loop, or lines inside it without the jump.`, show: numbered(lines, from, to) };
+  if (yields) return { ok: false, why: `Lines ${from}-${to} yield: moved into a new function they would make that function a generator, and \`${fn.name}\` would no longer yield those values.`, lookIn };
+  if (scoped) return { ok: false, why: `Lines ${from}-${to} declare a name nonlocal or global: in a new function that would mean another variable.`, lookIn };
+  if (jumps.length) return { ok: false, why: `Line ${jumps.join(", ")} has a break or continue for a loop that begins before line ${from}: it cannot work in a new function. Choose lines that hold the whole loop, or lines inside it without the jump.`, show: numbered(lines, from, to), lookIn };
   // The last statement at the lines' own indentation: a return or raise there means every path through them ends
   // in one, so the call can return what the new function returns.
   const lastStart = (() => {
@@ -259,12 +400,12 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
   })();
   const endsInExit = /^\s*(?:return|raise|throw)\b/.test(lines[lastStart - 1]!);
   if (returns.length && !endsInExit) {
-    // Somewhere inside, a block whose own body ends in a return: its body can be moved, and the call returns.
-    const hint = blockEndingInReturn(lines, from, to, free);
+    // What can be moved instead is looked for by extractFunction: the longest lines inside that move as they are.
     return {
       ok: false,
-      why: `\`${fn.name}\` returns on line ${returns.slice(0, 6).join(", ")}, but not every path through lines ${from}-${to} ends in a return. In a new function such a return would only leave the new function. Choose lines whose last statement is a return (the call then returns what the new function returns)${hint ? `: lines ${hint.from}-${hint.to}, the body of the block at line ${hint.from - 1}, end in one` : ", or lines without a return"}.`,
+      why: `\`${fn.name}\` returns on line ${returns.slice(0, 6).join(", ")}, but not every path through lines ${from}-${to} ends in a return. In a new function such a return would only leave the new function. Choose lines whose last statement is a return (the call then returns what the new function returns), or lines without a return.`,
       show: numbered(lines, from, to),
+      lookIn,
     };
   }
   const exits = returns.length > 0;
@@ -493,7 +634,7 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
   const giveBack = exits ? [] : [...setInPart].filter((n) => n !== self && (neededAfter(n) || carried(n)));
   const unsure = giveBack.filter((n) => !setBefore.has(n) && !surelySet(n));
   if (unsure.length) {
-    return { ok: false, why: `${unsure.map((n) => `\`${n}\``).join(", ")} ${unsure.length === 1 ? "is" : "are"} set in lines ${from}-${to} only on some paths (inside a block or a loop) and named again after line ${to}: a new function could not always give ${unsure.length === 1 ? "it" : "them"} back. Choose lines that set ${unsure.length === 1 ? "it" : "them"} on every path, or lines that hold every use.`, show: numbered(lines, from, to) };
+    return { ok: false, why: `${unsure.map((n) => `\`${n}\``).join(", ")} ${unsure.length === 1 ? "is" : "are"} set in lines ${from}-${to} only on some paths (inside a block or a loop) and named again after line ${to}: a new function could not always give ${unsure.length === 1 ? "it" : "them"} back. Choose lines that set ${unsure.length === 1 ? "it" : "them"} on every path, or lines that hold every use.`, show: numbered(lines, from, to), lookIn };
   }
   // In the order the function first names them: its parameters as it takes them, then the others.
   const firstNamed = (n: string) => {
@@ -506,13 +647,13 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
   const mayBeUnset = lang === "python" ? passIn.filter((n) => !sureBefore.has(n)) : [];
   if (mayBeUnset.length) {
     const where = mayBeUnset.map((n) => `\`${n}\`${maybeNames.has(n) ? ` (line ${maybeNames.get(n)})` : ""}`).join(", ");
-    return { ok: false, why: `Lines ${from}-${to} need ${where}, which ${mayBeUnset.length === 1 ? "is" : "are"} set before them only inside a block or a loop: on a path that skips it, the call could not pass ${mayBeUnset.length === 1 ? "it" : "them"} in. Choose lines that also hold that set, or lines without that use.`, show: numbered(lines, from, to) };
+    return { ok: false, why: `Lines ${from}-${to} need ${where}, which ${mayBeUnset.length === 1 ? "is" : "are"} set before them only inside a block or a loop: on a path that skips it, the call could not pass ${mayBeUnset.length === 1 ? "it" : "them"} in. Choose lines that also hold that set, or lines without that use.`, show: numbered(lines, from, to), lookIn };
   }
   // Read by the lines in a try's handler and set before them only in the try's body: whether it has a value there
   // depends on how far the body ran.
   const otherBranch = [...elsewhere].filter((n) => !setBefore.has(n) && used.has(n) && readBeforeSet(n));
   if (otherBranch.length) {
-    return { ok: false, why: `Lines ${from}-${to} read ${otherBranch.map((n) => `\`${n}\``).join(", ")}, set before them only in the body of the try they handle: a call could not always pass ${otherBranch.length === 1 ? "it" : "them"} in. Choose lines without that use, or write this change by hand.`, show: numbered(lines, from, to) };
+    return { ok: false, why: `Lines ${from}-${to} read ${otherBranch.map((n) => `\`${n}\``).join(", ")}, set before them only in the body of the try they handle: a call could not always pass ${otherBranch.length === 1 ? "it" : "them"} in. Choose lines without that use, or write this change by hand.`, show: numbered(lines, from, to), lookIn };
   }
   const usesSelf = lang === "python" ? !!self && part.some((l, i) => !skip.has(from + i) && new RegExp(`(?<![\\w.])${self}(?!\\w)`).test(codeOnly(l))) : part.some((l, i) => !skip.has(from + i) && /(?<![\w.$])this(?![\w$])/.test(codeOnly(l)));
   const awaits = part.some((l, i) => !skip.has(from + i) && /(?<![\w.])await\b/.test(codeOnly(l)));
@@ -527,9 +668,10 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
   const inner = " ".repeat(fn.indent + unit);
   let declLine: string;
   let callee: string;
+  let untyped: string[] = [];
   if (lang === "python") {
     const isAsync = /^\s*async\s+def\b/.test(head);
-    if (awaits && !isAsync) return { ok: false, why: `Lines ${from}-${to} await, and \`${fn.name}\` is not async.` };
+    if (awaits && !isAsync) return { ok: false, why: `Lines ${from}-${to} await, and \`${fn.name}\` is not async.`, lookIn };
     let args = passIn;
     let deco = "";
     if (classOf && self === "self") {
@@ -543,14 +685,22 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
       deco = `${pad}@staticmethod\n`;
       callee = `${classOf.name}.${name}`;
     } else callee = name;
-    if (usesSelf && !classOf) return { ok: false, why: `Lines ${from}-${to} use ${self}, but \`${fn.name}\` is not a method of a class.` };
-    declLine = `${deco}${pad}${awaits ? "async " : ""}def ${name}(${args.join(", ")}):`;
+    if (usesSelf && !classOf) return { ok: false, why: `Lines ${from}-${to} use ${self}, but \`${fn.name}\` is not a method of a class.`, lookIn };
+    // Types the function the lines were in writes for the same names, where it writes any (comparison on tomlkit,
+    // attempt 22: four new functions without types gave 12 new errors in the project's strict type check).
+    const types = signatureTypes(lines, fn.line, sigEnd);
+    if (types.typed) {
+      const result = exits ? types.returns : !giveBack.length ? "None" : giveBack.length === 1 ? types.params.get(giveBack[0]!) : undefined;
+      args = args.map((a) => (types.params.get(a) ? `${a}: ${types.params.get(a)}` : a));
+      untyped = [...passIn.filter((n) => !types.params.get(n)), ...(result ? [] : giveBack.filter((n) => !passIn.includes(n)))];
+      declLine = `${deco}${pad}${awaits ? "async " : ""}def ${name}(${args.join(", ")})${result ? ` -> ${result}` : ""}:`;
+    } else declLine = `${deco}${pad}${awaits ? "async " : ""}def ${name}(${args.join(", ")}):`;
     callee = `${awaits ? "await " : ""}${callee}(${passIn.join(", ")})`;
   } else {
     const isStatic = /^\s*static\b/.test(head);
     const isMethod = !!classOf && !/^\s*(?:export\s+)?(?:async\s+)?function\b|=>/.test(head);
-    if (usesSelf && (!isMethod || isStatic)) return { ok: false, why: `Lines ${from}-${to} use this, and \`${fn.name}\` is ${isStatic ? "a static method" : "not a method of a class"}: a new function would have another this.` };
-    if (awaits && !/\basync\b/.test(head)) return { ok: false, why: `Lines ${from}-${to} await, and \`${fn.name}\` is not async.` };
+    if (usesSelf && (!isMethod || isStatic)) return { ok: false, why: `Lines ${from}-${to} use this, and \`${fn.name}\` is ${isStatic ? "a static method" : "not a method of a class"}: a new function would have another this.`, lookIn };
+    if (awaits && !/\basync\b/.test(head)) return { ok: false, why: `Lines ${from}-${to} await, and \`${fn.name}\` is not async.`, lookIn };
     const asyncWord = awaits ? "async " : "";
     if (isMethod) {
       declLine = `${pad}${isStatic ? "static " : ""}${asyncWord}${name}(${passIn.join(", ")}) {`;
@@ -575,7 +725,7 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
     // In JavaScript a name declared in the lines is declared again by the call; one declared before is set.
     const declaredIn = giveBack.filter((n) => !setBefore.has(n));
     if (declaredIn.length && declaredIn.length !== giveBack.length) {
-      return { ok: false, why: `Of the names these lines give back, ${declaredIn.join(", ")} ${declaredIn.length === 1 ? "is" : "are"} declared in them and ${giveBack.filter((n) => setBefore.has(n)).join(", ")} before them: one call cannot both declare and set them. Declare them before line ${from} first, or choose other lines.` };
+      return { ok: false, why: `Of the names these lines give back, ${declaredIn.join(", ")} ${declaredIn.length === 1 ? "is" : "are"} declared in them and ${giveBack.filter((n) => setBefore.has(n)).join(", ")} before them: one call cannot both declare and set them. Declare them before line ${from} first, or choose other lines.`, lookIn };
     }
     // const when the lines declare every one of them with const.
     const declaredWith = (n: string) => new RegExp(`\\b(const|let|var)\\s+(?:[[{][^\\]}]*(?<![\\w$])${n}(?![\\w$])|${n}(?![\\w$]))`).exec(part.map(codeOnly).join("\n"))?.[1];
@@ -615,7 +765,80 @@ export function extractFunction(text: string, path: string, edit: ExtractEdit): 
     passIn,
     giveBack,
     delta: edited.length - lines.length,
+    ...(untyped.length ? { untyped } : {}),
   };
+}
+
+/**
+ * The types a Python function's signature (lines `line`-`end`) writes: for each parameter by name, and for what it
+ * returns. `typed` when it writes any beyond self and cls. Read from the characters, brackets and strings counted.
+ */
+function signatureTypes(lines: readonly string[], line: number, end: number): { typed: boolean; params: Map<string, string>; returns?: string } {
+  const text = lines.slice(line - 1, end).join("\n");
+  const params = new Map<string, string>();
+  const open = /\bdef\s+[A-Za-z_]\w*\s*(?:\[[^\]]*\]\s*)?\(/.exec(text);
+  if (!open) return { typed: false, params };
+  // The parameters' text up to the matching bracket, cut at commas outside brackets and strings.
+  const pieces: string[] = [];
+  let depth = 0;
+  let quote: string | undefined;
+  let cur = "";
+  let k = open.index + open[0].length;
+  for (; k < text.length; k++) {
+    const c = text[k]!;
+    if (quote) {
+      cur += c;
+      if (c === "\\") cur += text[++k] ?? "";
+      else if (c === quote) quote = undefined;
+      continue;
+    }
+    if (c === "#") {
+      while (k < text.length && text[k] !== "\n") k++;
+      continue;
+    }
+    if (c === '"' || c === "'") quote = c;
+    else if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) {
+      if (depth === 0) break;
+      depth--;
+    } else if (c === "," && depth === 0) {
+      pieces.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += c;
+  }
+  pieces.push(cur);
+  // A parameter's type: what comes after its name and a colon, up to its default.
+  const topLevel = (p: string, ch: string) => {
+    let d = 0;
+    let q: string | undefined;
+    for (let i = 0; i < p.length; i++) {
+      const c = p[i]!;
+      if (q) {
+        if (c === "\\") i++;
+        else if (c === q) q = undefined;
+      } else if (c === '"' || c === "'") q = c;
+      else if ("([{".includes(c)) d++;
+      else if (")]}".includes(c)) d--;
+      else if (c === ch && d === 0 && !(ch === "=" && (p[i + 1] === "=" || "<>!=".includes(p[i - 1] ?? "")))) return i;
+    }
+    return -1;
+  };
+  for (const piece of pieces) {
+    const m = /^\s*\*{0,2}\s*([A-Za-z_]\w*)/.exec(piece);
+    if (!m || /^\s*\*/.test(piece)) continue;
+    const rest = piece.slice(m[0].length);
+    const colon = topLevel(rest, ":");
+    if (colon < 0 || rest.slice(0, colon).trim()) continue;
+    const eq = topLevel(rest, "=");
+    const type = (eq < 0 ? rest.slice(colon + 1) : rest.slice(colon + 1, eq)).replace(/\s+/g, " ").trim();
+    if (type) params.set(m[1]!, type);
+  }
+  const after = /^\s*->\s*(.+?)\s*:\s*(?:#.*)?$/s.exec(text.slice(k + 1));
+  const returns = after?.[1]?.replace(/\s+/g, " ").trim() || undefined;
+  const typed = !!returns || [...params.keys()].some((n) => n !== "self" && n !== "cls");
+  return { typed, params, ...(returns ? { returns } : {}) };
 }
 
 /**
@@ -633,33 +856,6 @@ export function tryMove(t: Target, text: string): PartMove | undefined {
   let name = "_moved_lines";
   while (new RegExp(`(?<![\\w$])${name}(?![\\w$])`).test(text)) name += "_";
   const r = extractFunction(text, t.path, { from, to: t.to, first: lines[from - 1]!, last: lines[t.to - 1]!, name });
-  return r.ok ? { ok: true, from: r.from, to: r.to, call: r.call, passIn: r.passIn, giveBack: r.giveBack } : { ok: false, why: r.why };
-}
-
-/** The first block in lines `from`-`to` whose body's last statement is a return: its body can be moved as it is. */
-function blockEndingInReturn(lines: readonly string[], from: number, to: number, free: ReadonlySet<number>): { from: number; to: number } | undefined {
-  for (let h = from; h < to; h++) {
-    const head = lines[h - 1]!;
-    if (!free.has(h) || !head.trim() || !/[:{]\s*$/.test(codeOnly(head).trimEnd())) continue;
-    const at = indentOf(head);
-    let end = h;
-    let last = 0;
-    for (let n = h + 1; n <= to; n++) {
-      const l = lines[n - 1]!;
-      if (!l.trim()) continue;
-      if (free.has(n) && indentOf(l) <= at) break;
-      end = n;
-    }
-    if (end === h) continue;
-    const inner = indentOf(lines[h]!.trim() ? lines[h]! : lines[h + 1] ?? "");
-    for (let n = end; n > h; n--) {
-      const l = lines[n - 1]!;
-      if (free.has(n) && l.trim() && indentOf(l) === inner) {
-        last = n;
-        break;
-      }
-    }
-    if (last && /^\s*(?:return|raise|throw)\b/.test(lines[last - 1]!)) return { from: h + 1, to: end };
-  }
-  return undefined;
+  if (r.ok) return { ok: true, from: r.from, to: r.to, call: r.call, passIn: r.passIn, giveBack: r.giveBack };
+  return r.inside ? { ok: false, why: r.why, inside: { from: r.inside.from, to: r.inside.to, call: r.inside.call, passIn: r.inside.passIn, giveBack: r.inside.giveBack } } : { ok: false, why: r.why };
 }
