@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { lineDiff } from "../changes/lineDiff";
+import { signatureHints, unreachableProblems } from "../changes/unsafe";
 import { estimateTokens, truncateToTokens } from "../context/budget";
 import { calledInDrafts, docInsideBody, droppedCalls, duplicateFunctions, unusedImports, unaskedFunctionChanges, DRAFT_PROBLEMS_HEADING, exportStyleHints, halfIndexHints, ModuleStyle, moduleStyleProblems, unexportedProblems, untestedFunctions } from "../changes/moduleStyle";
 import { dataBlock, DATA_REMINDER, DATA_RULE, untrustedSection } from "../context/untrusted";
@@ -174,12 +175,14 @@ export function draftsForReview(changes: Pick<PendingChange, "path" | "original"
   // Facts found by rule go last and are never cut, so a review or verification cannot miss them.
   // Drafts of the files a rename is about are checked here; verification adds files no draft touched (extra).
   const leftovers = renameLeftovers(changes.map((c) => ({ path: c.path, text: c.proposed })), said);
-  const problems = [...moduleStyleProblems(changes, style), ...unexportedProblems(changes, said), ...docInsideBody(changes), ...duplicateFunctions(changes), ...unusedImports(changes), ...leftovers, ...extra.filter((e) => !leftovers.includes(e))];
+  const problems = [...moduleStyleProblems(changes, style), ...unexportedProblems(changes, said), ...docInsideBody(changes), ...duplicateFunctions(changes), ...unusedImports(changes), ...unreachableProblems(changes), ...leftovers, ...extra.filter((e) => !leftovers.includes(e))];
   const untested = tests?.trim() ? untestedFunctions(changes, tests) : [];
   const hints = [
     ...changes.flatMap((c) => [...halfIndexHints(c.path, c.proposed), ...exportStyleHints(c.path, c.original, c.proposed)]),
     ...unaskedFunctionChanges(changes, said),
     ...droppedCalls(changes, said),
+    // Comparison on tomlkit, attempt 24: DateTime.__new__ became (cls, *args, **kwargs) "keeping the same behavior".
+    ...signatureHints(changes),
     // A function a draft adds that does nothing when called (comparison on tomlkit: "Split parser.py into tokenizer
     // and parser" was a new file whose `tokenize` had the body `pass`, and three reviews accepted the report).
     ...hollowHints(changes),
