@@ -389,6 +389,8 @@ export class Worker {
   private skillLoads = 0;
   /** Set once it was told its report claims a change it never wrote. */
   private toldNoWrites = false;
+  /** At its last finish: it wrote files, and each is as it found it (with earlier tasks' drafts), so it has no change of its own. */
+  private noOwnChange = false;
   /**
    * A command or check actually ran after its last successful write. Set only once it executed: a call that was
    * refused, declined, or whose command does not exist does not count (security audit of PR #55).
@@ -545,8 +547,8 @@ export class Worker {
     if (this.opts.followUp) return summary;
     const notes: string[] = [];
     if (this.role !== "researcher") {
-      if (this.changed.size === 0 && this.toldNoWrites && CLAIMS_CHANGE.test(summary)) notes.push(UNMET_NOTE.noWrites);
-      if (this.changed.size > 0 && this.toldToTest) {
+      if ((this.changed.size === 0 || this.noOwnChange) && this.toldNoWrites && CLAIMS_CHANGE.test(summary)) notes.push(this.changed.size === 0 ? UNMET_NOTE.noWrites : UNMET_NOTE.noOwnChange);
+      if (this.changed.size > 0 && !this.noOwnChange && this.toldToTest) {
         const tries = [this.checks.length === 0 && !this.ranSinceWrite ? this.opts.testCommand : undefined, this.ranOutputSinceWrite ? undefined : outputCommand(this.opts.task)].filter((c): c is string => !!c);
         if (tries.length) notes.push(UNMET_NOTE.untested(tries.map((c) => `\`${c}\``).join(" or ")));
       }
@@ -746,12 +748,17 @@ export class Worker {
         }
         // Run 10: qwen thought "I added the toKelvin function", ran the tests and finished, without any write.
         // Once per task, a change task that wrote nothing but reports a change is told so before it can finish.
-        if (!this.opts.readOnly && !this.opts.followUp && this.changed.size === 0 && !this.toldNoWrites && CLAIMS_CHANGE.test(turn.call.summary)) {
+        // Comparison on tomlkit, attempt 23: a task wrote items.py many times, and the file ended as an earlier task's
+        // draft had left it; it reported "Replaced 12 item() overloads". Writes that change nothing count as none.
+        this.noOwnChange = !this.opts.readOnly && this.changed.size > 0 && !!this.opts.draftsNow && (await this.opts.draftsNow()).length === 0;
+        if (!this.opts.readOnly && !this.opts.followUp && (this.changed.size === 0 || this.noOwnChange) && !this.toldNoWrites && CLAIMS_CHANGE.test(turn.call.summary)) {
           this.toldNoWrites = true;
-          this.opts.log("no_writes", "Its report claims a change, but it has not written any file");
+          this.opts.log("no_writes", this.noOwnChange ? "Its report claims a change, but every file it wrote is as it found it" : "Its report claims a change, but it has not written any file", this.noOwnChange ? { noOwnChange: true } : undefined);
           this.messages.push({
             role: "user",
-            content: "You have not changed any file in this task: no call of yours that changes a file succeeded, so nothing you describe exists yet. Make the change now with write_file, replace_in_file or replace_lines, then finish. If no change is needed, finish with a summary that says you changed nothing and why.",
+            content: this.noOwnChange
+              ? "Every file you wrote in this task is now exactly as it was when you began (with the drafts of earlier tasks in it), so nothing your report describes is a change of yours. Read the file again, make the change now with write_file, replace_in_file or replace_lines, and run the tests, then finish. If the change is already there or no change is needed, finish with a summary that says you changed nothing and why."
+              : "You have not changed any file in this task: no call of yours that changes a file succeeded, so nothing you describe exists yet. Make the change now with write_file, replace_in_file or replace_lines, then finish. If no change is needed, finish with a summary that says you changed nothing and why.",
           });
           continue;
         }
@@ -761,7 +768,7 @@ export class Worker {
         // conversion a review asked for went out. A task about output also runs the program once.
         // Run 12B: npm test ran after the last write, so the program the task prints from was never run; it is asked for on its own.
         const tries = [this.checks.length === 0 && !this.ranSinceWrite ? this.opts.testCommand : undefined, this.ranOutputSinceWrite ? undefined : outputCommand(task)].filter((c): c is string => !!c);
-        if (tries.length && !this.opts.readOnly && !this.opts.followUp && this.changed.size > 0 && !this.toldToTest) {
+        if (tries.length && !this.opts.readOnly && !this.opts.followUp && this.changed.size > 0 && !this.noOwnChange && !this.toldToTest) {
           this.toldToTest = true;
           this.opts.log("untested", `It changed code without running anything; told to run ${tries.join(" and ")}`);
           const what = tries.map((c) => JSON.stringify(c)).join(" and then ");

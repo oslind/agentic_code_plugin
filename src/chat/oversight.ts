@@ -11,7 +11,7 @@ import { answerSubAgent } from "../coordinator/consult";
 import { coordinatePart } from "../coordinator/coordinate";
 import { failureLines } from "../checks/failures";
 import { conventionsText } from "../skills/catalog";
-import { asksResearchForCode, overrulesWithOtherReports, feedbackInScope, saysImpossible, nothingToRename, renameDoneInScope, revertsAccepted, onlyRunsOrChecks, withoutMootUndo, MAX_REVIEW_ROUNDS, ReviewOutcome, ReviewSkip, reviewSubAgentResult, ReviewVerdict, AddedFailures, addedFailuresFeedback } from "../coordinator/review";
+import { asksResearchForCode, overrulesWithOtherReports, feedbackInScope, saysImpossible, nothingToRename, renameDoneInScope, revertsAccepted, onlyRunsOrChecks, withoutMootUndo, MAX_REVIEW_ROUNDS, ReviewOutcome, ReviewSkip, reviewSubAgentResult, ReviewVerdict, AddedFailures, addedFailuresFeedback, reportedWithoutDraft } from "../coordinator/review";
 import { AgentMonitor, Concern, CONCERN_LABEL, STOP_REASON, superviseAgent } from "../coordinator/monitor";
 import { ChatHost, RunControl } from "./host";
 import { ChatSession } from "./session";
@@ -42,6 +42,15 @@ export interface Supervision {
  * their questions, and reviews each result before it counts. How often is
  * set by the oversight level (agentic.delegation.oversight).
  */
+/**
+ * A change task's report says it changed something, and its drafts change nothing of its own (OverlayFiles.ownChanges:
+ * the files it wrote are as it found them, with earlier tasks' drafts). Read from a claim in its sentences, or from a
+ * file it may change named on the report's "Changed:" line.
+ */
+export function claimsChangeWithoutOwn(summary: string, changes: Pick<PendingChange, "path">[], fileScope: string[]): boolean {
+  return changes.length === 0 && fileScope.length > 0 && (claimsChangeMade(summary) || reportedWithoutDraft(summary, [], fileScope).length > 0);
+}
+
 export class Oversight {
   private readonly host: ChatHost;
   private readonly tasks: TaskStore;
@@ -318,6 +327,17 @@ export class Oversight {
         return { accept: false, feedback, outcome: "sent_back" };
       }
       return unreviewed("not_accepted", { byRule: true, why: "the report claims a change research cannot make" });
+    }
+    // A change task whose drafts change nothing of its own (the files it wrote are as it found them, with earlier
+    // tasks' drafts), and whose report says it changed something: not accepted, by rule. The sub-agent was told once
+    // before it finished (worker.ts). Comparison on tomlkit, attempt 23: such a task was accepted for an earlier
+    // task's change, and the final reply claimed a change nobody made.
+    if (!research && changes && claimsChangeWithoutOwn(summary, changes, task.fileScope)) {
+      const feedback = "Checked by rule: its drafts change nothing in the project, and its report says something was changed. The change it describes was not made by this task.";
+      this.reviewOutcomes.set(key, "not_accepted");
+      await this.tasks.log({ runId, taskId: task.id, type: "coordinator_review", message: "not_accepted", data: { feedback, research, byRule: true, why: "no change of its own" } });
+      this.host.log("info", `"${task.title}": its report describes a change, and its drafts change nothing of its own; not accepted, by rule.`);
+      return { accept: true, outcome: "not_accepted" };
     }
     // A command the sub-agent ran itself reports failures with its drafts that it does not report without them
     // (counted from two runs, orchestrator.addedFailures): the drafts are not accepted, whatever the report says.

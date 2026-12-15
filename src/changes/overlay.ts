@@ -112,17 +112,41 @@ export class OverlayFiles implements ProjectFiles {
     return new Map([...this.base, ...this.writes]);
   }
 
-  /** This sub-agent's writes as pending changes. Writes that ended up identical to the file on disk are left out. */
+  /**
+   * This sub-agent's writes as pending changes. Writes that ended up identical to the file on disk are left out, and
+   * so are writes identical to the text it built on (an earlier task's draft): the sub-agent changed nothing there.
+   *
+   * Comparison on tomlkit, attempt 23: a task's writes of items.py ended where an earlier task's draft had left the
+   * file. Its draft was recorded all the same and took the earlier one's place, its review was shown the earlier
+   * task's change as its own and accepted it, and the final reply claimed a change nobody made. Now the earlier
+   * draft keeps its place, and this sub-agent has no draft of that file.
+   */
   pending(taskId: string): PendingChange[] {
     const out: PendingChange[] = [];
     for (const [p, proposed] of this.writes) {
       const original = this.originals.get(p) ?? null;
       // Run 10, already-done: a file written back as it was, but without its final newline, showed as "updated".
-      if (original === proposed || (original !== null && original.replace(/\s+$/, "") === proposed.replace(/\s+$/, ""))) continue;
+      if (sameText(original, proposed) || sameText(this.bases.get(p), proposed)) continue;
       out.push({ path: p, taskId, original, proposed, status: "pending" });
     }
     return out;
   }
+
+  /**
+   * This sub-agent's own change: its pending changes, each against the text it built on (an earlier task's draft,
+   * or the file on disk) instead of the file on disk. What earlier tasks drafted is not in it. For its review.
+   */
+  ownChanges(taskId: string): PendingChange[] {
+    return this.pending(taskId).map((c) => {
+      const basis = this.bases.get(c.path);
+      return basis === undefined ? c : { ...c, original: basis };
+    });
+  }
+}
+
+/** The same text, or the same but for whitespace at the end. */
+function sameText(a: string | null | undefined, b: string): boolean {
+  return a !== undefined && a !== null && (a === b || a.replace(/\s+$/, "") === b.replace(/\s+$/, ""));
 }
 
 /** The run's pending changes that later tasks build on, by path. Rejected changes are left out; accepted ones are on disk. */

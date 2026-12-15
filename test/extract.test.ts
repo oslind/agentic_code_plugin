@@ -306,12 +306,15 @@ describe("a task on a part of a function, told what extract_function would do", 
     expect(note).toContain("Tried by the same rule as the extract_function tool: it can move lines 7-11 into a new function as they are.");
     expect(note).toContain('To move them, call: {"tool":"extract_function","path":"pkg/parser.py","from":7,"to":11,"first":"for item in rest:","last":"total = len(value) + pos","name":"<a name that says what they do>"}');
     expect(note).toContain("Do not write the new function yourself.");
+    // Attempt 23: three part tasks moved their lines and then failed on the rest; the move is a whole change.
+    expect(note).toContain("Then run the tests. Moving the lines is a whole change on its own: if the tests pass, you may finish with it.");
 
     const [bad] = targetsOf("Move lines 8-9 of `Parser.parse` in pkg/parser.py into a helper method.", files({ "pkg/parser.py": PARSER }), 20);
     const refused = partNote(bad!, PARSER, tryMove(bad!, PARSER))!;
     expect(refused).toContain("lines 8-9 cannot be moved into a new function as they are: Lines 8-9 are not whole statements");
     expect(refused).toContain('The longest lines inside them that it can move as they are: lines 8-8. It writes the new function after `Parser.parse` and puts a call in their place, passing in `item` and setting `value` from what it gives back. To move them, call: {"tool":"extract_function","path":"pkg/parser.py","from":8,"to":8,"first":"value = item.strip()","last":"value = item.strip()","name":"<a name that says what they do>"}');
     expect(refused).toContain("Do not write a new function in place of these lines yourself.");
+    expect(refused).toContain("Then run the tests. Moving the lines is a whole change on its own");
     // Nothing inside can move either: every line yields.
     const gen = ["class G:", "    def run(self, xs):", "        for x in xs:", "            yield x", "            yield x + 1", "            yield x + 2", ""].join("\n");
     const [none] = targetsOf("Move lines 3-6 of `G.run` in g.py into a helper method.", files({ "g.py": gen }), 5);

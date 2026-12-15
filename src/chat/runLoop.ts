@@ -1,5 +1,5 @@
 import { escapeRegExp } from "../context/outline";
-import { changeFact, keptDrafts, pathsNamed } from "../coordinator/runFacts";
+import { changeFact, keptDrafts, NO_DRAFT_MEASURED, pathsNamed } from "../coordinator/runFacts";
 import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
 import { planRequest, planSizedMessage, PlanResult } from "../coordinator/planner";
@@ -1085,6 +1085,10 @@ export class RunLoop {
       const f = changeFact(ch);
       measured.set(ch.taskId, [...(measured.get(ch.taskId) ?? []), `${ch.path}: ${f.text}`]);
     }
+    // A task that could change files and finished without a draft of its own, from the run's log: said as measured,
+    // so its report is not repeated as a change (comparison on tomlkit, attempt 23: "Consolidated item() overloads").
+    const noDraft = new Set((await this.tasks.readLog(run.id).catch(() => [])).filter((e) => e.type === "no_changes" && e.taskId).map((e) => e.taskId!));
+    for (const t of run.tasks) if (t.status === "done" && t.fileScope.length && noDraft.has(t.id) && !measured.has(t.id)) measured.set(t.id, [NO_DRAFT_MEASURED]);
     const result = await summarizeRun(
       this.s.coordinatorProvider(workspaceRoot),
       {
