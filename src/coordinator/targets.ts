@@ -733,7 +733,7 @@ export function partNote(t: Target, text: string, move?: PartMove): string | und
     return [
       ...head,
       `Tried by the same rule as the extract_function tool: it can move lines ${move.from}-${move.to} into a new function as they are. ${moving(move)}`,
-      `Then run the tests. Moving the lines is a whole change on its own: if the tests pass, you may finish with it. Only if your task asks for more than the move, read the new function (its line numbers are new) and make that change there, in small steps, running the tests after each. Do not write the new function yourself.`,
+      `Then read the new function (its line numbers are new) and make there any further change your task asks for. Do not write the new function yourself.`,
     ].join(" ");
   }
   if (move) {
@@ -744,7 +744,7 @@ export function partNote(t: Target, text: string, move?: PartMove): string | und
       ...head,
       `Tried by the same rule as the extract_function tool, lines ${from}-${t.to} cannot be moved into a new function as they are: ${move.why}`,
       move.inside
-        ? `The longest lines inside them that it can move as they are: lines ${move.inside.from}-${move.inside.to}. ${moving(move.inside)} Then run the tests. Moving the lines is a whole change on its own: if the tests pass, you may finish with it. Only if your task asks for more than the move, read the new function and the lines left around the call (their line numbers are new) and make that change in place, in small steps, running the tests after each. Do not write a new function in place of these lines yourself.`
+        ? `The longest lines inside them that it can move as they are: lines ${move.inside.from}-${move.inside.to}. ${moving(move.inside)} Then read the new function and the lines left around the call (their line numbers are new), and make in place any further change your task asks for. Do not write a new function in place of these lines yourself.`
         : `It found no lines inside them that it can move as they are. Make your change in place, without a new function. Do not write a new function in place of these lines yourself.`,
     ].join(" ");
   }

@@ -237,9 +237,6 @@ export function hollowHints(changes: Change[]): string[] {
     .map((h) => `\`${h.name}\` in ${h.path} ${h.fresh ? "is new and has" : "now has"} no body (${h.why}): calling it does nothing. If the task asked for what it is named after, that is not done, whatever the report says.`);
 }
 
-/** The measured line for a task that could change files and finished without a draft of its own. */
-export const NO_DRAFT_MEASURED = "no file: this task finished without a change of its own, whatever its report says";
-
 /**
  * The newest draft of each file that is not rejected or put back, against the file before the request's first change
  * of it (as verification sees a run: chat/verifier.ts wholeRun).

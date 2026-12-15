@@ -501,7 +501,7 @@ const CLAIM_SV = /(?:^|[^\p{L}])(?:har|är|blev|blivit)\s+(?:nu\s+)?(?:rättat|r
 export function claimsChangeMade(text: string): boolean {
   return text
     .split(/(?<=[.!?])\s+|\n+/)
-    .some((s) => (CLAIM.test(s) && !/\b(?:not|never|no|nothing)\b|n't\b/i.test(s)) || (CLAIM_SV.test(s) && !/(?:^|[^\p{L}])(?:inte|aldrig|inget|ingen|inga)(?![\p{L}])/iu.test(s)));
+    .some((s) => (CLAIM.test(s) && !/\b(?:not|never|no)\b|n't\b/i.test(s)) || (CLAIM_SV.test(s) && !/(?:^|[^\p{L}])(?:inte|aldrig|inget|ingen|inga)(?![\p{L}])/iu.test(s)));
 }
 
 /** Whether a message names a file by its name ("README.md", "src/stats.js"). */

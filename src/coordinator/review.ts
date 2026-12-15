@@ -243,20 +243,6 @@ export function reportedWithoutDraftHint(paths: string[]): string {
   return `The report says it changed ${files}, and this task has no draft of ${paths.length === 1 ? "that file" : "those files"}: nothing was written to ${paths.length === 1 ? "it" : "them"}. Judge the change by the drafts above; a report that claims a change the drafts do not have is "revise".`;
 }
 
-/**
- * Said to the review for files a sub-agent wrote that ended as it found them, with the drafts of earlier tasks of
- * the run in them (OverlayFiles.pending leaves those writes out). Checked by rule. Comparison on tomlkit, attempt
- * 23: the review of "Consolidate item() overloads" was shown an earlier task's Array.insert change as this task's
- * draft and accepted it; the final reply then said the item() overloads were consolidated.
- */
-export function noChangeOfItsOwnFact(paths: string[]): string {
-  const one = paths.length === 1;
-  return `Checked by rule: this sub-agent wrote ${paths.join(", ")}, and ${one ? "it is" : "each is"} now exactly as it was when this task began (with the drafts of earlier tasks of the run in ${one ? "it" : "them"}): this task has no change of its own in ${one ? "that file" : "those files"}. A change there that the report describes was made by an earlier task, or not at all.`;
-}
-
-/** Said to the review when the sub-agent's drafts change nothing at all. Checked by rule. */
-export const NO_OWN_CHANGE_NOTE = 'Checked by rule: this task\'s drafts change nothing in the project. A report that says something was changed, added or fixed describes no change of this task: that is "revise".';
-
 /** Said under the drafts for the names of addedAsAsked(). Checked by rule. */
 export function addedAsAskedFact(names: string[]): string {
   const them = names.length === 1 ? "it" : "them";

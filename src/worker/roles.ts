@@ -98,7 +98,6 @@ export function notAvailable(role: AgentRole, tool: string, tools: Set<ToolName>
 /** Fixed wording added to a report when a finish rule was still not met after its reminder. No model text in it. */
 export const UNMET_NOTE = {
   noWrites: "Note from the extension: this sub-agent wrote no file in this task, although its report describes a change.",
-  noOwnChange: "Note from the extension: every file this sub-agent wrote is as it was when it began (with the drafts of earlier tasks in it), so it made no change of its own in this task, although its report describes one.",
   untested: (what: string) => `Note from the extension: this sub-agent did not run ${what} after its last change.`,
   testsRan: (code: number) => `Note from the extension: this test sub-agent's last test run after its last change exited with code ${code}${code === 0 ? "" : " (a failure, or the tests could not start)"}.`,
   testsNotRun: (changed: boolean) => `Note from the extension: this test sub-agent did not run the tests${changed ? " after its last change" : ""}, so any test results in its report are not confirmed.`,

@@ -9,7 +9,7 @@ import { OverlayFiles, pendingBase } from "../changes/overlay";
 import { removeScratchFolder, ScratchCopy } from "../changes/scratch";
 import { CommandSink } from "../checks/commandTerminal";
 import { safeFileName, untrustedSection } from "../context/untrusted";
-import { addedAsAsked, AddedFailures, draftsForReview, NO_OWN_CHANGE_NOTE, noChangeOfItsOwnFact, reportedWithoutDraft, reportedWithoutDraftHint, ReviewSkip, ReviewVerdict } from "./review";
+import { addedAsAsked, AddedFailures, draftsForReview, reportedWithoutDraft, reportedWithoutDraftHint, ReviewSkip, ReviewVerdict } from "./review";
 import { acceptanceNote, ACCEPTANCE_TIMEOUT_MS, checkOutput, checksForTask, passes, unmetNote, uselessAfter } from "./acceptance";
 import { CheckConfig, CheckResult, runAllChecks } from "../checks/runner";
 import { asksToFixFailures, failedBefore, missingNames, pinsOldValue, splitFailures, withAssertNotes } from "../checks/failures";
@@ -692,22 +692,13 @@ export class Orchestrator {
               void this.log("compare_failed", (err as Error).message, task.id);
               return [];
             });
-            // Its own change only, each file against the text it built on: an earlier task's draft of the same file is
-            // that task's work, reviewed there (comparison attempt 23: a task with no change of its own was accepted
-            // for an earlier task's change, and the final reply claimed it).
-            const mine = overlay.ownChanges(task.id);
-            // Files it wrote that ended as it found them.
-            const unchanged = [...overlay.writes.keys()].filter((p) => !mine.some((c) => c.path === p));
+            const mine = overlay.pending(task.id);
             // A drafted document's file paths, looked up in the project with every draft in it.
             const noted = mine.some((c) => writesDocumentsOnly([c.path])) ? pathHints(pathsNotThere(mine, await overlay.listFiles("**", 5000).catch(() => []))) : [];
-            if (unchanged.length) noted.push(noChangeOfItsOwnFact(unchanged));
             // A file of the task that its report says it changed, with no draft of it (comparison attempt 10).
-            const claimed = reportedWithoutDraft(summary, mine, task.fileScope).filter((p) => !unchanged.includes(p));
+            const claimed = reportedWithoutDraft(summary, mine, task.fileScope);
             if (claimed.length) noted.push(reportedWithoutDraftHint(claimed));
-            const drafts = mine.length
-              ? draftsForReview(mine, undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(mine, (p) => overlay.readFile(p)), noted, addedAsAsked(`${task.title}\n${task.instructions}`, mine))
-              : noted.length ? [...noted, NO_OWN_CHANGE_NOTE].join("\n\n") : "";
-            return this.o.reviewResult!(task, summary, drafts, signal, skip, mine, added);
+            return this.o.reviewResult!(task, summary, draftsForReview(mine, undefined, await moduleStyleOf(this.root), await projectTestText(overlay), task.instructions, await importProblems(mine, (p) => overlay.readFile(p)), noted, addedAsAsked(`${task.title}\n${task.instructions}`, mine)), signal, skip, mine, added);
           }),
         doneWhen: mine.length ? doneWhen : undefined,
         draftsNow: () => overlay.pending(task.id),

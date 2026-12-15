@@ -291,7 +291,7 @@ async function runTool(call: ToolCall, ctx: ToolContext): Promise<RawOutcome> {
           ok: true,
           output:
             draftNote(call.path, `lines ${r.from}-${r.to} moved into a new function`) +
-            `${found} The new function \`${call.name}\` is at lines ${r.helperFrom}-${r.helperTo}, after \`${r.enclosing}\`, and line ${r.from} now calls it: \`${r.call}\`. Passed in: ${names(r.passIn)}. Given back: ${names(r.giveBack)}.${untyped}${shift} Run the tests now. Moving lines out is a whole change on its own: if the tests pass, you may finish with it. Only if your task asks for more than this move, make that change next, in small steps, and run the tests after each.` +
+            `${found} The new function \`${call.name}\` is at lines ${r.helperFrom}-${r.helperTo}, after \`${r.enclosing}\`, and line ${r.from} now calls it: \`${r.call}\`. Passed in: ${names(r.passIn)}. Given back: ${names(r.giveBack)}.${untyped}${shift} Read the new function and the call, make the change your task asks for, and run the tests.` +
             (await writeWarning(ctx, call.path, text, r.edited)),
           wrote: call.path,
         };
