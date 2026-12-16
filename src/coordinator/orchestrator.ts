@@ -25,7 +25,7 @@ import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { normalizeWorkspacePath } from "../tools/paths";
-import { documentPurpose, hasFacts, measureRun, onlyDocumentsSoFar, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly } from "./runFacts";
+import { documentPurpose, hasFacts, measureRun, onlyDocumentsSoFar, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly, writesProseOnly } from "./runFacts";
 import { commandEventData, ContextNote, CoordinatorReply, GaveUpError, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
 import { DraftsNow, draftsOf } from "../changes/draftsNow";
 
@@ -249,9 +249,15 @@ export class Orchestrator {
       if (this.o.signal?.aborted) break;
       const run = await this.o.store.load(this.o.runId);
       // A task that failed for good holds back the tasks planned after it only where they need what it was to add
-      // (needsWhatFailed): a file that is still not there, or a name they give.
+      // (needsWhatFailed): a file that is still not there, or a name they give. A document (a results file, a report)
+      // needs nothing a failed task was to add: it says what was done and what was not (writesProseOnly). Comparison on tomlkit,
+      // attempt 26: CHANGES.md waited for three test tasks that failed, one on a test file that was to be new, so it
+      // never started, and the run had no CHANGES.md although the request asked for one, failures included.
       const notAdded = await this.notAddedByFailed(run);
-      for (const task of readyTasks(run, (failed, waiting) => !needsWhatFailed(waiting, notAdded.get(failed.id)))) {
+      const ready = readyTasks(run, (failed, waiting) => writesProseOnly(waiting.fileScope) || !needsWhatFailed(waiting, notAdded.get(failed.id)));
+      // With nothing running and nothing else able to start, a document that waits for tasks that will never start
+      // (held back by a failure) starts too: what it waits for has ended as far as this run goes.
+      for (const task of ready.length || active.size ? ready : documentsLeftWaiting(run)) {
         if (active.size >= this.o.maxParallel) break;
         if (active.has(task.id)) continue;
         active.set(task.id, this.runTask(task).finally(() => active.delete(task.id)));
@@ -375,15 +381,18 @@ export class Orchestrator {
         ),
       });
     }
-    // A task it was planned after failed for good, and this one starts all the same (readyTasks, needsWhatFailed).
-    const failed = task.dependsOn.map((id) => run.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && t.status === "failed");
+    // A task it was planned after failed for good, and this one starts all the same (readyTasks, needsWhatFailed), or
+    // a document whose tasks will never start (documentsLeftWaiting).
+    const failed = task.dependsOn.map((id) => run.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && (t.status === "failed" || t.status === "pending"));
     if (failed.length) {
       const one = failed.length === 1;
       parts.push({
         name: "the tasks before it that did not finish",
         priority: 88,
         text: untrustedSection(
-          `${one ? "A task" : `${failed.length} tasks`} planned before yours did not finish, and what ${one ? "it" : "they"} drafted was set aside: the files are as they were before ${one ? "it" : "them"}. Your own task still stands. Do it on the files as they are now, and read them first. If your task needs something ${one ? "that task" : "those tasks"} had to add (a function, a class, a setting), do not write it yourself and do not work around it: finish at once and say in your summary what is missing.`,
+          writesProseOnly(task.fileScope)
+            ? `${one ? "A task" : `${failed.length} tasks`} planned before yours did not finish, and what ${one ? "it" : "they"} drafted was set aside: the files are as they were before ${one ? "it" : "them"}. Your document still stands. Where it tells of the work, write ${one ? "that task" : "each of those tasks"} as not done, by its title, and never as done: the project's files and the reports of the tasks that did finish say what was done.`
+            : `${one ? "A task" : `${failed.length} tasks`} planned before yours did not finish, and what ${one ? "it" : "they"} drafted was set aside: the files are as they were before ${one ? "it" : "them"}. Your own task still stands. Do it on the files as they are now, and read them first. If your task needs something ${one ? "that task" : "those tasks"} had to add (a function, a class, a setting), do not write it yourself and do not work around it: finish at once and say in your summary what is missing.`,
           "the tasks before yours that did not finish",
           failed.map((t) => `- "${t.title}"${t.fileScope.length ? ` (${t.fileScope.slice(0, 3).join(", ")})` : ""}: ${(t.error ?? "failed").replace(/\s+/g, " ").slice(0, 200)}`).join("\n"),
         ),
@@ -592,9 +601,13 @@ export class Orchestrator {
       const briefing = checkpoint ? undefined : await this.briefingFor(fresh);
       const note: ContextNote[] | undefined = briefing && [...briefing.notes, ...this.previousAttemptNote(fresh), ...(accepted ? [{ name: "the checks its result must pass", priority: 90, text: accepted }] : [])];
       await this.setStatus(task, "running");
-      const before = fresh.dependsOn.map((id) => planned.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && t.status === "failed");
+      const before = fresh.dependsOn.map((id) => planned.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && (t.status === "failed" || t.status === "pending"));
       if (before.length && !checkpoint) {
-        await this.log("starts_after_failure", `Starts although ${before.map((t) => `"${t.title}"`).join(", ")} did not finish: no file that task was to create is missing and this task names nothing it was to add, so it does its own work on the files as they are`, task.id, { failed: before.map((t) => t.id) });
+        const document = writesProseOnly(fresh.fileScope);
+        const why = document
+          ? "this task writes a document, which says what was done and what was not"
+          : "no file that task was to create is missing and this task names nothing it was to add, so it does its own work on the files as they are";
+        await this.log("starts_after_failure", `Starts although ${before.map((t) => `"${t.title}"`).join(", ")} did not finish: ${why}`, task.id, { failed: before.map((t) => t.id), ...(document ? { document: true } : {}) });
       }
       // The project as on disk, plus what earlier tasks of this run proposed.
       const run = await this.o.store.load(this.o.runId);
@@ -1046,4 +1059,24 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       r();
     }
   });
+}
+
+/**
+ * Documents left waiting when the run can go no further: pending tasks that write prose only (writesProseOnly),
+ * whose tasks have all ended or will never start, none of them stopped by the user and none another such document.
+ * Called only when nothing runs and nothing else is ready, so a task they wait for that is still pending is held
+ * back for good by a failure before it.
+ */
+export function documentsLeftWaiting(run: Pick<Run, "tasks">): Task[] {
+  const byId = new Map(run.tasks.map((t) => [t.id, t]));
+  const waiting = (t: Task) => t.status === "pending" && writesProseOnly(t.fileScope);
+  return run.tasks.filter(
+    (t) =>
+      waiting(t) &&
+      t.dependsOn.some((d) => byId.get(d)?.status !== "done") &&
+      t.dependsOn.every((d) => {
+        const dep = byId.get(d);
+        return !!dep && (dep.status === "done" || dep.status === "failed" || (dep.status === "pending" && !waiting(dep)));
+      }),
+  );
 }

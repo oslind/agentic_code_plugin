@@ -360,6 +360,8 @@ export function eventToEntry(event: RunEvent, tasks: Task[]): FeedEntry | undefi
       // the plan's, a model's text.
       const failed = Array.isArray(data.failed) ? data.failed.length : 0;
       if (!failed) return undefined;
+      // A document starts whatever failed before it (orchestrator.runAll): it tells what was done and what was not.
+      if (data.document === true) return agent({ text: `${failed === 1 ? "The task" : `${failed} tasks`} planned before mine did not finish. I write a document, so I start all the same and write ${failed === 1 ? "it" : "them"} as not done.`, tag: "after a failure" });
       return agent({ text: `${failed === 1 ? "The task" : `${failed} tasks`} planned before mine did not finish. My task names nothing ${failed === 1 ? "it was" : "they were"} to add and no file is missing, so I start on the files as they are and do my own part.`, tag: "after a failure" });
     }
     case "target_size": {
