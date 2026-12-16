@@ -5,7 +5,7 @@ import { untrustedSection } from "../context/untrusted";
 import { callStructured, PLAN_MAX_TOKENS } from "../llm/structured";
 import { ModelProvider } from "../providers/types";
 import { SkillCatalog, skillIndex, skillText, SKILL_RULE, MAX_TASK_SKILLS } from "../skills/catalog";
-import { DEFAULT_MAX_TASKS, documentsNamed, dropBlankPaths, dropUnknownDependencies, joinDocumentWriters, mergeExtraTasks, MAX_TASKS, Plan, planSchema, planSchemaFilesChosenLater, putBackKeptTasks, Repair, repairPlan, snapScopes, writersForNamedDocuments } from "./plan";
+import { DEFAULT_MAX_TASKS, dropBlankPaths, dropUnknownDependencies, joinDocumentWriters, mergeExtraTasks, MAX_TASKS, Plan, planSchema, planSchemaFilesChosenLater, putBackKeptTasks, Repair, repairPlan, snapScopes } from "./plan";
 import { pathsOfTree } from "../context/budget";
 import { ProjectFiles } from "../tools/sandbox";
 import { coordinatePart } from "./coordinate";
@@ -114,8 +114,6 @@ export interface PlanResult {
   snappedScopes?: { taskId: string; from: string; to: string }[];
   /** Tasks that wrote the same document, joined into one by joinDocumentWriters(). */
   joined?: { taskId: string; into: string }[];
-  /** New documents the user's words name that no task wrote, given to the task that names them (writersForNamedDocuments). */
-  documentsGiven?: { taskId: string; path: string }[];
   /**
    * Tasks measured as larger than a sub-agent can have in front of it: those the first plan had, which went back
    * to the planner, and those the plan still has. Set when the project's files were given.
@@ -329,8 +327,7 @@ export async function planRequest(
   const snapped = snapScopes(plan, pathsOfTree(input.fileTree), [input.request, input.userWords ?? ""].join("\n"), input.userWords?.trim() || input.request);
   const covered = coverReferences(snapped.plan, input.references, [input.userWords ?? "", input.request].join("\n"), taskLimit(input));
   const documents = joinDocumentWriters(covered.plan);
-  const writers = writersForNamedDocuments(documents.plan, await newDocuments(input.userWords, input.fileTree, project));
-  const repaired = repairPlan(writers.plan);
+  const repaired = repairPlan(documents.plan);
   const left = project ? await oversizedTasks(repaired.plan.tasks, project, provider.contextWindow, seen).catch(() => []) : [];
   return {
     ...repaired,
@@ -339,28 +336,9 @@ export async function planRequest(
     snappedScopes: snapped.snapped,
     addedReferences: covered.added,
     ...(documents.joined.length ? { joined: documents.joined } : {}),
-    ...(writers.given.length ? { documentsGiven: writers.given } : {}),
     // Nothing was left out when what is used is the plan that was sent back (no valid reply followed it).
     ...(project ? { sizes: { sentBack, left, ...(plan !== first && offPlace.length ? { offPlace } : {}) } } : {}),
   };
-}
-
-/**
- * The documents the user's own words name that are not in the project: in neither the file listing nor, when the
- * project is given, on disk. Empty without the user's words, or with neither a listing nor the project to look in.
- */
-async function newDocuments(userWords: string | undefined, fileTree: string | undefined, project: Pick<ProjectFiles, "readFile"> | undefined): Promise<Set<string>> {
-  if (!userWords?.trim() || (!fileTree && !project)) return new Set();
-  const listed = new Set(pathsOfTree(fileTree));
-  const out = new Set<string>();
-  for (const doc of documentsNamed(userWords)) {
-    if (listed.has(doc)) continue;
-    // Only a file the project says is not there is new: any other answer (a file too large to read, one that may
-    // hold secrets) leaves it as one that may exist, and nothing is given.
-    if (project && !(await project.readFile(doc, 1).then(() => false, (e: unknown) => (e as { missing?: boolean } | undefined)?.missing === true || (e as { code?: string } | undefined)?.code === "ENOENT"))) continue;
-    out.add(doc);
-  }
-  return out;
 }
 
 /**
