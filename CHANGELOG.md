@@ -2,6 +2,36 @@
 
 Every released version of Agentic Code, newest first. Each GitHub release carries the VSIX and its SHA-256 checksum.
 
+## 0.9.0 (2026-12-16)
+
+Breaking up long functions on a small local model: everything from PR #73. It builds on 0.8.0's survey and task sizing, for requests such as "analyse this package and refactor what you find", on qwen3:8b with an 8k context window.
+
+Measured with the three-way comparison on tomlkit (analyse and refactor the package; qwen3:8b at 8,192 tokens, Ollama, RTX 2070 8 GB, `agentic.delegation.survey` set to `always`): **70.7 of 100 as run** (0.8.0: 60.2). The strict reading gives 58.7, and counting only the drafts the review accepted gives 60.0. One run varies by about ten points. Claude scored 97 on the same task. The e2e scenario set was not run on this version.
+
+### Moving lines into a new function
+
+- **`extract_function`**: the extension itself moves a part of a function into a new function, in Python and JavaScript. A sub-agent gives the part's line numbers, the text of its first and last line, and a name. The extension writes the new function after the one the lines came from and puts the call in their place. It passes in the names the lines read that were set before them, and it gives back the names that are read after them. A move it cannot make safely is refused with the reason, for example lines that are not whole statements, a return that not every path reaches, a loop jump out of the lines, or a name set only on some paths. A refusal also names the longest lines inside the part that can move. If earlier drafts moved the lines, they are found again by their first and last line. New Python functions take their types from the function they came out of. The edit is a draft like any other, under the same **Edit files** approval and sensitive-file rules.
+- **The tool is offered only to a task on a part of a function** in Python or JavaScript. Before the sub-agent starts, its note tries the move and gives the exact call, or the tool's reason for refusing.
+
+### Parts of a long function
+
+- **A function too large for one sub-agent is listed by its parts**: the blocks of code directly inside it, each with its lines and its first line of code. A part never cuts a branch (`elif`, `else`, `except`, `finally`). A function's own first line, a signature over several lines and a docstring are in no part. In Python, a set or dict written over several lines counts as one piece.
+- **Parts wait for whatever the task they replace waited for**, so a part of a change that waits for a report is held for the report too.
+- **"lines 1084-1127", "(1084-1127)" and lists of ranges are all read as parts.** Lines that were a part before earlier drafts changed the file are followed to the part they are now.
+- **A part's note** (one for each part the task names, up to three) says where a new function goes, which names to pass in and give back, the lines where the part returns, and any `break` or `continue` that cannot move.
+
+### Planning
+
+- **Changes are planned from what the report chooses.** Code tasks that wait for a report or for research, directly or through another task, are planned again from all of that work once it is done. If your message names the document they wait for (an `ANALYSIS.md`), it is written from your message and the code. The planner's guesses about what it will choose are left out.
+- **A document you ask for that no task writes** (such as `CHANGES.md`) goes to the task that names it, when that task writes no code.
+- **A change whose files a report will pick** is held until the report is done instead of being refused. If no plan can be made after research, the answer says that nothing was changed.
+- **A fix-up plan keeps to the places already chosen**: a size send-back offers it no other place.
+- **A document about the work is never held back by a failure.** A task that writes only prose (Markdown, reStructuredText, AsciiDoc, or a capitalised name such as `CHANGES`) still starts when a task it waits for failed, and it writes that task as not done.
+
+### Known limits
+
+- In the tomlkit run, a fix-up task changed a function the report never chose (`Container._validate_table_candidate`). Its review accepted the change as "preserving error checks". In fact it lets a table that is defined twice through, and no test catches it. Reviews still cannot catch a weakened check that the tests do not cover.
+
 ## 0.8.0 (2026-12-13)
 
 Large tasks on a small local model: everything from PR #72. Built for requests about a whole project, such as "analyse this package and refactor what you find", on qwen3:8b at an 8k context window.
