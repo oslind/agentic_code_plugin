@@ -33,6 +33,11 @@ export interface SynthesisInput {
   deniedCommands?: string[];
   /** For a question about many files: how many the researchers opened, as a fact checked by rule (coverageFact). */
   coverage?: string;
+  /**
+   * Set when the coordinator chose to make the change the message asks for and no plan for it could be made: why,
+   * in one line. Nothing ran after the research, so the answer is told that nothing was changed or written.
+   */
+  planFailed?: string;
 }
 
 export interface SynthesisResult {
@@ -93,6 +98,13 @@ export function buildSynthesisMessages(input: SynthesisInput, contextWindow: num
   const head = [`The user's message:\n${input.question.trim()}`];
   if (input.draft?.trim()) head.push(`Your first short reply was (use it only as a hint):\n${input.draft.trim()}`);
   if (input.coverage) head.push(input.coverage);
+  // Comparison on tomlkit, attempt 19: the plan was refused four times, and the answer from the survey listed four
+  // changes, a CHANGES.md and "pytest ran 15 tests, all passed".
+  if (input.planFailed !== undefined) {
+    head.push(
+      `Checked by rule: the message asks for changes, and the plan for them could not be made${input.planFailed ? ` (${input.planFailed})` : ""}. So no sub-agent changed or wrote anything and no test was run: every file the message asks for is still unwritten. Your first sentence says so. Never write a list of changes, a CHANGES.md or a test result as if they were made.`,
+    );
+  }
   if (input.limitReached) head.push("The research round limit was reached, so no more sub-agents can be sent. Answer with what was found and list what is still unknown.");
   // Run 3 of the e2e suite: researchers ran npm test, it failed, and the answer never said so.
   const failed = input.failedCommands ?? [];

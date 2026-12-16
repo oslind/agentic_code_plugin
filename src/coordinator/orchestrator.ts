@@ -19,12 +19,13 @@ import { ProviderError } from "../providers/openaiCompatible";
 import { ModelProvider } from "../providers/types";
 import { needsWhatFailed, NotAdded, readyTasks, TaskStore } from "../state/taskStore";
 import { PendingChange, Run, Task } from "../state/types";
-import { roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
+import { partNote, roomLines, scopeTexts, sizeNote, Target, targetRoom, targetsOf, tooLarge } from "./targets";
+import { tryMove } from "../changes/extract";
 import { MIN_PREPARE_WINDOW } from "../worker/prepare";
 import { ToolCall } from "../tools/protocol";
 import { WorkspaceSandbox } from "../tools/sandbox";
 import { normalizeWorkspacePath } from "../tools/paths";
-import { documentPurpose, hasFacts, measureRun, onlyDocumentsSoFar, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly } from "./runFacts";
+import { documentPurpose, hasFacts, measureRun, onlyDocumentsSoFar, pathHints, pathsNotThere, runFactsText, writesDocumentsOnly, writesProseOnly } from "./runFacts";
 import { commandEventData, ContextNote, CoordinatorReply, GaveUpError, InboxMessage, OutOfStepsError, Worker } from "../worker/worker";
 import { DraftsNow, draftsOf } from "../changes/draftsNow";
 
@@ -117,6 +118,8 @@ export interface OrchestratorOptions {
 /** Most commands of one sub-agent that are run again without its drafts, and most added failure lines it is shown. */
 const MAX_COMPARED_COMMANDS = 3;
 const MAX_ADDED_SHOWN = 6;
+/** Most parts of a function one task is told about before its first step, each in a note of its own. */
+const MAX_PART_NOTES = 3;
 
 export interface RunOutcome {
   done: string[];
@@ -246,9 +249,15 @@ export class Orchestrator {
       if (this.o.signal?.aborted) break;
       const run = await this.o.store.load(this.o.runId);
       // A task that failed for good holds back the tasks planned after it only where they need what it was to add
-      // (needsWhatFailed): a file that is still not there, or a name they give.
+      // (needsWhatFailed): a file that is still not there, or a name they give. A document (a results file, a report)
+      // needs nothing a failed task was to add: it says what was done and what was not (writesProseOnly). Comparison on tomlkit,
+      // attempt 26: CHANGES.md waited for three test tasks that failed, one on a test file that was to be new, so it
+      // never started, and the run had no CHANGES.md although the request asked for one, failures included.
       const notAdded = await this.notAddedByFailed(run);
-      for (const task of readyTasks(run, (failed, waiting) => !needsWhatFailed(waiting, notAdded.get(failed.id)))) {
+      const ready = readyTasks(run, (failed, waiting) => writesProseOnly(waiting.fileScope) || !needsWhatFailed(waiting, notAdded.get(failed.id)));
+      // With nothing running and nothing else able to start, a document that waits for tasks that will never start
+      // (held back by a failure) starts too: what it waits for has ended as far as this run goes.
+      for (const task of ready.length || active.size ? ready : documentsLeftWaiting(run)) {
         if (active.size >= this.o.maxParallel) break;
         if (active.has(task.id)) continue;
         active.set(task.id, this.runTask(task).finally(() => active.delete(task.id)));
@@ -372,15 +381,18 @@ export class Orchestrator {
         ),
       });
     }
-    // A task it was planned after failed for good, and this one starts all the same (readyTasks, needsWhatFailed).
-    const failed = task.dependsOn.map((id) => run.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && t.status === "failed");
+    // A task it was planned after failed for good, and this one starts all the same (readyTasks, needsWhatFailed), or
+    // a document whose tasks will never start (documentsLeftWaiting).
+    const failed = task.dependsOn.map((id) => run.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && (t.status === "failed" || t.status === "pending"));
     if (failed.length) {
       const one = failed.length === 1;
       parts.push({
         name: "the tasks before it that did not finish",
         priority: 88,
         text: untrustedSection(
-          `${one ? "A task" : `${failed.length} tasks`} planned before yours did not finish, and what ${one ? "it" : "they"} drafted was set aside: the files are as they were before ${one ? "it" : "them"}. Your own task still stands. Do it on the files as they are now, and read them first. If your task needs something ${one ? "that task" : "those tasks"} had to add (a function, a class, a setting), do not write it yourself and do not work around it: finish at once and say in your summary what is missing.`,
+          writesProseOnly(task.fileScope)
+            ? `${one ? "A task" : `${failed.length} tasks`} planned before yours did not finish, and what ${one ? "it" : "they"} drafted was set aside: the files are as they were before ${one ? "it" : "them"}. Your document still stands. Where it tells of the work, write ${one ? "that task" : "each of those tasks"} as not done, by its title, and never as done: the project's files and the reports of the tasks that did finish say what was done.`
+            : `${one ? "A task" : `${failed.length} tasks`} planned before yours did not finish, and what ${one ? "it" : "they"} drafted was set aside: the files are as they were before ${one ? "it" : "them"}. Your own task still stands. Do it on the files as they are now, and read them first. If your task needs something ${one ? "that task" : "those tasks"} had to add (a function, a class, a setting), do not write it yourself and do not work around it: finish at once and say in your summary what is missing.`,
           "the tasks before yours that did not finish",
           failed.map((t) => `- "${t.title}"${t.fileScope.length ? ` (${t.fileScope.slice(0, 3).join(", ")})` : ""}: ${(t.error ?? "failed").replace(/\s+/g, " ").slice(0, 200)}`).join("\n"),
         ),
@@ -519,16 +531,35 @@ export class Orchestrator {
    * note when one of them is more than it can have in front of it. Comparison on tomlkit: a sub-agent given a
    * class of 1,357 lines used every step it had. Counted, and said as a fact with a way to work; no model call.
    */
-  private async placeFor(task: Task, texts: ReadonlyMap<string, string>): Promise<{ targets: Target[]; note?: ContextNote }> {
+  private async placeFor(task: Task, texts: ReadonlyMap<string, string>, changes: readonly PendingChange[] = []): Promise<{ targets: Target[]; notes: ContextNote[] }> {
     const window = this.o.provider.contextWindow;
     const room = targetRoom(window);
-    const targets = targetsOf(`${task.title}\n${task.instructions}`, texts, room);
-    const large = tooLarge(task, texts, room);
-    if (!large) return { targets };
+    // Each file as it was before this run's drafts changed it, where they did: lines a task gives may be from then.
+    const runStart = new Map<string, string>();
+    for (const [path, now] of texts) {
+      const first = changes.find((c) => c.path === path)?.original;
+      if (typeof first === "string" && first !== now) runStart.set(path, first);
+    }
+    const targets = targetsOf(`${task.title}\n${task.instructions}`, texts, room, runStart);
+    // A task on parts of a function: where a new function for each goes and what it shares with the rest (counted).
+    // Each part it names, not the first only (comparison on tomlkit, attempt 22: a task on three parts was told about one).
+    const parts = targets.filter((t) => t.within && t.name).slice(0, MAX_PART_NOTES);
+    const notes: ContextNote[] = [];
+    for (const [i, part] of parts.entries()) {
+      const text = texts.get(part.path) ?? "";
+      const partText = partNote(part, text, tryMove(part, text));
+      if (!partText) continue;
+      // After one part moves, the lines below it have new numbers: the tool finds them by their first and last line.
+      const later = i > 0 ? " The lines above these may have moved by then: extract_function finds these by their first and last line when their numbers have changed." : "";
+      notes.push({ name: parts.length > 1 ? `where part ${i + 1} of a function it changes sits` : "where the part of a function it changes sits", priority: 80 - i, text: partText + later });
+      await this.log("target_part", partText, task.id, { path: part.path, name: part.name, from: part.from, to: part.to, within: part.within, ...(part.planned ? { planned: part.planned } : {}) });
+    }
+    const large = tooLarge(task, texts, room, false, runStart);
+    if (!large) return { targets, notes };
     await this.log("target_size", large.fact, task.id, { lines: roomLines(room), targets: large.targets.map((t) => ({ path: t.path, name: t.name, from: t.from, to: t.to, total: t.total, whole: t.whole })) });
     // The lines of a named place are shown in advance when the window is large enough for advance reads at all.
     const shown = window >= MIN_PREPARE_WINDOW && large.targets.some((t) => !t.whole);
-    return { targets, note: { name: "the size of what it is to change", priority: 85, text: sizeNote(large, window, shown) } };
+    return { targets, notes: [{ name: "the size of what it is to change", priority: 85, text: sizeNote(large, window, shown) }, ...notes] };
   }
 
   /** What the last attempt left behind, so a retry can build on it instead of starting blind. */
@@ -570,9 +601,13 @@ export class Orchestrator {
       const briefing = checkpoint ? undefined : await this.briefingFor(fresh);
       const note: ContextNote[] | undefined = briefing && [...briefing.notes, ...this.previousAttemptNote(fresh), ...(accepted ? [{ name: "the checks its result must pass", priority: 90, text: accepted }] : [])];
       await this.setStatus(task, "running");
-      const before = fresh.dependsOn.map((id) => planned.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && t.status === "failed");
+      const before = fresh.dependsOn.map((id) => planned.tasks.find((t) => t.id === id)).filter((t): t is Task => !!t && (t.status === "failed" || t.status === "pending"));
       if (before.length && !checkpoint) {
-        await this.log("starts_after_failure", `Starts although ${before.map((t) => `"${t.title}"`).join(", ")} did not finish: no file that task was to create is missing and this task names nothing it was to add, so it does its own work on the files as they are`, task.id, { failed: before.map((t) => t.id) });
+        const document = writesProseOnly(fresh.fileScope);
+        const why = document
+          ? "this task writes a document, which says what was done and what was not"
+          : "no file that task was to create is missing and this task names nothing it was to add, so it does its own work on the files as they are";
+        await this.log("starts_after_failure", `Starts although ${before.map((t) => `"${t.title}"`).join(", ")} did not finish: ${why}`, task.id, { failed: before.map((t) => t.id), ...(document ? { document: true } : {}) });
       }
       // The project as on disk, plus what earlier tasks of this run proposed.
       const run = await this.o.store.load(this.o.runId);
@@ -592,8 +627,8 @@ export class Orchestrator {
       const written = texts ? [...texts.values()].reduce((n, t) => n + estimateTokens(t), 0) : 0;
       const window = this.o.provider.contextWindow;
       const headShare = briefing?.headShare !== undefined && window > 0 ? Math.max(HEAD_SHARE, briefing.headShare - written / window) : briefing?.headShare;
-      const place = texts ? await this.placeFor(fresh, texts) : undefined;
-      if (place?.note) note!.push(place.note);
+      const place = texts ? await this.placeFor(fresh, texts, run.changes) : undefined;
+      if (place?.notes.length) note!.push(...place.notes);
       if (checkpoint) {
         // Drafts it already put up for review are pending changes of the run (or were decided): those are not restored.
         const recorded = new Set((run.changes ?? []).filter((c) => c.taskId === task.id).map((c) => c.path));
@@ -1024,4 +1059,24 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       r();
     }
   });
+}
+
+/**
+ * Documents left waiting when the run can go no further: pending tasks that write prose only (writesProseOnly),
+ * whose tasks have all ended or will never start, none of them stopped by the user and none another such document.
+ * Called only when nothing runs and nothing else is ready, so a task they wait for that is still pending is held
+ * back for good by a failure before it.
+ */
+export function documentsLeftWaiting(run: Pick<Run, "tasks">): Task[] {
+  const byId = new Map(run.tasks.map((t) => [t.id, t]));
+  const waiting = (t: Task) => t.status === "pending" && writesProseOnly(t.fileScope);
+  return run.tasks.filter(
+    (t) =>
+      waiting(t) &&
+      t.dependsOn.some((d) => byId.get(d)?.status !== "done") &&
+      t.dependsOn.every((d) => {
+        const dep = byId.get(d);
+        return !!dep && (dep.status === "done" || dep.status === "failed" || (dep.status === "pending" && !waiting(dep)));
+      }),
+  );
 }

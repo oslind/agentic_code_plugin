@@ -5,7 +5,7 @@ import { untrustedSection } from "../context/untrusted";
 import { callStructured, PLAN_MAX_TOKENS } from "../llm/structured";
 import { ModelProvider } from "../providers/types";
 import { SkillCatalog, skillIndex, skillText, SKILL_RULE, MAX_TASK_SKILLS } from "../skills/catalog";
-import { DEFAULT_MAX_TASKS, dropBlankPaths, dropUnknownDependencies, joinDocumentWriters, mergeExtraTasks, MAX_TASKS, Plan, planSchema, putBackKeptTasks, Repair, repairPlan, snapScopes } from "./plan";
+import { DEFAULT_MAX_TASKS, documentsNamed, dropBlankPaths, dropUnknownDependencies, joinDocumentWriters, mergeExtraTasks, MAX_TASKS, Plan, planSchema, planSchemaFilesChosenLater, putBackKeptTasks, Repair, repairPlan, snapScopes, writersForNamedDocuments } from "./plan";
 import { pathsOfTree } from "../context/budget";
 import { ProjectFiles } from "../tools/sandbox";
 import { coordinatePart } from "./coordinate";
@@ -75,7 +75,7 @@ export interface PlanInput {
   /**
    * Places the survey points at that one sub-agent can hold whole (chat/survey.ts fittingPlaces), as counted
    * lines of text. Offered in the size send-back as what a task can be planned on instead, never in a plan made
-   * from `found`: that plan carries out what the finished work chose.
+   * from `found` or with `keepsToPlaces`: that plan carries out what was already chosen.
    */
   fits?: string[];
   /**
@@ -85,6 +85,19 @@ export interface PlanInput {
   found?: string;
   /** For the same: the tasks planned before that work was done, in the first planner's words. Fenced. */
   waiting?: string;
+  /**
+   * A plan that carries out work already chosen without `found`: a fix-up round of what verification found missing
+   * (chat/verifier.ts). As for a plan made from `found`, a size send-back offers no other place and the reply keeps
+   * to the places sent back. Comparison on tomlkit, attempts 16 and 18: sent back for size, the fix-up plan took a
+   * small place from the offered list, and attempt 18's task there only relabelled comments.
+   */
+  keepsToPlaces?: boolean;
+  /**
+   * The plan's held tasks are planned again once what they wait for is done (chat/runLoop.ts: the first plan of a
+   * message, staged by plan.ts stageAfterFindings). A task that changes files may then leave its files to that plan
+   * when it waits for a task that finds out what to change (plan.ts planSchemaFilesChosenLater).
+   */
+  filesChosenLater?: boolean;
   /** Most tasks the plan may have (agentic.delegation.maxTasks). */
   maxTasks?: number;
   /** Skills the planner may give tasks, and its own planning skills. */
@@ -101,6 +114,8 @@ export interface PlanResult {
   snappedScopes?: { taskId: string; from: string; to: string }[];
   /** Tasks that wrote the same document, joined into one by joinDocumentWriters(). */
   joined?: { taskId: string; into: string }[];
+  /** New documents the user's words name that no task wrote, given to the task that names them (writersForNamedDocuments). */
+  documentsGiven?: { taskId: string; path: string }[];
   /**
    * Tasks measured as larger than a sub-agent can have in front of it: those the first plan had, which went back
    * to the planner, and those the plan still has. Set when the project's files were given.
@@ -278,7 +293,7 @@ export async function planRequest(
   // into whatever it replies (putBackKeptTasks).
   let first: Plan | undefined;
   // A plan made from finished work: the reply to a size send-back keeps to the places sent back (partsOnly).
-  const fromFindings = Boolean(input.found?.trim());
+  const fromFindings = Boolean(input.found?.trim()) || input.keepsToPlaces === true;
   let offPlace: OffPlace[] = [];
   const keepToPlaces = (v: unknown) => {
     if (!first || !fromFindings) return v;
@@ -291,7 +306,7 @@ export async function planRequest(
     maxTokens: PLAN_MAX_TOKENS,
     provider,
     messages,
-    schema: planSchema.refine((p) => p.tasks.length <= taskLimit(input), {
+    schema: (input.filesChosenLater ? planSchemaFilesChosenLater : planSchema).refine((p) => p.tasks.length <= taskLimit(input), {
       message: `Too many tasks: at most ${taskLimit(input)}. Merge the smallest related tasks.`,
       path: ["tasks"],
     }),
@@ -314,7 +329,8 @@ export async function planRequest(
   const snapped = snapScopes(plan, pathsOfTree(input.fileTree), [input.request, input.userWords ?? ""].join("\n"), input.userWords?.trim() || input.request);
   const covered = coverReferences(snapped.plan, input.references, [input.userWords ?? "", input.request].join("\n"), taskLimit(input));
   const documents = joinDocumentWriters(covered.plan);
-  const repaired = repairPlan(documents.plan);
+  const writers = writersForNamedDocuments(documents.plan, await newDocuments(input.userWords, input.fileTree, project));
+  const repaired = repairPlan(writers.plan);
   const left = project ? await oversizedTasks(repaired.plan.tasks, project, provider.contextWindow, seen).catch(() => []) : [];
   return {
     ...repaired,
@@ -323,9 +339,28 @@ export async function planRequest(
     snappedScopes: snapped.snapped,
     addedReferences: covered.added,
     ...(documents.joined.length ? { joined: documents.joined } : {}),
+    ...(writers.given.length ? { documentsGiven: writers.given } : {}),
     // Nothing was left out when what is used is the plan that was sent back (no valid reply followed it).
     ...(project ? { sizes: { sentBack, left, ...(plan !== first && offPlace.length ? { offPlace } : {}) } } : {}),
   };
+}
+
+/**
+ * The documents the user's own words name that are not in the project: in neither the file listing nor, when the
+ * project is given, on disk. Empty without the user's words, or with neither a listing nor the project to look in.
+ */
+async function newDocuments(userWords: string | undefined, fileTree: string | undefined, project: Pick<ProjectFiles, "readFile"> | undefined): Promise<Set<string>> {
+  if (!userWords?.trim() || (!fileTree && !project)) return new Set();
+  const listed = new Set(pathsOfTree(fileTree));
+  const out = new Set<string>();
+  for (const doc of documentsNamed(userWords)) {
+    if (listed.has(doc)) continue;
+    // Only a file the project says is not there is new: any other answer (a file too large to read, one that may
+    // hold secrets) leaves it as one that may exist, and nothing is given.
+    if (project && !(await project.readFile(doc, 1).then(() => false, (e: unknown) => (e as { missing?: boolean } | undefined)?.missing === true || (e as { code?: string } | undefined)?.code === "ENOENT"))) continue;
+    out.add(doc);
+  }
+  return out;
 }
 
 /**

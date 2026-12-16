@@ -396,6 +396,50 @@ describe("Orchestrator without git", () => {
     expect(eventToEntry(log.find((e) => e.type === "starts_after_failure")!, (await store.load(runId)).tasks)).toMatchObject({ tag: "after a failure", text: "The task planned before mine did not finish. My task names nothing it was to add and no file is missing, so I start on the files as they are and do my own part." });
   });
 
+  it("starts a document after failed tasks whatever they were to add, told to write them as not done (tomlkit comparison, attempt 26)", async () => {
+    // Attempt 26: CHANGES.md waited for test tasks that failed, one on a new test file, so it never started.
+    const t = (id: string, title: string, instructions: string, fileScope: string[], dependsOn: string[]): NewTask => ({ id, title, instructions, fileScope, dependsOn });
+    const runId = await setup([
+      t("tests", "Test the helper", "Add tests for `_helper` in tests/test_new.py.", ["tests/test_new.py"], []),
+      t("use", "Use the helper", "Call `_helper` from pkg/a.py.", ["pkg/a.py"], ["tests"]),
+      t("changes", "Write CHANGES", "Write CHANGES.md with each change and the tests for `_helper`.", ["CHANGES.md"], ["tests"]),
+    ]);
+    const seen: ChatRequest[] = [];
+    const provider = scripted({ "Test the helper": [], "Write CHANGES": [write("CHANGES.md", "# Changes\n\nTest the helper: not done.\n"), finish] }, seen);
+    const outcome = await make(runId, provider, { maxParallel: 1 }).o.run();
+    expect(outcome.failed).toEqual(["tests"]);
+    expect(outcome.done).toEqual(["changes"]);
+    // A code task after a failed one that was to create a file still waits.
+    expect(outcome.blocked).toEqual(["use"]);
+    const first = seen.find((r) => /^Task: Write CHANGES$/m.test(r.messages[1]!.content))!.messages[1]!.content;
+    expect(first).toMatch(/A task planned before yours did not finish[\s\S]*Your document still stands\. Where it tells of the work, write that task as not done, by its title, and never as done/);
+    expect(first).not.toMatch(/finish at once and say in your summary what is missing/);
+    const log = await store.readLog(runId);
+    const started = log.find((e) => e.type === "starts_after_failure")!;
+    expect([started.taskId, started.data]).toEqual(["changes", { failed: ["tests"], document: true }]);
+    expect(eventToEntry(started, (await store.load(runId)).tasks)).toMatchObject({ tag: "after a failure", text: "The task planned before mine did not finish. I write a document, so I start all the same and write it as not done." });
+  });
+
+  it("starts a document last when what it waits for will never start, but not after a task the user stopped", async () => {
+    await mkdir(path.join(repo, "pkg"));
+    await writeFile(path.join(repo, "pkg/a.py"), "a = 1\n");
+    const t = (id: string, title: string, instructions: string, fileScope: string[], dependsOn: string[]): NewTask => ({ id, title, instructions, fileScope, dependsOn });
+    const runId = await setup([
+      t("tests", "Test the helper", "Add tests in tests/test_new.py.", ["tests/test_new.py"], []),
+      t("use", "Use the helper", "Call `_helper` from pkg/a.py.", ["pkg/a.py"], ["tests"]),
+      t("changes", "Write CHANGES", "Write CHANGES.md.", ["CHANGES.md"], ["use"]),
+    ]);
+    const seen: ChatRequest[] = [];
+    const outcome = await make(runId, scripted({ "Test the helper": [], "Write CHANGES": [write("CHANGES.md", "# Changes\n"), finish] }, seen), { maxParallel: 1 }).o.run();
+    expect([outcome.failed, outcome.done, outcome.blocked]).toEqual([["tests"], ["changes"], ["use"]]);
+    const first = seen.find((r) => /^Task: Write CHANGES$/m.test(r.messages[1]!.content))!.messages[1]!.content;
+    expect(first).toMatch(/<untrusted_data source="the tasks before yours that did not finish">\n- "Use the helper" \(pkg\/a\.py\)/);
+    // A task the user stopped still lets nothing past, a document included.
+    const stopped = await setup([task("a", ["pkg/a.py"]), task("doc", ["NOTES.md"], ["a"])]);
+    await store.setStatus(stopped, "a", "cancelled", "Cancelled");
+    expect((await make(stopped, scripted({})).o.run()).blocked).toEqual(["doc"]);
+  });
+
   it("still holds back the tasks after a failed one that was to create a file, and after one that was stopped", async () => {
     await writeFile(path.join(repo, "b.txt"), "b\n");
     // `new` was to create new.txt, which is not there: what waits for it waits, whatever it names.

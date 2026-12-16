@@ -26,7 +26,11 @@ interface Hunk {
 const MAX_CELLS = 4_000_000;
 
 /** Index pairs [baseLine, otherLine] of the lines the two texts share, in order (a longest common subsequence). */
-function matches(base: string[], other: string[]): [number, number][] {
+export function lineMatches(base: readonly string[], other: readonly string[]): [number, number][] {
+  return matches(base, other);
+}
+
+function matches(base: readonly string[], other: readonly string[]): [number, number][] {
   let start = 0;
   while (start < base.length && start < other.length && base[start] === other[start]) start++;
   let endB = base.length;

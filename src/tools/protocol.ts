@@ -52,6 +52,15 @@ export const toolCallSchema = z.discriminatedUnion("tool", [
     text: z.string().min(1).describe("The lines to insert"),
   }),
   replaceLinesCall,
+  z.object({
+    tool: z.literal("extract_function"),
+    path: z.string(),
+    from: z.number().int().min(1).describe("First line to move into the new function, as read_file numbers it"),
+    to: z.number().int().min(1).describe("Last line to move"),
+    first: z.string().describe("The text of line from as the file has it now"),
+    last: z.string().describe("The text of line to as the file has it now"),
+    name: z.string().min(1).max(80).describe("The new function's name"),
+  }),
   z.object({ tool: z.literal("run_check"), name: z.string().describe("Name of a configured check, e.g. test or lint") }),
   z.object({
     tool: z.literal("request_check"),
@@ -80,4 +89,4 @@ export const workerTurnSchema = z.object({
 
 export type WorkerTurn = z.infer<typeof workerTurnSchema>;
 
-export const WRITE_TOOLS = new Set<ToolCall["tool"]>(["write_file", "replace_in_file", "insert_lines", "replace_lines"]);
+export const WRITE_TOOLS = new Set<ToolCall["tool"]>(["write_file", "replace_in_file", "insert_lines", "replace_lines", "extract_function"]);

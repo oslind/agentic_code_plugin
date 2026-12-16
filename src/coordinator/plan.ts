@@ -38,26 +38,36 @@ const taskSchema = z.object({
 
 export type PlannedTask = z.infer<typeof taskSchema>;
 
+const planShape = z.object({
+  tasks: z.array(taskSchema).min(1).max(MAX_TASKS),
+});
+
 /**
- * The plan the coordinator model must return. Graph and path checks live in
- * superRefine, so their errors go back to the model as retry feedback.
+ * The plan's graph and path checks. With `filesChosenLater`, a task that changes files may list none when it waits
+ * for a task that finds out what to change (one that only reads, or writes a document): it is held and planned
+ * again, with its files, from what that task found (stageAfterFindings, chat/runLoop.ts planLater). Only for a plan
+ * whose held tasks are planned again; anywhere else such a task could only run without a file it may write.
+ *
+ * Comparison on tomlkit, attempt 19: the first plan's "refactor-all" carried out section 4 of the report and waited
+ * for "plan-refactoring-items", which chose the items. The model said in its thinking that it could not name the
+ * files before that task had chosen them; the plan was refused four times for it, and nothing ran.
  */
-export const planSchema = z
-  .object({
-    tasks: z.array(taskSchema).min(1).max(MAX_TASKS),
-  })
-  .superRefine((plan, ctx) => {
+function planChecks(filesChosenLater: boolean) {
+  return (plan: z.infer<typeof planShape>, ctx: z.RefinementCtx) => {
     const ids = new Set<string>();
+    const held = filesChosenLater ? new Set(stageAfterFindings(plan.tasks).later.map((t) => t.id)) : new Set<string>();
     plan.tasks.forEach((t, i) => {
       if (ids.has(t.id)) {
         ctx.addIssue({ code: "custom", path: ["tasks", i, "id"], message: `Duplicate id '${t.id}'` });
       }
       ids.add(t.id);
-      if (t.fileScope.length === 0 && t.changes !== false) {
+      if (t.fileScope.length === 0 && t.changes !== false && !held.has(t.id)) {
         ctx.addIssue({
           code: "custom",
           path: ["tasks", i, "fileScope"],
-          message: 'A task that creates or changes files lists them in fileScope; a task that only reads sets "changes": false',
+          message: filesChosenLater
+            ? `Task '${t.id}' changes files but lists none in fileScope. List the files it creates or changes. If a task of this plan that only reads, or writes a document, decides which files it changes, make '${t.id}' wait for that task (dependsOn): it is then planned again, with its files, from what that task found. A task that only reads sets "changes": false`
+            : `Task '${t.id}' changes files but lists none in fileScope. List the files it creates or changes; a task that only reads sets "changes": false`,
         });
       }
       t.fileScope.forEach((g, j) => {
@@ -83,7 +93,17 @@ export const planSchema = z
     if (cycle) {
       ctx.addIssue({ code: "custom", path: ["tasks"], message: `Dependency cycle: ${cycle.join(" -> ")}` });
     }
-  });
+  };
+}
+
+/**
+ * The plan the coordinator model must return. Graph and path checks live in
+ * superRefine, so their errors go back to the model as retry feedback.
+ */
+export const planSchema = planShape.superRefine(planChecks(false));
+
+/** The same, for a plan whose held tasks are planned again: a held task may leave its files to that plan (planChecks). */
+export const planSchemaFilesChosenLater = planShape.superRefine(planChecks(true));
 
 export type Plan = z.infer<typeof planSchema>;
 
@@ -183,7 +203,7 @@ export function mergeExtraTasks(value: unknown, limit: number): unknown {
  * - A task that was sent back is replaced by the reply's tasks on its files, in the reply's order. With none, it
  *   stays as it was (its sub-agent is told the measured size), so no part of the plan is lost.
  * - A reply task on other files (a new helper file) follows the last replaced task.
- * - Whoever waited for a replaced task waits for all of its parts.
+ * - Whoever waited for a replaced task waits for all of its parts, and its parts wait for what it waited for.
  * - Over `limit`, the reply's tasks on other files are left out first, from the end (not one that another task of
  *   the reply waits for); then the parts of one replaced task are joined from the end until the plan fits, so the
  *   plan's other tasks are not the ones merged away.
@@ -259,10 +279,20 @@ export function putBackKeptTasks(first: Plan, sentBack: ReadonlySet<string>, rep
     const parts = partsOf.get(t.id)!.length ? partsOf.get(t.id)! : (partsOf.get(coveredBy.get(t.id) ?? "") ?? []);
     if (parts.length) standsFor.set(t.id, parts.map((p) => p.id as string));
   }
+  // A part waits for what the task it takes the place of waited for: the reply was asked for the parts of a place,
+  // not for when they run. Comparison on tomlkit, attempt 17: `split-parser-table` waited for the report's plan
+  // section; its three parts in the reply waited only for each other, so they ran before the report, its writer was
+  // shown them as the plan's other tasks and copied them into the report's plan, and they were planned a second time
+  // after it.
+  const inherited = new Map<string, string[]>();
+  for (const r of replaced) {
+    const parts = partsOf.get(r.id)!.length ? partsOf.get(r.id)! : (partsOf.get(coveredBy.get(r.id) ?? "") ?? []);
+    for (const p of parts) inherited.set(p.id as string, [...(inherited.get(p.id as string) ?? []), ...r.dependsOn]);
+  }
   const tasks = out.map((t) => ({
     ...t,
     // A part does not wait for the task it is a part of.
-    dependsOn: [...new Set(strings(t.dependsOn).flatMap((d) => (standsFor.has(d) ? (standsFor.get(d)!.includes(t.id as string) ? [] : standsFor.get(d)!) : [d])))].filter((d) => d !== t.id),
+    dependsOn: [...new Set([...strings(t.dependsOn), ...(inherited.get(t.id as string) ?? [])].flatMap((d) => (standsFor.has(d) ? (standsFor.get(d)!.includes(t.id as string) ? [] : standsFor.get(d)!) : [d])))].filter((d) => d !== t.id),
   }));
   const graph = tasks as unknown as Pick<PlannedTask, "id" | "dependsOn">[];
   // Known ids only for the cycle check; an unknown one is left for dropUnknownDependencies.
@@ -413,9 +443,13 @@ function clipText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 2)} …` : text;
 }
 
-/** Whether a planned task changes code: it may write files, and not only documents. */
+/**
+ * Whether a planned task changes code: it may write files, and not only documents. A task that changes files and
+ * names none leaves them to what it waits for (planSchemaFilesChosenLater): it is held like a code task, and planned
+ * again with its files.
+ */
 export function changesCode(t: Pick<PlannedTask, "fileScope" | "changes">): boolean {
-  return t.changes !== false && t.fileScope.length > 0 && !writesDocumentsOnly(t.fileScope);
+  return t.changes !== false && (t.fileScope.length === 0 || !writesDocumentsOnly(t.fileScope));
 }
 
 /**
@@ -431,7 +465,10 @@ export function changesCode(t: Pick<PlannedTask, "fileScope" | "changes">): bool
  * functions (two answer-key findings); its second plan was written to match the tasks already planned, and the
  * two functions were never worked on. Attempts 7 to 10 picked the code tasks before the report existed, too.
  *
- * `findings`: the tasks of `now` that a held task waits for directly, whose results the next plan is made from.
+ * `findings`: the tasks of `now` that change no code and that a held task waits for, directly or through other tasks
+ * of `now`, whose results the next plan is made from. Comparison on tomlkit, attempt 24: the code tasks waited for
+ * "run-tests", which waited for "write-analysis"; only the test run was taken as found, so the second plan was made
+ * from "801 passed" and never saw ANALYSIS.md, and none of the report's planned items was carried out.
  */
 export function stageAfterFindings(tasks: PlannedTask[]): { now: PlannedTask[]; later: PlannedTask[]; findings: string[] } {
   const byId = new Map(tasks.map((t) => [t.id, t]));
@@ -440,9 +477,81 @@ export function stageAfterFindings(tasks: PlannedTask[]): { now: PlannedTask[]; 
   const held = new Set(tasks.filter((t) => changesCode(t) && [...finds].some((f) => dependsTransitively(byId, t.id, f))).map((t) => t.id));
   const later = new Set(tasks.filter((t) => held.has(t.id) || [...held].some((h) => dependsTransitively(byId, t.id, h))).map((t) => t.id));
   const now = tasks.filter((t) => !later.has(t.id));
-  // A finding is what a held task waits for directly; one that is itself held is planned again with it.
-  const findings = [...finds].filter((f) => !later.has(f) && tasks.some((t) => held.has(t.id) && t.dependsOn.includes(f)));
+  // A finding is a task that changes no code and runs now, which a held task waits for, directly or not; one that is
+  // itself held is planned again with it. In plan order, so the document a test run waited for comes before it.
+  const findings = now.filter((f) => !changesCode(f) && [...held].some((h) => dependsTransitively(byId, h, f.id))).map((f) => f.id);
   return { now, later: tasks.filter((t) => later.has(t.id)), findings };
+}
+
+/** A file name as it stands in prose, with or without folders in front ("CHANGES.md", "docs/usage.md"). */
+const FILE_NAME = /(?<![\w./~@:-])((?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,5})(?![\w/-]|\.[A-Za-z0-9])/g;
+
+/** The documents a text names by file name ("CHANGES.md", "docs/usage.md"), each once, in order. */
+export function documentsNamed(text: string | undefined): string[] {
+  return fileNamesIn(text ?? "").filter((f) => writesDocumentsOnly([f]) && !!normalizeWorkspacePath(f));
+}
+
+/** The file names a text names, each once, in order. */
+function fileNamesIn(text: string): string[] {
+  return [...new Set([...text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " ").matchAll(FILE_NAME)].map((m) => m[1]!.replace(/^\.\//, "")))];
+}
+
+/** The note a document's writer gets in place of the planner's text, when the code waits for what it chooses. */
+export const CHOSEN_BY_THE_DOCUMENT = (files: string[]) =>
+  `Write ${files.join(", ")} as the user's message asks for it, from what you read of the project's code. The tasks that change code wait for this document and carry out what it chooses, so what it finds and what it chooses are yours to work out from the code: nothing has been chosen for it before you.`;
+
+/**
+ * The plan's guesses are taken out of a document that held code waits for, when the user's own words name the
+ * document: its writer gets the user's message (orchestrator.ts briefingFor) and a fixed note in place of the
+ * planner's text. The held code is planned again from what the document chose (stageAfterFindings), so the document
+ * has to choose it from the code, not copy the planner's guesses.
+ *
+ * Comparison on tomlkit, attempt 25: the first plan made its code tasks wait for the report, and wrote into the
+ * report's task "From refactoring list, choose 5 items: 1) __all__ cleanup, 2) dumps function refactoring, ...":
+ * the same five places as its own code tasks, picked before anything was read. The report chose them, the second
+ * plan kept them, and one of them took 23 names out of tomlkit's public API. In attempts 22 and 23 the report's
+ * task only said to study the project and write the four sections, and the report chose real long functions.
+ *
+ * A document the user's words do not name keeps the planner's text: there is nothing else to say what it holds.
+ */
+export function documentsChooseFromCode(now: PlannedTask[], findings: string[], userWords: string | undefined): { tasks: PlannedTask[]; rebriefed: string[] } {
+  const words = userWords?.trim() ?? "";
+  const rebriefed: string[] = [];
+  const tasks = now.map((t) => {
+    if (!words || !findings.includes(t.id) || t.changes === false || !writesDocumentsOnly(t.fileScope)) return t;
+    if (!t.fileScope.some((f) => namesFile(words, f))) return t;
+    rebriefed.push(t.id);
+    return { ...t, instructions: CHOSEN_BY_THE_DOCUMENT(t.fileScope) };
+  });
+  return { tasks, rebriefed };
+}
+
+/**
+ * A new document the user's own words name, that no task of the plan writes, goes to the task whose instructions
+ * name it: it gets the file and may write it. Only a file known not to be in the project yet (`newFiles`, from
+ * documentsNamed), so a task that names it can only be meant to create it, never one it would read; only a task
+ * that writes no code (a task that reads code is not turned into one that may change it); with several, the last in
+ * the plan.
+ *
+ * Comparison on tomlkit, attempt 25: the last task's instructions were "Run python3 -m pytest ... Document test
+ * results in CHANGES.md", with "changes": false and no files. It could not write CHANGES.md, said in its report it
+ * had, its review did not accept it, and the final message described a CHANGES.md that was never drafted.
+ */
+export function writersForNamedDocuments(plan: Plan, newFiles: ReadonlySet<string>): { plan: Plan; given: { taskId: string; path: string }[] } {
+  const named = [...newFiles];
+  if (!named.length) return { plan, given: [] };
+  const tasks = plan.tasks.map((t) => ({ ...t, fileScope: [...t.fileScope] }));
+  const given: { taskId: string; path: string }[] = [];
+  for (const path of named) {
+    if (tasks.some((t) => t.fileScope.some((f) => scopesOverlap([f], [path])))) continue;
+    const writers = tasks.filter((t) => namesFile(`${t.title}\n${t.instructions}`, path) && (t.fileScope.length === 0 || writesDocumentsOnly(t.fileScope)));
+    const to = writers.at(-1);
+    if (!to) continue;
+    to.fileScope.push(path);
+    to.changes = true;
+    given.push({ taskId: to.id, path });
+  }
+  return given.length ? { plan: { tasks }, given } : { plan, given };
 }
 
 /**

@@ -402,6 +402,15 @@ export function writesDocumentsOnly(fileScope: string[]): boolean {
   return fileScope.length > 0 && fileScope.every((p) => /\.(md|markdown|rst|txt|adoc)$/i.test(p) || /(^|\/)[A-Z][A-Z_-]+$/.test(p));
 }
 
+/**
+ * True when every file of the scope is prose for people to read (Markdown, reStructuredText, AsciiDoc, or a name in
+ * capitals such as CHANGES): a document that tells of the work. Narrower than writesDocumentsOnly, which also takes
+ * .txt files, and a .txt file may be one a program reads (requirements.txt).
+ */
+export function writesProseOnly(fileScope: string[]): boolean {
+  return fileScope.length > 0 && fileScope.every((p) => /\.(md|markdown|rst|adoc)$/i.test(p) || /(^|\/)[A-Z][A-Z_-]+$/.test(p));
+}
+
 /** Shown where the user's message is longer than the room a document's writer has for it. */
 export const MESSAGE_CUT = "\n[… the rest of the message is not shown: no room in the context window]";
 

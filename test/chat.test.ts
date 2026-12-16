@@ -730,7 +730,38 @@ describe("ChatController", () => {
     const entries = (await controller.state()).current!.entries;
     const answer = entries.at(-1)!;
     expect(answer).toMatchObject({ author: "coordinator", kind: "answer" });
-    expect(answer.text).toMatch(/^Nothing in your project was changed: this request was answered by research/);
+    // The reply after research becomes a plan (continueChange), and this script has no plan for it: the plan fails,
+    // and the answer says that is why nothing changed (comparison attempt 19).
+    expect(answer.text).toMatch(/^Nothing in your project was changed: the plan for this change could not be made/);
+    expect(await fs.readFile(path.join(dir, "ws", "README.md"), "utf8")).toContain("controler");
+  });
+
+  it("says nothing was changed when the plan for a change cannot be made after research, whatever the request starts with (comparison attempt 19)", async () => {
+    await fs.mkdir(path.join(dir, "ws"), { recursive: true });
+    await fs.writeFile(path.join(dir, "ws", "README.md"), "# Flight sim\nA controler for planes.\n");
+    const worker = (thought: string, call: object) => JSON.stringify({ thought, call });
+    // A task that changes files, names none, and waits for nothing that could choose them: refused every time.
+    const unnamed = JSON.stringify({ tasks: [{ id: "improve-readme", title: "Improve the README", instructions: "Improve the wording of the README.", dependsOn: [], fileScope: [], changes: true }] });
+    const { controller, provider } = setup(
+      [
+        JSON.stringify({ reply: "I'll read the project first.", action: "research", goal: "change", request: "", questions: ["What does README.md say?"] }),
+        worker("Done.", { tool: "finish", summary: "README.md line 2: 'controler' should be 'controller'." }),
+        JSON.stringify({ reply: "Planning the change.", action: "plan", goal: "change", request: "Correct the spelling in README.md." }),
+        unnamed,
+        unnamed,
+        unnamed,
+        unnamed,
+        "CHANGES.md: corrected 'controler' in README.md. pytest ran 3 tests, all passed.",
+      ],
+      "act",
+    );
+    await controller.send("This folder is a small project. Its README has a spelling mistake; the change is yours to make.");
+    const entries = (await controller.state()).current!.entries;
+    expect(entries.some((e) => e.kind === "error" && /Task 'improve-readme' changes files but lists none in fileScope/.test(e.text))).toBe(true);
+    const answer = entries.at(-1)!;
+    expect(answer).toMatchObject({ author: "coordinator", kind: "answer" });
+    expect(answer.text).toMatch(/^Nothing in your project was changed: the plan for this change could not be made \(Model did not return valid plan after 4 attempts: .*\), so no sub-agent ran\./);
+    expect(provider.requests.at(-1)!.messages.map((m) => m.content).join("\n")).toMatch(/Checked by rule: the message asks for changes, and the plan for them could not be made/);
     expect(await fs.readFile(path.join(dir, "ws", "README.md"), "utf8")).toContain("controler");
   });
 

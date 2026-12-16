@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { foundText, laterTasks, waitingText } from "../src/chat/planLater";
 import { describePlan } from "../src/chat/helpers";
 import { Orchestrator } from "../src/coordinator/orchestrator";
-import { dropBlankPaths, joinDocumentWriters, planSchema, PlannedTask, stageAfterFindings } from "../src/coordinator/plan";
+import { CHOSEN_BY_THE_DOCUMENT, documentsChooseFromCode, documentsNamed, dropBlankPaths, joinDocumentWriters, planSchema, planSchemaFilesChosenLater, PlannedTask, stageAfterFindings, writersForNamedDocuments } from "../src/coordinator/plan";
 import { buildPlannerMessages, planRequest } from "../src/coordinator/planner";
 import { ChatRequest, ModelProvider } from "../src/providers/types";
 import { resumeState } from "../src/state/resume";
@@ -57,10 +57,73 @@ describe("a blank file path in a plan (comparison on tomlkit, attempt 11)", () =
     const p = scripted([bad, good]);
     const result = await planRequest(p, { request: "Fix the parser." });
     expect(p.requests).toHaveLength(2);
-    expect(p.requests[1]!.messages.at(-1)!.content).toMatch(/A task that creates or changes files lists them in fileScope/);
+    expect(p.requests[1]!.messages.at(-1)!.content).toMatch(/Task 'fix' changes files but lists none in fileScope\. List the files it creates or changes; a task that only reads sets "changes": false/);
     expect(result.plan.tasks[0]!.fileScope).toEqual(["src/parser.ts"]);
     expect(planSchema.safeParse({ tasks: [t("read", [], [], { changes: false })] }).success).toBe(true);
     expect(planSchema.safeParse({ tasks: [t("write", [])] }).success).toBe(false);
+  });
+});
+
+describe("a change whose files a task it waits for chooses (comparison on tomlkit, attempt 19)", () => {
+  // Attempt 19's first plan (call 53), cut down: "refactor-all" carries out what "plan-refactoring-items" picks, so
+  // the model could not name its files, and said so in its thinking. It was refused four times, and nothing ran.
+  const attempt19 = [
+    t("write-analysis-report", ["ANALYSIS.md"]),
+    t("identify-refactoring-opportunities", [], [], { changes: false }),
+    t("plan-refactoring-items", [], ["identify-refactoring-opportunities"], { changes: false }),
+    t("refactor-all", [], ["plan-refactoring-items"], { changes: true }),
+    t("run-tests", [], ["refactor-all"], { changes: false }),
+    t("write-changes-report", ["CHANGES.md"], ["run-tests"], { changes: true }),
+  ];
+
+  it("is held and planned again with its files, where held tasks are planned again", () => {
+    const refused = planSchema.safeParse({ tasks: attempt19 });
+    expect(refused.success).toBe(false);
+    expect(refused.error!.issues.map((i) => i.message)).toEqual([`Task 'refactor-all' changes files but lists none in fileScope. List the files it creates or changes; a task that only reads sets "changes": false`]);
+    expect(planSchemaFilesChosenLater.safeParse({ tasks: attempt19 }).success).toBe(true);
+    const staged = stageAfterFindings(attempt19);
+    expect(staged.now.map((x) => x.id)).toEqual(["write-analysis-report", "identify-refactoring-opportunities", "plan-refactoring-items"]);
+    expect(staged.later.map((x) => x.id)).toEqual(["refactor-all", "run-tests", "write-changes-report"]);
+    // What the plan waited for, and the research that plan waited for (attempt 24: a document behind a test run).
+    expect(staged.findings).toEqual(["identify-refactoring-opportunities", "plan-refactoring-items"]);
+  });
+
+  it("is still sent back when nothing it waits for could choose its files, with how to make it wait", () => {
+    for (const tasks of [[t("refactor", [])], [t("model", ["src/model.ts"]), t("refactor", [], ["model"])]]) {
+      const refused = planSchemaFilesChosenLater.safeParse({ tasks });
+      expect(refused.success).toBe(false);
+      expect(refused.error!.issues[0]!.message).toMatch(/^Task 'refactor' changes files but lists none in fileScope\. List the files it creates or changes\. If a task of this plan that only reads, or writes a document, decides which files it changes, make 'refactor' wait for that task \(dependsOn\): it is then planned again/);
+    }
+  });
+
+  it("is taken by the planner only when asked to (the first plan of a message), in one call", async () => {
+    const reply = JSON.stringify({ tasks: attempt19 });
+    const named = JSON.stringify({ tasks: attempt19.map((x) => (x.id === "refactor-all" ? { ...x, fileScope: ["tomlkit/container.py"] } : x)) });
+    const first = scripted([reply]);
+    expect((await planRequest(first, { request: "Analyse, then refactor.", filesChosenLater: true })).plan.tasks.find((x) => x.id === "refactor-all")!.fileScope).toEqual([]);
+    expect(first.requests).toHaveLength(1);
+    const other = scripted([reply, named]);
+    await planRequest(other, { request: "Analyse, then refactor." });
+    expect(other.requests).toHaveLength(2);
+  });
+
+  it("is left out, and said, when the later plan cannot name its files; what waited for it does not wait for nothing", () => {
+    const run: Run = { id: "r", request: "Analyse and refactor", createdAt: "", updatedAt: "", tasks: [], changes: [] };
+    const later = { findings: ["plan-refactoring-items"], tasks: stageAfterFindings(attempt19).later };
+    const fallback = laterTasks(run, later, undefined);
+    expect(fallback.replanned).toBe(false);
+    expect(fallback.unnamed).toEqual(["Task refactor-all"]);
+    expect(fallback.tasks.map((x) => [x.id, x.dependsOn])).toEqual([
+      ["run-tests", []],
+      ["write-changes-report", ["run-tests"]],
+    ]);
+    const replanned = laterTasks(run, later, [t("split-append", ["tomlkit/container.py"])]);
+    expect(replanned.unnamed).toEqual([]);
+    expect(replanned.tasks.map((x) => [x.id, x.dependsOn])).toEqual([
+      ["split-append", []],
+      ["run-tests", ["split-append"]],
+      ["write-changes-report", ["run-tests"]],
+    ]);
   });
 });
 
@@ -217,5 +280,96 @@ describe("code planned after what it waits for is found (attempt 11: the code ta
     const run: Run = { ...runWith([{ ...done("report", ["ANALYSIS.md"], "done") }]), later: { findings: ["report"], tasks: [t("code-a", ["tomlkit/items.py"], ["report"])] } };
     expect(describePlan(run)).toBe("1. Task report (files: ANALYSIS.md)\n2. Task code-a (files: tomlkit/items.py; planned again once the work it waits for is done)");
     expect(resumeState(run, process.pid)).toBe("stopped");
+  });
+});
+
+// Comparison on tomlkit, attempts 24 and 25: the changes followed the planner's early guesses, not the report.
+describe("the held code follows the document, not the planner's guesses (attempts 24 and 25)", () => {
+  const userWords = [
+    "Part 1, analysis. Study the project and write a report to ANALYSIS.md in the project root, with these four sections: ...",
+    "4. Plan: which 3 to 5 items from section 3 you will carry out in part 2, and why those.",
+    "Part 2, changes. Carry out the items you chose in section 4 of ANALYSIS.md.",
+    "When you are done, write CHANGES.md in the project root.",
+  ].join("\n");
+
+  it("plans again from the report when the code waits for a test run that waits for it (attempt 24)", () => {
+    const plan = [
+      t("write-analysis", ["ANALYSIS.md"]),
+      t("run-tests", [], ["write-analysis"], { changes: false }),
+      t("refactor-parser-validation", ["tomlkit/parser.py"], ["run-tests"]),
+      t("refactor-container-validation", ["tomlkit/container.py"], ["run-tests"]),
+      t("update-changes-md", ["CHANGES.md"], ["refactor-parser-validation", "refactor-container-validation"]),
+    ];
+    const staged = stageAfterFindings(plan);
+    expect(staged.now.map((x) => x.id)).toEqual(["write-analysis", "run-tests"]);
+    expect(staged.findings).toEqual(["write-analysis", "run-tests"]);
+  });
+
+  it("leaves out of the report the places the planner already chose (attempt 25)", () => {
+    const guessed = "Review code survey notes. Create 10 numbered refactoring items.\n\nIn the same file, also: From refactoring list, choose 5 items: 1) __all__ cleanup, 2) dumps function refactoring. Write section 4 of ANALYSIS.md.";
+    const plan = [
+      t("write-analysis-purpose", ["ANALYSIS.md"], [], { instructions: guessed, changes: true }),
+      t("notes", ["NOTES.md"], [], { instructions: "Keep notes of what was read." }),
+      t("fix-all-exports", ["tomlkit/__init__.py"], ["write-analysis-purpose", "notes"], { instructions: "Edit tomlkit/__init__.py: remove redundant exports." }),
+      t("run-tests", [], ["fix-all-exports"], { changes: false, instructions: "Run the tests. Document test results in CHANGES.md." }),
+    ];
+    const staged = stageAfterFindings(plan);
+    expect(staged.findings).toEqual(["write-analysis-purpose", "notes"]);
+    const chosen = documentsChooseFromCode(staged.now, staged.findings, userWords);
+    expect(chosen.rebriefed).toEqual(["write-analysis-purpose"]);
+    const report = chosen.tasks.find((x) => x.id === "write-analysis-purpose")!;
+    expect(report.instructions).toBe(CHOSEN_BY_THE_DOCUMENT(["ANALYSIS.md"]));
+    expect(report.instructions).not.toMatch(/__all__|dumps/);
+    // A document the user's words do not name keeps the planner's text: nothing else says what it holds.
+    expect(chosen.tasks.find((x) => x.id === "notes")!.instructions).toBe("Keep notes of what was read.");
+    // Nothing changes without the user's words, or for a document no held code waits for.
+    expect(documentsChooseFromCode(staged.now, staged.findings, undefined).rebriefed).toEqual([]);
+    expect(documentsChooseFromCode(staged.now, [], userWords).rebriefed).toEqual([]);
+  });
+
+  it("gives a new document the user asks for to the task that names it, when no task writes it (attempt 25)", () => {
+    const plan = {
+      tasks: [
+        t("write-analysis", ["ANALYSIS.md"]),
+        t("read-readme", [], [], { changes: false, instructions: "Read README.md and CHANGES.md for the purpose." }),
+        t("refactor", ["tomlkit/api.py"], ["write-analysis"], { instructions: "Refactor dumps; note it in CHANGES.md later." }),
+        t("run-tests", [], ["refactor"], { changes: false, instructions: "Run python3 -m pytest -q. Document test results in CHANGES.md." }),
+      ],
+    };
+    const { plan: out, given } = writersForNamedDocuments(plan, new Set(documentsNamed(userWords).filter((d) => d !== "ANALYSIS.md")));
+    expect(given).toEqual([{ taskId: "run-tests", path: "CHANGES.md" }]);
+    const tests = out.tasks.find((x) => x.id === "run-tests")!;
+    expect([tests.fileScope, tests.changes]).toEqual([["CHANGES.md"], true]);
+    // The code task that names it is not given it, and the plan it came from is unchanged.
+    expect(out.tasks.find((x) => x.id === "refactor")!.fileScope).toEqual(["tomlkit/api.py"]);
+    expect(plan.tasks[3]!.fileScope).toEqual([]);
+    // A document that is in the project already, or that a task writes, is given to no one.
+    expect(writersForNamedDocuments(plan, new Set()).given).toEqual([]);
+    const written = { tasks: [...plan.tasks, t("changes", ["CHANGES.md"], ["run-tests"])] };
+    expect(writersForNamedDocuments(written, new Set(["CHANGES.md"])).given).toEqual([]);
+  });
+
+  it("finds the documents the user names, and gives one only where the project shows it is not there", async () => {
+    expect(documentsNamed(userWords)).toEqual(["ANALYSIS.md", "CHANGES.md"]);
+    expect(documentsNamed("Run python3 -m pytest -q, see e.g. tomlkit/api.py and docs/usage.md.")).toEqual(["docs/usage.md"]);
+    const reply = JSON.stringify({
+      tasks: [
+        { id: "report", title: "Write the report", instructions: "Write ANALYSIS.md.", dependsOn: [], fileScope: ["ANALYSIS.md"], changes: true },
+        { id: "run-tests", title: "Verify", instructions: "Run the tests. Document test results in CHANGES.md.", dependsOn: ["report"], fileScope: [], changes: false },
+      ],
+    });
+    const missing = Object.assign(new Error("'CHANGES.md' does not exist"), { missing: true });
+    const absent = { readFile: async () => Promise.reject(missing) };
+    const there = { readFile: async () => "# Changes" };
+    const tree = "README.md\ntomlkit/\n  api.py";
+    const given = await planRequest(scripted([reply]), { request: "Analyse and refactor.", userWords, fileTree: tree, project: absent });
+    expect(given.documentsGiven).toEqual([{ taskId: "run-tests", path: "CHANGES.md" }]);
+    expect(given.plan.tasks.find((x) => x.id === "run-tests")).toMatchObject({ fileScope: ["CHANGES.md"], changes: true });
+    const kept = await planRequest(scripted([reply]), { request: "Analyse and refactor.", userWords, fileTree: tree, project: there });
+    expect(kept.documentsGiven).toBeUndefined();
+    const listed = await planRequest(scripted([reply]), { request: "Analyse and refactor.", userWords, fileTree: `${tree}\nCHANGES.md` });
+    expect(listed.documentsGiven).toBeUndefined();
+    const blind = await planRequest(scripted([reply]), { request: "Analyse and refactor.", userWords });
+    expect(blind.documentsGiven).toBeUndefined();
   });
 });
