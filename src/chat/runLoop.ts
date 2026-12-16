@@ -3,7 +3,7 @@ import { changeFact, keptDrafts, pathsNamed } from "../coordinator/runFacts";
 import { checkCitations, misquoteFacts, repeatsMisquote, sourcesNote } from "../context/citations";
 import { SkillCatalog } from "../skills/catalog";
 import { planRequest, planSizedMessage, PlanResult } from "../coordinator/planner";
-import { changesCode, DEFAULT_MAX_TASKS, stageAfterFindings } from "../coordinator/plan";
+import { changesCode, DEFAULT_MAX_TASKS, documentsChooseFromCode, stageAfterFindings } from "../coordinator/plan";
 import { foundText, laterTasks, waitingText } from "./planLater";
 import { RunOutcome } from "../coordinator/orchestrator";
 import { coordinatePart } from "../coordinator/coordinate";
@@ -412,13 +412,23 @@ export class RunLoop {
         await this.conversations.update(c.id, (x) => x.runIds.push(run.id));
         // Code tasks that wait for research or a document are planned again once it is done (plan.ts stageAfterFindings).
         const staged = stageAfterFindings(result.plan.tasks);
-        await this.tasks.addTasks(run.id, staged.now);
+        // A document the held code waits for chooses from the code, not from the planner's guesses (plan.ts documentsChooseFromCode).
+        const chosen = documentsChooseFromCode(staged.now, staged.findings, userRequest);
+        await this.tasks.addTasks(run.id, chosen.tasks);
         if (staged.later.length) {
           await this.tasks.setLater(run.id, { findings: staged.findings, tasks: staged.later });
           await this.tasks.log({ runId: run.id, type: "plan_staged", message: `${staged.later.length} task(s) wait for ${staged.findings.join(", ")} and are planned again once it is done`, data: { findings: staged.findings, later: staged.later.map((x) => x.id) } });
         }
         for (const r of result.repairs) {
           await this.tasks.log({ runId: run.id, taskId: r.taskId, type: "plan_repair", message: `${r.taskId} now waits for ${r.addedDependency}: ${r.reason}` });
+        }
+        if (chosen.rebriefed.length) this.host.log("info", `The document(s) the held code waits for (${chosen.rebriefed.join(", ")}) are written from the user's message; the plan's guesses about what they will choose are left out.`);
+        if (result.documentsGiven?.length) this.host.log("info", `New document(s) the user's message asks for and no task wrote, given to the task that names them: ${result.documentsGiven.map((g) => `${g.path} to ${g.taskId}`).join(", ")}.`);
+        for (const id of chosen.rebriefed) {
+          await this.tasks.log({ runId: run.id, taskId: id, type: "plan_repair", message: `${id} writes a document the held code waits for: it works from the user's message, and the planner's guesses about what it will choose are left out` });
+        }
+        for (const g of result.documentsGiven ?? []) {
+          await this.tasks.log({ runId: run.id, taskId: g.taskId, type: "plan_repair", message: `${g.taskId} may now write ${g.path}: the user's message asks for it, no task wrote it, and this task's instructions name it` });
         }
         for (const j of result.joined ?? []) {
           await this.tasks.log({ runId: run.id, taskId: j.into, type: "plan_joined", message: `${j.taskId} was joined into ${j.into}: both write the same document` });

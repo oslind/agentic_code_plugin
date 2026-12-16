@@ -465,7 +465,10 @@ export function changesCode(t: Pick<PlannedTask, "fileScope" | "changes">): bool
  * functions (two answer-key findings); its second plan was written to match the tasks already planned, and the
  * two functions were never worked on. Attempts 7 to 10 picked the code tasks before the report existed, too.
  *
- * `findings`: the tasks of `now` that a held task waits for directly, whose results the next plan is made from.
+ * `findings`: the tasks of `now` that change no code and that a held task waits for, directly or through other tasks
+ * of `now`, whose results the next plan is made from. Comparison on tomlkit, attempt 24: the code tasks waited for
+ * "run-tests", which waited for "write-analysis"; only the test run was taken as found, so the second plan was made
+ * from "801 passed" and never saw ANALYSIS.md, and none of the report's planned items was carried out.
  */
 export function stageAfterFindings(tasks: PlannedTask[]): { now: PlannedTask[]; later: PlannedTask[]; findings: string[] } {
   const byId = new Map(tasks.map((t) => [t.id, t]));
@@ -474,9 +477,81 @@ export function stageAfterFindings(tasks: PlannedTask[]): { now: PlannedTask[]; 
   const held = new Set(tasks.filter((t) => changesCode(t) && [...finds].some((f) => dependsTransitively(byId, t.id, f))).map((t) => t.id));
   const later = new Set(tasks.filter((t) => held.has(t.id) || [...held].some((h) => dependsTransitively(byId, t.id, h))).map((t) => t.id));
   const now = tasks.filter((t) => !later.has(t.id));
-  // A finding is what a held task waits for directly; one that is itself held is planned again with it.
-  const findings = [...finds].filter((f) => !later.has(f) && tasks.some((t) => held.has(t.id) && t.dependsOn.includes(f)));
+  // A finding is a task that changes no code and runs now, which a held task waits for, directly or not; one that is
+  // itself held is planned again with it. In plan order, so the document a test run waited for comes before it.
+  const findings = now.filter((f) => !changesCode(f) && [...held].some((h) => dependsTransitively(byId, h, f.id))).map((f) => f.id);
   return { now, later: tasks.filter((t) => later.has(t.id)), findings };
+}
+
+/** A file name as it stands in prose, with or without folders in front ("CHANGES.md", "docs/usage.md"). */
+const FILE_NAME = /(?<![\w./~@:-])((?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,5})(?![\w/-]|\.[A-Za-z0-9])/g;
+
+/** The documents a text names by file name ("CHANGES.md", "docs/usage.md"), each once, in order. */
+export function documentsNamed(text: string | undefined): string[] {
+  return fileNamesIn(text ?? "").filter((f) => writesDocumentsOnly([f]) && !!normalizeWorkspacePath(f));
+}
+
+/** The file names a text names, each once, in order. */
+function fileNamesIn(text: string): string[] {
+  return [...new Set([...text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " ").matchAll(FILE_NAME)].map((m) => m[1]!.replace(/^\.\//, "")))];
+}
+
+/** The note a document's writer gets in place of the planner's text, when the code waits for what it chooses. */
+export const CHOSEN_BY_THE_DOCUMENT = (files: string[]) =>
+  `Write ${files.join(", ")} as the user's message asks for it, from what you read of the project's code. The tasks that change code wait for this document and carry out what it chooses, so what it finds and what it chooses are yours to work out from the code: nothing has been chosen for it before you.`;
+
+/**
+ * The plan's guesses are taken out of a document that held code waits for, when the user's own words name the
+ * document: its writer gets the user's message (orchestrator.ts briefingFor) and a fixed note in place of the
+ * planner's text. The held code is planned again from what the document chose (stageAfterFindings), so the document
+ * has to choose it from the code, not copy the planner's guesses.
+ *
+ * Comparison on tomlkit, attempt 25: the first plan made its code tasks wait for the report, and wrote into the
+ * report's task "From refactoring list, choose 5 items: 1) __all__ cleanup, 2) dumps function refactoring, ...":
+ * the same five places as its own code tasks, picked before anything was read. The report chose them, the second
+ * plan kept them, and one of them took 23 names out of tomlkit's public API. In attempts 22 and 23 the report's
+ * task only said to study the project and write the four sections, and the report chose real long functions.
+ *
+ * A document the user's words do not name keeps the planner's text: there is nothing else to say what it holds.
+ */
+export function documentsChooseFromCode(now: PlannedTask[], findings: string[], userWords: string | undefined): { tasks: PlannedTask[]; rebriefed: string[] } {
+  const words = userWords?.trim() ?? "";
+  const rebriefed: string[] = [];
+  const tasks = now.map((t) => {
+    if (!words || !findings.includes(t.id) || t.changes === false || !writesDocumentsOnly(t.fileScope)) return t;
+    if (!t.fileScope.some((f) => namesFile(words, f))) return t;
+    rebriefed.push(t.id);
+    return { ...t, instructions: CHOSEN_BY_THE_DOCUMENT(t.fileScope) };
+  });
+  return { tasks, rebriefed };
+}
+
+/**
+ * A new document the user's own words name, that no task of the plan writes, goes to the task whose instructions
+ * name it: it gets the file and may write it. Only a file known not to be in the project yet (`newFiles`, from
+ * documentsNamed), so a task that names it can only be meant to create it, never one it would read; only a task
+ * that writes no code (a task that reads code is not turned into one that may change it); with several, the last in
+ * the plan.
+ *
+ * Comparison on tomlkit, attempt 25: the last task's instructions were "Run python3 -m pytest ... Document test
+ * results in CHANGES.md", with "changes": false and no files. It could not write CHANGES.md, said in its report it
+ * had, its review did not accept it, and the final message described a CHANGES.md that was never drafted.
+ */
+export function writersForNamedDocuments(plan: Plan, newFiles: ReadonlySet<string>): { plan: Plan; given: { taskId: string; path: string }[] } {
+  const named = [...newFiles];
+  if (!named.length) return { plan, given: [] };
+  const tasks = plan.tasks.map((t) => ({ ...t, fileScope: [...t.fileScope] }));
+  const given: { taskId: string; path: string }[] = [];
+  for (const path of named) {
+    if (tasks.some((t) => t.fileScope.some((f) => scopesOverlap([f], [path])))) continue;
+    const writers = tasks.filter((t) => namesFile(`${t.title}\n${t.instructions}`, path) && (t.fileScope.length === 0 || writesDocumentsOnly(t.fileScope)));
+    const to = writers.at(-1);
+    if (!to) continue;
+    to.fileScope.push(path);
+    to.changes = true;
+    given.push({ taskId: to.id, path });
+  }
+  return given.length ? { plan: { tasks }, given } : { plan, given };
 }
 
 /**
