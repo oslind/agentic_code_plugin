@@ -1,6 +1,6 @@
 # Security notes
 
-What Agentic Code protects, what it cannot protect, and the settings that change it. The README has the short version of each point.
+What Agentic Code protects, what it cannot protect, and the settings that change it. The README has a one-line summary; [features.md](features.md) has the longer version of each point.
 
 ## Scratch copies
 
